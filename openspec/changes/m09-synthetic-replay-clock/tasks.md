@@ -6,3 +6,8 @@
 
 - [ ] 2.1 POC-19 REP-01/02/08/09/11、AT06：PARTIAL，当前只有合成时钟游标。责任 M09+M05/M07；真实授权快照、模拟成交/账户事务、业务检查点与恢复接线完成后，验证顺序、重投无重复成交、账本恢复、缺行情和复现。
 - [ ] 2.2 POC-19 REP-03–07/10/12、AT06/11/12：NOT_RUN。责任 M09+M02/M07/M08；正式市场规则、独立风险与紧停权威、合成以外的授权历史及独立证据就绪后，验证全部阻断及 G7-A 证据范围。真实订单保持关闭。
+
+
+## 3. Synthetic limit matching G-A slice (2026-12-13)
+
+- [ ] 3.1 Add deterministic synthetic-only OHLC limit matching, tick/fee/volume rules and event/availability-time guards. Implementation: `poc/replay/synthetic_matching.py`; tests: `tests/unit/test_m09_synthetic_matching.py`; report: `docs/poc-reports/M09-SYNTHETIC-MATCHING-REPORT.md`. Mark complete only after GitHub Actions reports the focused tests and full unit suite passing. This does not satisfy formal matching/account integration or M09-V.
