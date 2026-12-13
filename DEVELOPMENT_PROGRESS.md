@@ -596,3 +596,6 @@
 
 ## 2026-12-13 — consolidated regression correction
 - CI 49098314422: 517 passed / 2 failed; frontend PASS. Both failures caused by creating wakeup scan index before adding legacy status column. Moved index creation after additive migration. No new optional M04 scope. Full regression pending.
+
+## 2026-12-13 — M08/M10 admission integrity batch
+- CI 49098483326 PASS for M04 migration correction and M09 receipt coverage. Added frozen code digest check before admission review and audit ledger hash consistency on exact retry, with two regression tests. CI pending; no formal qualification. Candidate identity binding beyond code digest remains open.

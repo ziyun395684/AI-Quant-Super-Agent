@@ -90,3 +90,15 @@ def test_hash_chain_detects_deleted_chain_row(tmp_path):
         conn.execute("DELETE FROM synthetic_review_chain")
     with pytest.raises(ReviewIntegrityError):
         ledger.verify()
+
+
+def test_exact_retry_rejects_corrupted_stored_hash(tmp_path):
+    db = tmp_path / "retry.sqlite"
+    ledger = SyntheticReviewLedger(db)
+    ledger.append(record())
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE synthetic_reviews SET entry_hash=?", ("f" * 64,))
+    with pytest.raises(ReviewIntegrityError):
+        ledger.append(record())
+    with pytest.raises(ReviewIntegrityError):
+        ledger.get(record().review_id)

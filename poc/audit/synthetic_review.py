@@ -121,6 +121,7 @@ class SyntheticReviewLedger:
         manifest = record.manifest()
         with closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
+            self._verify_conn(conn)
             prior = conn.execute(
                 "SELECT manifest, entry_hash FROM synthetic_reviews WHERE review_id=?",
                 (record.review_id,),
@@ -130,7 +131,6 @@ class SyntheticReviewLedger:
                 if prior[0] == manifest:
                     return prior[1]
                 raise ReviewRejected("review ID already exists with different content")
-            self._verify_conn(conn)
             previous = conn.execute(
                 "SELECT entry_hash FROM synthetic_review_chain ORDER BY sequence DESC LIMIT 1"
             ).fetchone()
@@ -172,15 +172,15 @@ class SyntheticReviewLedger:
     @classmethod
     def _verify_conn(cls, conn: sqlite3.Connection) -> int:
         rows = conn.execute(
-            "SELECT c.sequence, c.review_id, c.previous_hash, c.entry_hash, r.manifest "
+            "SELECT c.sequence, c.review_id, c.previous_hash, c.entry_hash, r.manifest, r.entry_hash "
             "FROM synthetic_review_chain c JOIN synthetic_reviews r USING(review_id) "
             "ORDER BY c.sequence"
         ).fetchall()
         previous = cls.GENESIS
-        for expected, (sequence, review_id, prior, entry_hash, manifest) in enumerate(rows, 1):
+        for expected, (sequence, review_id, prior, entry_hash, manifest, stored_hash) in enumerate(rows, 1):
             if sequence != expected or prior != previous:
                 raise ReviewIntegrityError("synthetic review chain sequence or predecessor mismatch")
-            if sha256(bytes.fromhex(previous) + manifest).hexdigest() != entry_hash:
+            if stored_hash != entry_hash or sha256(bytes.fromhex(previous) + manifest).hexdigest() != entry_hash:
                 raise ReviewIntegrityError("synthetic review entry hash mismatch")
             data = json.loads(manifest)
             if data.get("review_id") != review_id or json.dumps(data, sort_keys=True, separators=(",", ":")).encode("ascii") != manifest:

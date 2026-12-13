@@ -67,3 +67,14 @@ def test_blind_overlap_rejects_and_never_promotes(tmp_path):
     assert review.decision is ReviewDecision.REJECT
     assert asset.state == AssetState.CANDIDATE
     assert asset.review_digest is None
+
+
+def test_submission_code_mismatch_prevents_review_and_promotion(tmp_path):
+    from poc.assets.synthetic_admission_pipeline import AdmissionPipelineRejected
+    pipeline, _, assets = setup(tmp_path)
+    assets.register("SYNTH-OTHER", sha256(b"other").hexdigest(), sha256(b"other-code").hexdigest(),
+                    event_id="SYNTH-OTHER-REG", now=NOW)
+    with pytest.raises(AdmissionPipelineRejected, match="code"):
+        pipeline.review_candidate(asset_id="SYNTH-OTHER", event_id="SYNTH-OTHER-REVIEW",
+                                  now=NOW, **args())
+    assert assets.get("SYNTH-OTHER").state == AssetState.CANDIDATE
