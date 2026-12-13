@@ -31,4 +31,4 @@
 
 ## 4. Synthetic order intent lifecycle G-A slice (2026-12-13)
 
-- [ ] 4.1 Persist RECORDED→MATCHED/REJECTED/CANCELLED lifecycle under the same SafetyControl authority transaction; require SHA-256 evidence digest for MATCHED, canonical reason for REJECTED/CANCELLED; terminal state immutable and exact retries idempotent. Implementation: `poc/replay/simulated_order_journal.py`; tests: `tests/unit/test_m02_simulated_order_authority.py`. GitHub Actions run 49086153771 PASS. This is local synthetic intent journaling only; AT11/REP-10/M02-V remain open.
+- [x] 4.1 Persist RECORDED→MATCHED/REJECTED/CANCELLED lifecycle under the same SafetyControl authority transaction; require SHA-256 evidence digest for MATCHED, canonical reason for REJECTED/CANCELLED; terminal state immutable and exact retries idempotent. Implementation: `poc/replay/simulated_order_journal.py`; tests: `tests/unit/test_m02_simulated_order_authority.py`. GitHub Actions run 49086153771 PASS. This is local synthetic intent journaling only; AT11/REP-10/M02-V remain open.
