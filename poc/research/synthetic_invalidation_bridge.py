@@ -69,9 +69,10 @@ class SyntheticInvalidationBridge:
                 "ON CONFLICT(asset_id, memory_id) DO NOTHING", (asset_id, memory_id)
             )
 
-    def request_invalidation(
+    def enqueue_invalidation(
         self, asset_id: str, reason: str, *, event_id: str, at: datetime
-    ) -> int:
+    ) -> None:
+        """Persist the intent only; a later drain completes the asset and memory effects."""
         _id(asset_id); _id(event_id)
         if not isinstance(reason, str) or not re.fullmatch(r"[A-Z][A-Z0-9_]{1,63}", reason):
             raise PropagationRejected("canonical invalidation reason required")
@@ -93,9 +94,12 @@ class SyntheticInvalidationBridge:
                     "VALUES(?, ?, ?, ?, 'PENDING')", (event_id, *expected)
                 )
             conn.commit()
-        # The durable outbox intent exists before the asset state change. drain() can
-        # safely finish the operation if this process exits immediately after this call.
-        self._assets.invalidate(asset_id, reason, event_id=event_id, now=at)
+
+    def request_invalidation(
+        self, asset_id: str, reason: str, *, event_id: str, at: datetime
+    ) -> int:
+        # The durable outbox intent exists before either module is mutated.
+        self.enqueue_invalidation(asset_id, reason, event_id=event_id, at=at)
         return self.drain(event_id=event_id)
 
     def drain(self, *, event_id: str | None = None) -> int:
