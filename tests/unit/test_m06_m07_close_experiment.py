@@ -146,3 +146,30 @@ def test_terminal_insert_failure_rolls_back_result_and_preserves_attempt(inputs)
         ]
     with pytest.raises(RegistrationConflict):
         experiment.run(**args)
+
+
+def test_dual_reconciliation_is_required_and_persisted(inputs):
+    path, args = inputs
+    result = SyntheticCloseExperiment(path, clock=lambda: NOW).run(**args)
+    register = SyntheticExperimentRegister(path)
+    evidence = json.loads(register.evidence(result))
+    assert evidence["schema"] == 2
+    assert evidence["reconciliation"] == "EXACT_MATCH"
+
+
+def test_reconciliation_failure_is_archived_without_success_evidence(inputs, monkeypatch):
+    from poc.backtest import synthetic_batch_accounting as batch
+    path, args = inputs
+    original = batch.accounts_at_next_close
+    def inconsistent(*a):
+        result = original(*a)
+        return replace(result, total_fees=result.total_fees+1)
+    monkeypatch.setattr(batch, "accounts_at_next_close", inconsistent)
+    with pytest.raises(batch.ReconciliationMismatch, match="total_fees"):
+        SyntheticCloseExperiment(path, clock=lambda: NOW).run(**args)
+    register = SyntheticExperimentRegister(path)
+    (attempt,) = register.attempts(args["protocol_id"])
+    assert attempt.outcome.kind is OutcomeKind.FAILED
+    assert attempt.outcome.detail == StopReason.RECONCILIATION_MISMATCH
+    with closing(sqlite3.connect(path)) as conn:
+        assert conn.execute("SELECT digest FROM synthetic_experiment_evidence").fetchall() == [(attempt.protocol.parameters_ref,)]

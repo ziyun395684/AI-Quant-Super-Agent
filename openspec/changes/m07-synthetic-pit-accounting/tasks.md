@@ -8,3 +8,5 @@
 - [ ] 2.2 AT04 G1–G5：NOT_RUN；仅两个合成精确指标。责任 M07+M06/M08；在冻结协议、无泄漏 OOS 划分、样本和授权数据、独立审计就绪后补八维评价、金标准指标、压力、滚动稳健性及 DSR/PBO 适用性，不自动确定阈值。
 
 - [ ] 3.1 Independent batch arithmetic versus sequential fixed close fixture, exact full-result reconciliation and mismatch rejection. CI pending; formal dual engine remains open.
+
+- [ ] 3.2 Require exact dual-path reconciliation in registered experiment execution; version evaluation reference, persist successful reconciliation marker and distinct mismatch failure reason. CI pending.

@@ -11,8 +11,8 @@ from pathlib import Path
 from poc.backtest.synthetic_close_accounting import (
     CloseStep,
     FixedThreshold,
-    accounts_at_next_close,
 )
+from poc.backtest.synthetic_batch_accounting import reconcile, ReconciliationMismatch
 from poc.data.synthetic_pit import NotAvailable
 from poc.data.synthetic_snapshot_store import SyntheticSnapshotStore
 from poc.research.synthetic_experiment_register import (
@@ -25,7 +25,7 @@ from poc.research.synthetic_experiment_register import (
 )
 
 _STRATEGY = sha256(b"synthetic-fixed-threshold-next-close-v1").hexdigest()
-_EVALUATION = sha256(b"synthetic-total-return-and-peak-drawdown-v1").hexdigest()
+_EVALUATION = sha256(b"synthetic-dual-accounting-reconciliation-v2").hexdigest()
 
 
 def _utc_now() -> datetime:
@@ -83,8 +83,11 @@ class SyntheticCloseExperiment:
         if not self._register.claim_start(attempt_id, protocol_id, started_at=self._clock()):
             raise RegistrationConflict("attempt was already registered")
         try:
-            result = accounts_at_next_close(self._snapshots, steps, config)
-            evidence = _encode({"schema": 1, "result": asdict(result)})
+            result = reconcile(self._snapshots, steps, config)
+            evidence = _encode({"schema": 2, "reconciliation": "EXACT_MATCH", "result": asdict(result)})
+        except ReconciliationMismatch:
+            self._fail(attempt_id, StopReason.RECONCILIATION_MISMATCH)
+            raise
         except (KeyError, NotAvailable, ValueError):
             self._fail(attempt_id, StopReason.INVALID_INPUT)
             raise

@@ -48,6 +48,10 @@ def batch_accounting(store: SyntheticSnapshotStore, steps: tuple[CloseStep, ...]
                          max(Fraction(peak-e,peak) for peak,e in zip(peaks,equity)))
 
 
+class ReconciliationMismatch(ValueError):
+    """Independent accounting paths disagree."""
+
+
 def reconcile(store, steps, config) -> FixtureResult:
     """Reject any difference in the complete result, not just headline metrics."""
     batch = batch_accounting(store, steps, config)
@@ -55,5 +59,5 @@ def reconcile(store, steps, config) -> FixtureResult:
     differences = [field.name for field in fields(FixtureResult)
                    if getattr(batch, field.name) != getattr(event, field.name)]
     if differences:
-        raise ValueError("synthetic engine mismatch: " + ",".join(differences))
+        raise ReconciliationMismatch("synthetic engine mismatch: " + ",".join(differences))
     return event

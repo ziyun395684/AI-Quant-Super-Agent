@@ -548,3 +548,7 @@
 
 ## M07 independent batch arithmetic and reconciliation
 - Prior M06/M15 CI 49091822111 PASS. Added independent batch arithmetic for the fixed close fixture, exact full-result reconciliation with existing sequential accounting, and seven parameterized regression cases. CI pending. Shared snapshot reader and fixed strategy only; not a production dual engine, no vectorized dependency, no formal AT04 or G1–G5.
+
+
+## M06/M07 mandatory synthetic reconciliation
+- Prior CI 49092016845 PASS. Experiment execution now requires exact dual-path reconciliation before successful evidence commit; versioned evaluation reference and result schema, distinct durable failure reason for mismatch, two integration tests. Existing protocol IDs frozen under v1 cannot silently change evaluation reference; use a new protocol ID. CI pending. No formal dual engine or AT04 claim; mismatch field details currently exception-only.
