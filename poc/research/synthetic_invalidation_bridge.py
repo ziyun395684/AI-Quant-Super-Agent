@@ -22,7 +22,12 @@ class PropagationRejected(ValueError):
 
 def _id(value: str) -> None:
     if not isinstance(value, str) or re.fullmatch(r"SYNTH-[A-Z0-9-]{1,48}", value) is None:
-        raise PropagationRejected("synthetic asset and memory identifiers required")
+        raise PropagationRejected("synthetic asset/event identifier required")
+
+
+def _memory_id(value: str) -> None:
+    if not isinstance(value, str) or re.fullmatch(r"[A-Z][A-Z0-9_-]{1,31}", value) is None:
+        raise PropagationRejected("valid memory identifier required")
 
 
 class SyntheticInvalidationBridge:
@@ -53,7 +58,7 @@ class SyntheticInvalidationBridge:
         return sqlite3.connect(self._database, timeout=10, isolation_level=None)
 
     def link(self, asset_id: str, memory_id: str) -> None:
-        _id(asset_id); _id(memory_id)
+        _id(asset_id); _memory_id(memory_id)
         asset = self._assets.get(asset_id)
         memory = self._memories.get(memory_id, actor="A02", as_of=datetime.now().astimezone())
         if asset.state in (AssetState.INVALIDATED, AssetState.ARCHIVED):
@@ -122,7 +127,9 @@ class SyntheticInvalidationBridge:
                 ).hexdigest()
                 self._memories.invalidate(
                     memory_id, reason_digest=reason_digest, at=at,
-                    event_id=f"{current_event[:38]}-{memory_id[-8:]}",
+                    event_id="INV_" + __import__("hashlib").sha256(
+                    f"{current_event}:{memory_id}".encode()
+                ).hexdigest()[:24].upper(),
                 )
             with closing(self._connect()) as conn, conn:
                 conn.execute(
