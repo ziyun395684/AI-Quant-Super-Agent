@@ -81,3 +81,23 @@ def test_missing_or_tampered_bound_review_is_rejected(tmp_path):
         )
     with pytest.raises(DossierRejected, match="digest"):
         exporter.export("SYNTH-ASSET", created_at=NOW)
+
+
+def test_tampered_lifecycle_event_is_rejected(tmp_path):
+    import sqlite3
+    assets, _, exporter = setup(tmp_path)
+    assets.register('SYNTH-ASSET', D1, D2, event_id='SYNTH-REG', now=NOW)
+    with sqlite3.connect(tmp_path / 'dossier.sqlite') as conn:
+        conn.execute('UPDATE synthetic_asset_events SET payload=? WHERE event_id=?', (b'{}', 'SYNTH-REG'))
+    with pytest.raises(DossierRejected, match='lifecycle evidence'):
+        exporter.export('SYNTH-ASSET', created_at=NOW)
+
+
+def test_missing_lifecycle_event_is_rejected(tmp_path):
+    import sqlite3
+    assets, _, exporter = setup(tmp_path)
+    assets.register('SYNTH-ASSET', D1, D2, event_id='SYNTH-REG', now=NOW)
+    with sqlite3.connect(tmp_path / 'dossier.sqlite') as conn:
+        conn.execute('DELETE FROM synthetic_asset_events WHERE event_id=?', ('SYNTH-REG',))
+    with pytest.raises(DossierRejected, match='lifecycle evidence'):
+        exporter.export('SYNTH-ASSET', created_at=NOW)
