@@ -25,9 +25,9 @@ def setup(tmp_path, cash="100"):
 
 def test_atomic_fill_and_restart(tmp_path):
     service,order=setup(tmp_path)
-    assert service.advance(RUN,1,ACCOUNT,order)
+    assert service._advance_fixture(RUN,1,ACCOUNT,order)
     reopened=FrozenPlanExecution(service.database)
-    assert reopened.advance(RUN,1,ACCOUNT,order) is False
+    assert reopened._advance_fixture(RUN,1,ACCOUNT,order) is False
     assert reopened.ledger.snapshot(ACCOUNT).cash == Decimal("79.98")
     with pytest.raises(ValueError,match="already filled"):
         reopened.advance(RUN,2,ACCOUNT,order)
@@ -66,3 +66,9 @@ def test_guarded_execution_obeys_stop_and_stale_fence(tmp_path):
         service.advance_guarded(control, RUN, 2, ACCOUNT, replace(order, ordinal=2), fencing_token=running.fencing_token)
     assert service.ledger.snapshot(ACCOUNT).ledger_entries == 1
     engine.dispose()
+
+
+def test_public_unguarded_advance_is_not_exposed(tmp_path):
+    service, order = setup(tmp_path)
+    assert not hasattr(service, "advance")
+    assert callable(service.advance_guarded)

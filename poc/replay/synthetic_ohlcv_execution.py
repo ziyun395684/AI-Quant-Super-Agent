@@ -37,8 +37,8 @@ class FrozenPlanExecution:
             authority.assert_allowed(txn, fencing_token)
             return self._advance(raw, run_id, sequence, account_id, order)
 
-    def advance(self, run_id: str, sequence: int, account_id: str, order: SyntheticLimitOrder):
-        """Offline fixture only; not an authorized execution endpoint."""
+    def _advance_fixture(self, run_id: str, sequence: int, account_id: str, order: SyntheticLimitOrder):
+        """Unprotected fixture helper. Never expose as an application execution API."""
         with closing(sqlite3.connect(self.database, isolation_level=None)) as conn:
             conn.execute("PRAGMA foreign_keys=ON")
             conn.execute("BEGIN IMMEDIATE")

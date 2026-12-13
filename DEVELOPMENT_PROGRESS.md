@@ -439,3 +439,8 @@
 ## 2026-12-13 — M02/M09 guarded execution adapter
 - CI 49085404209 passed. Added trusted local SQLite guarded adapter using existing SafetyControl and same physical transaction for matching effects. Rejects different authority database; STOP/stale fence regression added. CI pending.
 - Offline unguarded fixture remains callable, protected deployment and all order exits not closed; AT11/REP-10 and G7-A remain open. Next: seal fixture bypass and persist order intent.
+
+
+## 2026-12-13 — M02/M09 execution boundary hardening
+- Guarded adapter CI 49085624519 passed. Removed public unguarded `advance` method; unprotected execution now explicitly private fixture helper, while public execution path is `advance_guarded` requiring SafetyControl and same SQLite transaction. Tests updated to call fixture helper only and assert public bypass is absent.
+- Python-private helper is not a security boundary; package is still local PoC, not deployed protected service. All external/application callers must use guarded adapter. AT11/REP-10 and M02-V remain open. CI pending.
