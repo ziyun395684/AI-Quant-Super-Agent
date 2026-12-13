@@ -593,3 +593,6 @@
 - MASTER_TODO review: M00/M01 limited acceptance complete; M02–M16 remain partial/open; M17 not accepted. M04 accumulated unverified changes; stop optional refinements and prioritize regression closure. Queue BATCH-01 M09 remains ready pending evidence; do not mark complete without CI.
 - M09 runtime now checks contiguous receipt coverage and frozen snapshot identity before advancing/retrying; three corruption regressions added. CI pending. No real orders/data/model access.
 - Read-back of actual CI workflow shows push trigger still present; earlier claim of removal was incorrect. Keep automatic develop CI for this consolidated verification batch; avoid further pushes until results inspected.
+
+## 2026-12-13 — consolidated regression correction
+- CI 49098314422: 517 passed / 2 failed; frontend PASS. Both failures caused by creating wakeup scan index before adding legacy status column. Moved index creation after additive migration. No new optional M04 scope. Full regression pending.

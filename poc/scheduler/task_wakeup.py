@@ -22,13 +22,14 @@ class SyntheticTaskWakeups:
         self.journal.initialize()
         with self.engine.begin() as conn:
             conn.exec_driver_sql("CREATE TABLE IF NOT EXISTS m04_task_wakeups (event_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, state TEXT NOT NULL, available_at TEXT NOT NULL, lease_owner TEXT, lease_until TEXT, attempts INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'READY', acknowledged_by TEXT, acknowledged_at TEXT, journal_bound INTEGER NOT NULL DEFAULT 0)")
-            conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS m04_wakeup_scan ON m04_task_wakeups(status,available_at,event_id)")
             columns = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(m04_task_wakeups)").fetchall()}
             for name, definition in (("status", "TEXT NOT NULL DEFAULT 'READY'"), ("acknowledged_by", "TEXT"), ("acknowledged_at", "TEXT"), ("journal_bound", "INTEGER NOT NULL DEFAULT 0")):
                 if name not in columns:
                     conn.exec_driver_sql(f"ALTER TABLE m04_task_wakeups ADD COLUMN {name} {definition}")
             if "journal_bound" not in columns:
                 conn.exec_driver_sql("UPDATE m04_task_wakeups SET journal_bound=1 WHERE event_id IN (SELECT event_id FROM aqs_outbox_events WHERE aggregate_id LIKE 'synthetic-task:%')")
+
+            conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS m04_wakeup_scan ON m04_task_wakeups(status,available_at,event_id)")
 
     def consume(self, event: Event) -> bool:
         if not isinstance(event, Event) or not event.event_type.startswith("synthetic.task."):
