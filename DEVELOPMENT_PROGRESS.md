@@ -361,3 +361,10 @@
 - Added `poc/scheduler/agent_dispatcher.py`: connects A00–A09 deterministic role routing to durable task journal claim/lease; supports heartbeat, checkpoint, success and failure transitions; enforces tool allowlists before claim and validates dispatch receipt against task/lease identity.
 - Added `tests/unit/test_m04_agent_dispatcher.py` (5 cases) and `docs/poc-reports/M04-SYNTHETIC-AGENT-DISPATCHER-REPORT.md`.
 - Boundary: local synthetic journal; no LLM invocation, worker process, tool execution or production identity. Work type persistence/recovery remains open. CI pending.
+
+
+## 2026-12-13 — M10 synthetic research dossier export
+
+- Added `poc/assets/synthetic_dossier.py`: deterministic JSON export binds candidate/code digests, lifecycle events, invalidation reason and exact M08 review manifest digest. Excludes source code bytes and blind raw data; embeds explicit synthetic/non-qualification/no-live-trading limitations.
+- Added `tests/unit/test_m10_synthetic_dossier.py` (4 cases) and `docs/poc-reports/M10-SYNTHETIC-RESEARCH-DOSSIER-REPORT.md`.
+- Boundary: not a signed/tamper-proof production artifact; asset lifecycle chain and formal R remain unverified. CI pending.

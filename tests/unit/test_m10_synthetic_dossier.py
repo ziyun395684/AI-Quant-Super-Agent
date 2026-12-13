@@ -1,0 +1,76 @@
+import json
+from datetime import UTC, datetime
+from hashlib import sha256
+
+import pytest
+
+from poc.assets.synthetic_registry import SyntheticAssetRegistry
+from poc.audit.synthetic_review import ReviewDecision, ReviewRecord, SyntheticReviewLedger
+from poc.assets.synthetic_dossier import DossierRejected, SyntheticDossierExporter
+
+NOW = datetime(2026, 12, 13, tzinfo=UTC)
+D1 = sha256(b"candidate").hexdigest()
+D2 = sha256(b"code").hexdigest()
+D3 = sha256(b"submission").hexdigest()
+D4 = sha256(b"evidence").hexdigest()
+
+
+def setup(tmp_path):
+    db = tmp_path / "dossier.sqlite"
+    reviews = SyntheticReviewLedger(db)
+    assets = SyntheticAssetRegistry(db, reviews)
+    exporter = SyntheticDossierExporter(assets, reviews)
+    return assets, reviews, exporter
+
+
+def test_candidate_dossier_is_deterministic_and_redacted(tmp_path):
+    assets, _, exporter = setup(tmp_path)
+    assets.register("SYNTH-ASSET", D1, D2, event_id="SYNTH-REG", now=NOW)
+    first = exporter.export("SYNTH-ASSET", created_at=NOW)
+    second = exporter.export("SYNTH-ASSET", created_at=NOW)
+    assert first == second
+    document = json.loads(first.payload)
+    assert document["asset"]["candidate_digest"] == D1
+    assert "blind_raw_data" not in document
+    assert "code" not in document
+    assert first.digest == sha256(first.payload).hexdigest()
+
+
+def test_reviewed_dossier_binds_exact_review_record(tmp_path):
+    assets, reviews, exporter = setup(tmp_path)
+    record = ReviewRecord(
+        review_id="SYNTH-REVIEW", candidate_id="SYNTH-CANDIDATE",
+        reviewer_id="SYNTH-REVIEWER", submission_digest=D3, evidence_digest=D4,
+        decision=ReviewDecision.PASS, hard_failures=(), reason_code="GATES_PASS",
+        created_at=NOW,
+    )
+    reviews.append(record)
+    assets.register("SYNTH-ASSET", D1, D2, event_id="SYNTH-REG", now=NOW)
+    assets.attach_review("SYNTH-ASSET", "SYNTH-REVIEW", event_id="SYNTH-REVIEW-EVENT", now=NOW)
+    dossier = exporter.export("SYNTH-ASSET", created_at=NOW)
+    document = json.loads(dossier.payload)
+    assert document["asset"]["review"]["review_digest"] == sha256(record.manifest()).hexdigest()
+    assert document["limitations"]
+
+
+def test_invalidated_asset_dossier_preserves_invalidation_reason(tmp_path):
+    assets, _, exporter = setup(tmp_path)
+    assets.register("SYNTH-ASSET", D1, D2, event_id="SYNTH-REG", now=NOW)
+    assets.invalidate("SYNTH-ASSET", "SOURCE_INVALIDATED", event_id="SYNTH-INVALID", now=NOW)
+    document = json.loads(exporter.export("SYNTH-ASSET", created_at=NOW).payload)
+    assert document["asset"]["state"] == "INVALIDATED"
+    assert document["asset"]["invalidation_reason"] == "SOURCE_INVALIDATED"
+
+
+def test_missing_or_tampered_bound_review_is_rejected(tmp_path):
+    assets, reviews, exporter = setup(tmp_path)
+    assets.register("SYNTH-ASSET", D1, D2, event_id="SYNTH-REG", now=NOW)
+    reviews.append(ReviewRecord(
+        review_id="SYNTH-REVIEW", candidate_id="SYNTH-CANDIDATE",
+        reviewer_id="SYNTH-REVIEWER", submission_digest=D3, evidence_digest=D4,
+        decision=ReviewDecision.PASS, hard_failures=(), reason_code="GATES_PASS",
+        created_at=NOW,
+    ))
+    assets.attach_review("SYNTH-ASSET", "SYNTH-REVIEW", event_id="SYNTH-REVIEW-EVENT", now=NOW)
+    with pytest.raises(DossierRejected):
+        exporter.export("SYNTH-ASSET", created_at=NOW.replace(year=2027))

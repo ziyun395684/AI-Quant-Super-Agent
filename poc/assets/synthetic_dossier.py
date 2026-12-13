@@ -1,0 +1,82 @@
+"""Deterministic, redacted research dossier export for synthetic strategy assets."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from hashlib import sha256
+import json
+
+from poc.assets.synthetic_registry import SyntheticAssetRegistry
+from poc.audit.synthetic_review import SyntheticReviewLedger
+
+
+class DossierRejected(ValueError):
+    """The asset cannot produce a consistent synthetic research dossier."""
+
+
+@dataclass(frozen=True, slots=True)
+class ResearchDossier:
+    asset_id: str
+    payload: bytes
+    digest: str
+    created_at: datetime
+
+
+class SyntheticDossierExporter:
+    """Export only provenance digests and lifecycle metadata, never blind raw data."""
+
+    def __init__(self, assets: SyntheticAssetRegistry, reviews: SyntheticReviewLedger) -> None:
+        self._assets = assets
+        self._reviews = reviews
+
+    def export(self, asset_id: str, *, created_at: datetime) -> ResearchDossier:
+        if not isinstance(created_at, datetime) or created_at.utcoffset() is None:
+            raise DossierRejected("timezone-aware export timestamp required")
+        timestamp = created_at.astimezone(UTC)
+        asset = self._assets.get(asset_id)
+        events = self._assets.events(asset_id)
+        review = None
+        if asset.review_id is not None:
+            try:
+                record = self._reviews.get(asset.review_id)
+            except (KeyError, ValueError) as exc:
+                raise DossierRejected("bound synthetic review record is unavailable") from exc
+            review_manifest = record.manifest()
+            review_digest = sha256(review_manifest).hexdigest()
+            if review_digest != asset.review_digest:
+                raise DossierRejected("asset review digest does not match review ledger")
+            review = {
+                "review_id": record.review_id,
+                "decision": record.decision.value,
+                "reviewer_fixture": record.reviewer_id,
+                "submission_digest": record.submission_digest,
+                "evidence_digest": record.evidence_digest,
+                "review_digest": review_digest,
+                "reason_code": record.reason_code,
+                "hard_failures": list(record.hard_failures),
+            }
+        document = {
+            "schema_version": 1,
+            "exported_at": timestamp.isoformat(timespec="microseconds"),
+            "asset": {
+                "asset_id": asset.asset_id,
+                "candidate_digest": asset.candidate_digest,
+                "code_digest": asset.code_digest,
+                "state": asset.state,
+                "review": review,
+                "invalidation_reason": asset.invalidation_reason,
+                "updated_at": asset.updated_at.astimezone(UTC).isoformat(timespec="microseconds"),
+            },
+            "lifecycle_events": [
+                {"event_id": event_id, "event_type": event_type, "event_digest": event_digest}
+                for event_id, event_type, event_digest in events
+            ],
+            "limitations": [
+                "synthetic_fixture_only",
+                "not_formal_research_qualification",
+                "no_blind_raw_data",
+                "no_live_trading_permission",
+            ],
+        }
+        payload = json.dumps(document, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+        return ResearchDossier(asset_id, payload, sha256(payload).hexdigest(), timestamp)
