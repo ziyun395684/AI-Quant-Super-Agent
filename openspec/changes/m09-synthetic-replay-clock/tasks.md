@@ -11,3 +11,8 @@
 ## 3. Synthetic limit matching G-A slice (2026-12-13)
 
 - [ ] 3.1 Add deterministic synthetic-only OHLC limit matching, tick/fee/volume rules and event/availability-time guards. Implementation: `poc/replay/synthetic_matching.py`; tests: `tests/unit/test_m09_synthetic_matching.py`; report: `docs/poc-reports/M09-SYNTHETIC-MATCHING-REPORT.md`. Mark complete only after GitHub Actions reports the focused tests and full unit suite passing. This does not satisfy formal matching/account integration or M09-V.
+
+
+## 4. Synthetic account ledger G-A slice (2026-12-13)
+
+- [ ] 4.1 Add synthetic-only persistent cash/position ledger with atomic fill accounting, idempotency, conflict rejection and recovery tests. Implementation: `poc/replay/synthetic_ledger.py`; tests: `tests/unit/test_m09_synthetic_ledger.py`; report: `docs/poc-reports/M09-SYNTHETIC-LEDGER-REPORT.md`. Mark complete only after CI success. Replay-cursor/account atomic integration and formal M09-V remain outstanding.

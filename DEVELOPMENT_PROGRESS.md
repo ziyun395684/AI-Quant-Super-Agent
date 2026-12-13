@@ -289,3 +289,11 @@
 - Added `tests/unit/test_m09_synthetic_matching.py` with 10 focused cases covering buy/sell touch, gap-open price improvement, untouched limit, insufficient volume, future availability, same-bar rejection, invalid OHLC and determinism.
 - Added `docs/poc-reports/M09-SYNTHETIC-MATCHING-REPORT.md` documenting scope and limitations. This is a local deterministic matching slice only; it does not provide a broker route, production account ledger, partial fills, queue priority or real-market validation.
 - GitHub commits on `develop`: `05c4a7d` matcher, `a93f8d0` tests, `a7be52c` report. CI result pending at the time of this progress entry; do not mark M09-V or AT06 passed.
+
+
+## 2026-12-13 — M09 synthetic account ledger
+
+- Added `poc/replay/synthetic_ledger.py`: persistent synthetic cash/long-position ledger; weighted-average cost; exact-fill idempotency; fill identity conflict rejection; cash sufficiency and sell-position checks; atomic account/position/fill/ledger writes under SQLite `BEGIN IMMEDIATE`.
+- Added `tests/unit/test_m09_synthetic_ledger.py` (8 cases): buy accounting, sell/realized P&L, duplicate delivery, identity conflict, insufficient cash rollback, oversell rollback, idempotent account creation, reopen persistence.
+- Added `docs/poc-reports/M09-SYNTHETIC-LEDGER-REPORT.md`. Important boundary: ledger effects are not yet atomically committed with the replay cursor; futures margin/shorting/corporate actions and any real broker route are excluded. This is not M09-V.
+- CI prior to this batch: run 49074468128 succeeded (Python 3.11 unit suite and frontend build). New ledger tests await the next CI run.
