@@ -13,4 +13,4 @@
 
 ## 3. Ten-agent role roster G-A slice (2026-12-13)
 
-- [ ] 3.1 Declare A00–A09 roles, typed task categories, unique default routing, tool allowlists, A06-only blind-data/research approval and immutable permission policy. Implementation: `poc/scheduler/agent_roster.py`; tests: `tests/unit/test_m04_agent_roster.py`; report: `docs/poc-reports/M04-TEN-AGENT-ROUTER-REPORT.md`. Mark complete only after CI success. Model invocation and worker execution remain separate tasks.
+- [x] 3.1 Declare A00–A09 roles, typed task categories, unique default routing, tool allowlists, A06-only blind-data/research approval and immutable permission policy. Implementation: `poc/scheduler/agent_roster.py`; tests: `tests/unit/test_m04_agent_roster.py`; report: `docs/poc-reports/M04-TEN-AGENT-ROUTER-REPORT.md`. Mark complete only after CI success. Model invocation and worker execution remain separate tasks.
