@@ -476,3 +476,8 @@
 - Prior CI 49086450162 passed for M02/M09 order lifecycle. Added M10 asset event payload digest verification and lifecycle projection reconstruction; dossier export now fails closed on missing/tampered/inconsistent event history. Added two tamper tests.
 - Added M10→M11 partial propagation retry test and private-memory link rejection; canonicalized outbox timestamps to UTC.
 - CI 49086791046 failed one test assertion only (expected message regex "digest" did not match the broader fail-closed lifecycle error); 473 tests passed, frontend build passed. Assertion corrected in commit 30e38bb. Latest CI run 49086930511 pending. M10/M11 formal acceptance remains open.
+
+
+## 2026-12-13 — M10/M11 G-A slice CI verified
+- CI 49086930511: Python 3.11 unit tests PASS; frontend typecheck/production build PASS. This run includes asset lifecycle payload digest + state projection verification, dossier fail-closed tamper tests, M10→M11 partial propagation retry and private-memory link rejection, and UTC outbox timestamp normalization.
+- OpenSpec M10 task 6.1 and M11 task 5.1 checked for these synthetic G-A slices only. M10 formal provenance/qualification, M11 protected ACL/event-bus/transitive lineage, and M08 independent review remain open.
