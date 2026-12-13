@@ -497,3 +497,9 @@
 ## 2026-12-13 — M15 synthetic research delivery orchestration
 - Added one M15 service connecting frozen M08 review → M10 candidate promotion → integrity-verified redacted dossier export. REJECT/INCONCLUSIVE never produce a dossier and never promote the candidate. Three integration tests added; CI pending.
 - Fixed synthetic G-A slice only; does not cover live opportunity scanning, protected worker identity, actual dual-engine backtests, independent production audit, real research qualification or AT01–12/M15-V.
+
+
+## 2026-12-13 — M15 synthetic review-to-delivery batch CI verified
+- CI 49087997855: Python 3.11 unit tests PASS; frontend typecheck/production build PASS.
+- New M15 orchestrator connects M08 frozen review, M10 asset admission and verified redacted dossier. PASS binds review digest, promotes and exports; REJECT/INCONCLUSIVE neither promote nor export. Three integration tests passed.
+- M15 G-A task 3.1 recorded complete. Formal M15 AT01–12, actual opportunity scanning, protected roles, live/authorized data, real dual-backtest, independent audit and M15-V remain open. No OpenSpec change archived.

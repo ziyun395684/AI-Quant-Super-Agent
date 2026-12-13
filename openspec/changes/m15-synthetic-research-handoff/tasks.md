@@ -7,3 +7,8 @@
 
 - [ ] 2.1 POC-24 / AT01–08：PARTIAL。责任 M15+M03/M04/M05/M06/M07/M08/M09/M10/M11；实际机会、受控角色执行、真实 AI/授权数据、真正独立审计和模拟账户就绪后联验全流程及有效零资产。合成预检不写资格。
 - [ ] 2.2 POC-24 / AT09–12：NOT_RUN。责任 M15+M02/M12/M13/M14；独立预算、停止与权限权威及实际服务/UI 就绪后，验证实际任务/账本、失败恢复、指令回执和不泄漏。
+
+
+## 3. M15 review-to-delivery orchestration G-A slice (2026-12-13)
+
+- [x] 3.1 Connect frozen M08 review → M10 asset admission → integrity-verified redacted dossier export. PASS alone may promote/export; REJECT and INCONCLUSIVE remain candidate-only and produce no dossier. Implementation: `poc/assets/synthetic_research_delivery.py`; tests: `tests/unit/test_m15_synthetic_research_delivery.py`; CI run 49087997855 PASS. Synthetic G-A only; no formal qualification, independent reviewer identity, real opportunity scanning or M15-V.
