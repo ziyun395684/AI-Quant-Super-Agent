@@ -470,3 +470,9 @@
 - CI run 49086153771: Python 3.11 unit tests PASS; frontend typecheck/production build PASS. It verified guarded-only public replay execution and RECORDED→MATCHED/REJECTED/CANCELLED lifecycle with STOP/fence checks.
 - Follow-up run 49086348725: Python 3.11 unit tests PASS; frontend typecheck/production build PASS. Added REJECTED/CANCELLED terminal-state, exact retry, noncanonical reason and unknown status tests.
 - OpenSpec M02 task 4.1 and M09 tasks 6.1/6.2 marked complete for this synthetic G-A slice only. No OpenSpec change archived. Production protected identity, all order exits, AT11/REP-10 and M02-V/M09-V remain open.
+
+
+## 2026-12-13 — M10 lifecycle evidence and M10→M11 propagation hardening
+- Prior CI 49086450162 passed for M02/M09 order lifecycle. Added M10 asset event payload digest verification and lifecycle projection reconstruction; dossier export now fails closed on missing/tampered/inconsistent event history. Added two tamper tests.
+- Added M10→M11 partial propagation retry test and private-memory link rejection; canonicalized outbox timestamps to UTC.
+- CI 49086791046 failed one test assertion only (expected message regex "digest" did not match the broader fail-closed lifecycle error); 473 tests passed, frontend build passed. Assertion corrected in commit 30e38bb. Latest CI run 49086930511 pending. M10/M11 formal acceptance remains open.

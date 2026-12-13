@@ -21,3 +21,8 @@
 ## 4. M10→M11 invalidation integration G-A slice (2026-12-13)
 
 - [ ] 4.1 Consume durable M10 asset invalidation outbox and invalidate linked M11 memories idempotently. Shared test fixture only; production event bus and full transitive knowledge invalidation remain open.
+
+
+## 5. M10→M11 outbox recovery and scope G-A slice (2026-12-13)
+
+- [ ] 5.1 Verify partial propagation recovery when a linked memory has already been invalidated, and reject links to another agent's private memory. Implementation: `poc/research/synthetic_invalidation_bridge.py`; tests: `tests/unit/test_m10_m11_invalidation_bridge.py`. CI pending. Sequential SQLite outbox only; production event bus, concurrency and transitive lineage remain open.

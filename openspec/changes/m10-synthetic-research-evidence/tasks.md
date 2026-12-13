@@ -20,3 +20,8 @@
 ## 5. M10→M11 invalidation propagation G-A slice (2026-12-13)
 
 - [ ] 5.1 Persist asset invalidation intent before state mutation and retry linked memory invalidation from an outbox. Implementation: `poc/research/synthetic_invalidation_bridge.py`; tests: `tests/unit/test_m10_m11_invalidation_bridge.py`; report: `docs/poc-reports/M10-M11-SYNTHETIC-INVALIDATION-BRIDGE-REPORT.md`. Mark complete only after CI success; this is sequential local outbox processing, not distributed atomicity.
+
+
+## 6. Asset lifecycle evidence verification G-A slice (2026-12-13)
+
+- [ ] 6.1 Verify stored lifecycle payload digests and reconstruct asset state from REGISTERED/REVIEWED/INVALIDATED/ARCHIVED events before dossier export; reject missing, tampered, reordered or projection-mismatched history. Implementation: `poc/assets/synthetic_registry.py`, `poc/assets/synthetic_dossier.py`; tests: `tests/unit/test_m10_synthetic_dossier.py`. CI pending. Local fixture integrity only; DB-admin tamper resistance and signed provenance remain open.
