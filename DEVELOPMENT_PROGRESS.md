@@ -511,3 +511,9 @@
 
 ## 2026-12-13 — M15/M10/M11 deterministic link-test correction
 - CI 49088574325: 476 passed/7 failed. Six failures were existing M10/M11 tests not updated for the new explicit point-in-time `link(..., as_of=...)` contract; one was a stale M15 setup tuple unpack. Updated all affected fixtures to supply explicit NOW and corrected unpack. Frontend build passed. Rerun pending.
+
+
+## 2026-12-13 — M15 delivery and invalidation integration verified
+- CI 49088719036: Python 3.11 unit tests PASS; frontend typecheck/production build PASS. Validated M08 review→M10 asset admission→redacted dossier and subsequent M10→M11 invalidation propagation from the same delivery service.
+- Explicit point-in-time timestamp is now required when linking asset-memory dependencies; no hidden wall-clock dependency. Added integration test that invalidates a delivered asset and linked memory via durable local outbox.
+- M15 task 3.2 marked complete for synthetic G-A only. This is not distributed event-bus atomicity, production ACL or formal M15-V.
