@@ -354,3 +354,10 @@
 - Added `poc/research/synthetic_invalidation_bridge.py`: durable outbox intent precedes M10 asset invalidation; linked M11 knowledge is invalidated idempotently; pending propagation can be drained after interruption; conflicting event IDs are rejected.
 - Added `tests/unit/test_m10_m11_invalidation_bridge.py` (4 cases) and `docs/poc-reports/M10-M11-SYNTHETIC-INVALIDATION-BRIDGE-REPORT.md`.
 - Boundary: sequential retryable SQLite fixture, not a single distributed transaction; no production event bus or full transitive invalidation. Formal M10/M11 acceptance remains open. CI pending.
+
+
+## 2026-12-13 — M04 synthetic agent dispatcher
+
+- Added `poc/scheduler/agent_dispatcher.py`: connects A00–A09 deterministic role routing to durable task journal claim/lease; supports heartbeat, checkpoint, success and failure transitions; enforces tool allowlists before claim and validates dispatch receipt against task/lease identity.
+- Added `tests/unit/test_m04_agent_dispatcher.py` (5 cases) and `docs/poc-reports/M04-SYNTHETIC-AGENT-DISPATCHER-REPORT.md`.
+- Boundary: local synthetic journal; no LLM invocation, worker process, tool execution or production identity. Work type persistence/recovery remains open. CI pending.

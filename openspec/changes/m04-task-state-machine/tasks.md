@@ -14,3 +14,8 @@
 ## 3. Ten-agent role roster G-A slice (2026-12-13)
 
 - [x] 3.1 Declare A00–A09 roles, typed task categories, unique default routing, tool allowlists, A06-only blind-data/research approval and immutable permission policy. Implementation: `poc/scheduler/agent_roster.py`; tests: `tests/unit/test_m04_agent_roster.py`; report: `docs/poc-reports/M04-TEN-AGENT-ROUTER-REPORT.md`. Mark complete only after CI success. Model invocation and worker execution remain separate tasks.
+
+
+## 4. Synthetic agent dispatcher G-A slice (2026-12-13)
+
+- [ ] 4.1 Connect role router to durable task journal claim, lease heartbeat, checkpoint, success/failure; reject tool allowlist violations before claim and reject stale/wrong-task dispatch receipts. Implementation: `poc/scheduler/agent_dispatcher.py`; tests: `tests/unit/test_m04_agent_dispatcher.py`; report: `docs/poc-reports/M04-SYNTHETIC-AGENT-DISPATCHER-REPORT.md`. Mark complete only after CI success. Model invocation and persistent work-type recovery remain open.
