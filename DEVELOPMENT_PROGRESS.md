@@ -424,3 +424,8 @@
 ## 2026-12-13 — M05-01 / M09-01 frozen OHLCV fixture
 - Prior frozen-close CI 49085051155 passed. Added immutable content-addressed OHLCV observation with dataset version, cutoff, ingestion, tick and volume validation; SQLite persistence and digest verification. Four regression tests, CI pending.
 - Single-bar fixture only, no source licensing, revision selection, authoritative replay plan binding or safety integration. AT03/06 remain open. Next READY: bind ordered OHLCV IDs and matching policy to replay plan before execution.
+
+
+## 2026-12-13 — M09-01 frozen matching plan
+- OHLCV CI 49085211197 succeeded. Added immutable ordered OHLCV plan with frozen fee rate, dataset version, run identity, content hash and strict cutoff order; matching reads persisted bars rather than caller-supplied fills. Four regression tests; CI pending.
+- Pure matching fixture only, no cursor/account transaction or independent safety gate. Existing runtime remains separate; no formal AT06/G7-A claim. Next READY: atomic plan-driven account effects and safety gate.
