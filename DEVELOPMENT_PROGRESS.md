@@ -322,3 +322,10 @@
 - PASS requires all seven gates to be current and passing with no recorded blind overlap; nonpassing/expired evidence yields INCONCLUSIVE; blind overlap yields REJECT with a hard-failure code. Candidate artifact or G7-A digest mismatch is rejected.
 - Added `tests/unit/test_m08_synthetic_audit_service.py` (8 focused cases) and `docs/poc-reports/M08-SYNTHETIC-AUDIT-COORDINATOR-REPORT.md`.
 - The review remains synthetic and does not authenticate an independent reviewer, protect blind market data or grant research qualification. M08-V/AT05 remain open. CI pending.
+
+
+## 2026-12-13 — M10 synthetic strategy asset registry
+
+- Added `poc/assets/synthetic_registry.py`: immutable candidate/code digest registration; CANDIDATE → SYNTHETIC_REVIEWED transition requires persisted M08 synthetic PASS and binds review manifest digest; ARCHIVED and INVALIDATED lifecycle states; invalidated assets cannot be resurrected or promoted; append-only lifecycle event receipts with idempotency/conflict checks.
+- Added `tests/unit/test_m10_synthetic_registry.py` (7 focused tests) and `docs/poc-reports/M10-SYNTHETIC-ASSET-REGISTRY-REPORT.md`.
+- Boundary: synthetic review only, no formal R/production qualification, no trading permission, SQLite fixture only; cross-module invalidation propagation remains open. M10-V / AT07 remain open. CI pending.
