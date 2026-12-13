@@ -347,3 +347,10 @@
 - Added `poc/scheduler/agent_roster.py`: explicit A00–A09 PRD role identities, ten typed work categories with exactly one default owner, per-role tool allowlists, A06-only blind-data/research-approval declaration, and prohibition on agent permission changes.
 - Added `tests/unit/test_m04_agent_roster.py` (15 cases) and `docs/poc-reports/M04-TEN-AGENT-ROUTER-REPORT.md`.
 - Router returns deterministic assignment metadata only; it does not invoke models, execute tools, start workers or provide an authentication boundary. M04-V / AT01 remain open. CI pending.
+
+
+## 2026-12-13 — M10→M11 synthetic invalidation bridge
+
+- Added `poc/research/synthetic_invalidation_bridge.py`: durable outbox intent precedes M10 asset invalidation; linked M11 knowledge is invalidated idempotently; pending propagation can be drained after interruption; conflicting event IDs are rejected.
+- Added `tests/unit/test_m10_m11_invalidation_bridge.py` (4 cases) and `docs/poc-reports/M10-M11-SYNTHETIC-INVALIDATION-BRIDGE-REPORT.md`.
+- Boundary: sequential retryable SQLite fixture, not a single distributed transaction; no production event bus or full transitive invalidation. Formal M10/M11 acceptance remains open. CI pending.

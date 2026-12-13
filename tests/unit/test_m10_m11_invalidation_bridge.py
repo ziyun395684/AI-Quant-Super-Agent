@@ -1,0 +1,76 @@
+from datetime import UTC, datetime, timedelta
+from hashlib import sha256
+
+import pytest
+
+from poc.assets.synthetic_registry import SyntheticAssetRegistry, AssetState
+from poc.audit.synthetic_review import ReviewDecision, ReviewRecord, SyntheticReviewLedger
+from poc.memory.synthetic_store import MemoryStatus, MemoryType, MemoryVisibility, SyntheticMemoryStore
+from poc.research.synthetic_invalidation_bridge import (
+    PropagationRejected, SyntheticInvalidationBridge,
+)
+
+NOW = datetime(2026, 12, 13, tzinfo=UTC)
+D1 = sha256(b"candidate").hexdigest()
+D2 = sha256(b"code").hexdigest()
+D3 = sha256(b"source").hexdigest()
+
+
+def setup(tmp_path):
+    db = tmp_path / "cross-module.sqlite"
+    reviews = SyntheticReviewLedger(db)
+    assets = SyntheticAssetRegistry(db, reviews)
+    memories = SyntheticMemoryStore(db)
+    bridge = SyntheticInvalidationBridge(db, assets, memories)
+    assets.register("SYNTH-ASSET", D1, D2, event_id="SYNTH-REG", now=NOW)
+    memories.add("MEMORY_01", MemoryType.STRATEGY, "A02", MemoryVisibility.SHARED,
+                 "candidate research knowledge", D3, experiment_digest=D1,
+                 created_at=NOW, confidence=0.8, event_id="EVENT_CREATE")
+    memories.verify("MEMORY_01", reviewer_agent="A06", verified_at=NOW,
+                    accepted=True, event_id="EVENT_VERIFY")
+    bridge.link("SYNTH-ASSET", "MEMORY_01")
+    return assets, memories, bridge
+
+
+def test_asset_invalidation_propagates_to_linked_memory(tmp_path):
+    assets, memories, bridge = setup(tmp_path)
+    assert bridge.request_invalidation(
+        "SYNTH-ASSET", "SOURCE_INVALIDATED", event_id="SYNTH-INVALIDATE", at=NOW + timedelta(days=1)
+    ) == 1
+    assert assets.get("SYNTH-ASSET").state is AssetState.INVALIDATED
+    with pytest.raises(Exception, match="verified valid"):
+        memories.get("MEMORY_01", actor="A02", as_of=NOW + timedelta(days=2))
+    assert bridge.pending() == 0
+
+
+def test_exact_invalidation_redelivery_is_idempotent(tmp_path):
+    assets, memories, bridge = setup(tmp_path)
+    args = dict(asset_id="SYNTH-ASSET", reason="SOURCE_INVALIDATED",
+                event_id="SYNTH-INVALIDATE", at=NOW + timedelta(days=1))
+    assert bridge.request_invalidation(**args) == 1
+    assert bridge.request_invalidation(**args) == 0
+    assert bridge.pending() == 0
+
+
+def test_outbox_intent_is_durable_before_asset_transition(tmp_path):
+    assets, memories, bridge = setup(tmp_path)
+    with pytest.raises(PropagationRejected):
+        bridge.request_invalidation(
+            "SYNTH-ASSET", "SOURCE_INVALIDATED", event_id="SYNTH-INVALIDATE",
+            at=NOW - timedelta(days=1),
+        )
+    assert bridge.pending() == 1
+    assert bridge.drain() == 1
+    assert bridge.pending() == 0
+    assert assets.get("SYNTH-ASSET").state is AssetState.INVALIDATED
+
+
+def test_event_id_cannot_be_reused_for_another_reason(tmp_path):
+    _, _, bridge = setup(tmp_path)
+    bridge.request_invalidation(
+        "SYNTH-ASSET", "SOURCE_INVALIDATED", event_id="SYNTH-INVALIDATE", at=NOW
+    )
+    with pytest.raises(PropagationRejected, match="conflict"):
+        bridge.request_invalidation(
+            "SYNTH-ASSET", "DATA_REVOKED", event_id="SYNTH-INVALIDATE", at=NOW
+        )
