@@ -95,3 +95,15 @@ def test_conflicting_memory_id_reuse_is_rejected(tmp_path):
             "different content", SOURCE, experiment_digest=EXPERIMENT,
             created_at=NOW, confidence=0.9, event_id="EVENT_OTHER",
         )
+
+
+def test_invalidation_preserves_historical_point_in_time_read(tmp_path):
+    store = SyntheticMemoryStore(tmp_path / "memory.sqlite")
+    add(store, visibility=MemoryVisibility.PRIVATE)
+    store.verify("MEMORY_01", reviewer_agent="A06", verified_at=NOW, accepted=True, event_id="VERIFY_01")
+    invalidated_at = NOW + timedelta(days=2)
+    store.invalidate("MEMORY_01", reason_digest=SOURCE, at=invalidated_at, event_id="INVALIDATE_01")
+    historical = store.get("MEMORY_01", actor="A02", as_of=NOW + timedelta(days=1))
+    assert historical.status is MemoryStatus.VALID
+    with pytest.raises(MemoryRejected):
+        store.get("MEMORY_01", actor="A02", as_of=invalidated_at + timedelta(seconds=1))
