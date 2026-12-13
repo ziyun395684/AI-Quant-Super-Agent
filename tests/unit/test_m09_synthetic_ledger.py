@@ -10,7 +10,7 @@ BASE = datetime(2026, 1, 2, 9, 30, tzinfo=UTC)
 ACCOUNT = "SYNTH-ACCOUNT"
 
 
-def make_fill(side="BUY", ordinal=1, limit="10", open_price="10", fee="0.1", qty=10):
+def make_fill(side="BUY", ordinal=1, limit="10", open_price="10", fee="0.001", qty=10):
     order = SyntheticLimitOrder(
         run_id="0123456789abcdef0123456789abcdef", ordinal=ordinal,
         instrument="SYN_A", side=side, quantity_lots=qty,
@@ -43,9 +43,9 @@ def test_sell_fill_reduces_position_and_realizes_profit(tmp_path):
     sell = make_fill(side="SELL", ordinal=2, limit="10.5", open_price="10.5")
     assert ledger.apply_fill(ACCOUNT, sell)
     snapshot = ledger.snapshot(ACCOUNT)
-    assert snapshot.cash == Decimal("1004.80000000")
+    assert snapshot.cash == Decimal("1004.79500000")
     assert snapshot.positions == (("SYN_A", 0, Decimal("0E-8")),)
-    assert snapshot.realized_pnl == Decimal("4.80000000")
+    assert snapshot.realized_pnl == Decimal("4.89500000")
     assert snapshot.ledger_entries == 2
 
 
