@@ -4,8 +4,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from sqlalchemy import create_engine
-from poc.events.store import Event, OutboxStore
-from poc.scheduler.task_journal import SyntheticTaskJournal
+from poc.events.store import Event, OutboxStore\nfrom poc.scheduler.task_journal import SyntheticTaskJournal
 
 class WakeupRejected(ValueError):
     """A task event cannot be converted into a durable wake-up."""

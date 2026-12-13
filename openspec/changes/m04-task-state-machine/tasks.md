@@ -41,3 +41,5 @@
 - [ ] 6.6 Gate durable wake-up claims on immutable task prerequisites reaching SUCCEEDED; child notification remains durable while blocked and becomes claimable after parent success. Added journal query and integration regression; batch CI pending. Still local SQLite G-A only.
 
 - [ ] 6.7 Fix import syntax regression introduced by dependency-aware wakeup and verify dependency gating; CI 49093889381 failed during collection due to literal newline escape in import. Corrected in batch commit, manual CI pending.
+
+- [ ] 6.8 Classify dependency graph readiness as WAITING/READY/BLOCKED; failed/cancelled prerequisite must not leave child appearing as ordinary pending work. Added deterministic status and claim-rejection tests. CI pending; no automatic CI on direct push under new batch policy.

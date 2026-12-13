@@ -574,3 +574,7 @@
 ## 2026-12-13 — CI frequency policy and M04 import correction
 - CI 49093889381 failed during Python collection because task_wakeup.py contained a literal `\\n` in an import line; frontend build passed. Fixed import in this batch.
 - CI trigger policy changed: remove automatic push trigger; retain pull_request to develop and workflow_dispatch. Full CI is manually dispatched once per coherent 3–5 small-task batch or completed module; PR checks remain automatic. Added rule to AGENTS.md. This commit needs one manual full CI dispatch after batch completion.
+
+## 2026-12-13 — M04 dependency classification
+- Added read-only dependency status classification: WAITING while prerequisites are active, READY only when all succeeded, BLOCKED when any prerequisite failed/cancelled. Claim remains fail-closed. Added regression coverage for waiting, failed parent, and success release.
+- CI policy update committed separately: direct pushes no longer trigger full CI; pull requests to develop and manual workflow dispatch remain. Current batch should be manually dispatched after this batch is complete. CI run not yet triggered; PR merge remains gated by CI.

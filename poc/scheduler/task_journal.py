@@ -132,14 +132,22 @@ class SyntheticTaskJournal:
         with self._engine.connect() as conn:
             return self._load(conn, _key(task_id))
 
-    def dependencies_satisfied(self, task_id: str) -> bool:
-        """Return whether every immutable prerequisite has reached SUCCEEDED."""
+    def dependency_status(self, task_id: str) -> str:
+        """Classify immutable prerequisites without mutating the task."""
         key = _key(task_id)
         with self._engine.connect() as conn:
             self._load(conn, key)
             parents = conn.execute(select(_dependencies.c.parent_key).where(
                 _dependencies.c.task_key == key)).scalars().all()
-            return all(self._load(conn, parent).state is TaskState.SUCCEEDED for parent in parents)
+            states = [self._load(conn, parent).state for parent in parents]
+        if any(state in (TaskState.FAILED, TaskState.CANCELLED) for state in states):
+            return "BLOCKED"
+        if all(state is TaskState.SUCCEEDED for state in states):
+            return "READY"
+        return "WAITING"
+
+    def dependencies_satisfied(self, task_id: str) -> bool:
+        return self.dependency_status(task_id) == "READY"
 
     def assignment(self, task_id: str) -> dict | None:
         with self._engine.connect() as conn:

@@ -1,6 +1,14 @@
 name: CI
 
 on:
+  push:
+    branches: [develop, "feature/**"]
+    paths-ignore:
+      - "**/*.md"
+      - "/*.md"
+      - "docs/**"
+      - "openspec/**"
+      - "openspec-bootstrap/**"
   pull_request:
     branches: [develop]
     paths-ignore:

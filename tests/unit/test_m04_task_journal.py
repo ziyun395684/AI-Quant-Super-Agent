@@ -91,3 +91,29 @@ def test_two_readers_on_same_revision_cannot_both_claim(tmp_path):
     assert len(winners) == 1 and journal.load("fixed-task") == winners[0]
     assert len(OutboxStore(engine).authoritative_events()) == 2
     engine.dispose()
+
+
+def test_dependency_status_distinguishes_waiting_ready_and_blocked(tmp_path):
+    engine, journal = open_journal(tmp_path / "dependency-status.sqlite")
+    seed(journal)
+    journal.create("child", max_attempts=1, lease_duration=5, retry_delay=2, now=10,
+                   depends_on=("fixed-task",))
+    assert journal.dependency_status("child") == "WAITING"
+    parent = journal.transition("fixed-task", Command(Action.CLAIM, 0, 10, worker_id="worker"))
+    journal.transition("fixed-task", Command(Action.FAIL, 1, 11, lease=parent.lease))
+    assert journal.dependency_status("child") == "BLOCKED"
+    with pytest.raises(TransitionDenied, match="dependency"):
+        journal.transition("child", Command(Action.CLAIM, 0, 12, worker_id="worker"))
+    engine.dispose()
+
+
+def test_dependency_status_ready_only_after_parent_success(tmp_path):
+    engine, journal = open_journal(tmp_path / "dependency-ready.sqlite")
+    seed(journal)
+    journal.create("child", max_attempts=1, lease_duration=5, retry_delay=2, now=10,
+                   depends_on=("fixed-task",))
+    parent = journal.transition("fixed-task", Command(Action.CLAIM, 0, 10, worker_id="worker"))
+    journal.transition("fixed-task", Command(Action.SUCCEED, 1, 11, lease=parent.lease,
+                                               digest="b" * 64))
+    assert journal.dependency_status("child") == "READY"
+    engine.dispose()
