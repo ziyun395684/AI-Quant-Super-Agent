@@ -429,3 +429,8 @@
 ## 2026-12-13 — M09-01 frozen matching plan
 - OHLCV CI 49085211197 succeeded. Added immutable ordered OHLCV plan with frozen fee rate, dataset version, run identity, content hash and strict cutoff order; matching reads persisted bars rather than caller-supplied fills. Four regression tests; CI pending.
 - Pure matching fixture only, no cursor/account transaction or independent safety gate. Existing runtime remains separate; no formal AT06/G7-A claim. Next READY: atomic plan-driven account effects and safety gate.
+
+
+## 2026-12-13 — M09-01 frozen plan execution
+- CI 49085302796 passed. Added synthetic frozen-plan execution adapter with account binding, cursor, receipt and ledger effects in one SQLite transaction; deterministic matching from persisted OHLCV, duplicate order rejection and restart/rollback tests. CI pending.
+- Separate fixture from legacy close clock; no protected safety gate, persistent order submission or full market rules. Standalone ledger remains accessible. AT06/AT11 and G7-A open. Next: independent stop gate and unified execution boundary.
