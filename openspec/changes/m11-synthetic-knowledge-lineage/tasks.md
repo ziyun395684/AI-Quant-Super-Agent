@@ -11,3 +11,8 @@
 ## 3. Synthetic six-class memory store G-A slice (2026-12-13)
 
 - [ ] 3.1 Implement PRD MEM-001–006 memory classes with source/experiment lineage, timestamps, confidence, review state, shared/private/restricted visibility and point-in-time retrieval. Implementation: `poc/memory/synthetic_store.py`; tests: `tests/unit/test_m11_synthetic_store.py`; report: `docs/poc-reports/M11-SYNTHETIC-MEMORY-STORE-REPORT.md`. Mark complete only after CI success. Local SQLite fixture; formal ACL, independent review and M11-V remain open.
+
+
+## 3. Synthetic six-class memory store G-A slice (2026-12-13)
+
+- [x] 3.1 Implement six memory classes, source/experiment lineage, shared/private/restricted visibility, verification state and point-in-time reads. CI run `49078852558` passed on the corrected implementation before the final follow-up migration test additions; subsequent current branch CI is tracked separately. Formal ACL identity, independent review and M11-V remain open.
