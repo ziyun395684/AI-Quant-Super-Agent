@@ -20,7 +20,7 @@
 
 ## 5. Atomic synthetic replay runtime G-A slice (2026-12-13)
 
-- [ ] 5.1 Coordinate frozen replay cursor, tick effect receipt and synthetic account fill/ledger in one SQLite transaction. Exact retry must be a no-op; conflicting retry and insufficient-cash effects must not advance cursor. Implementation: `poc/replay/synthetic_runtime.py`; tests: `tests/unit/test_m09_synthetic_runtime.py`; report: `docs/poc-reports/M09-ATOMIC-REPLAY-RUNTIME-REPORT.md`. Mark complete only after CI success. This does not establish MySQL/distributed atomicity, independent safety fencing or M09-V.
+- [x] 5.1 Coordinate frozen replay cursor, tick effect receipt and synthetic account fill/ledger in one SQLite transaction. Exact retry must be a no-op; conflicting retry and insufficient-cash effects must not advance cursor. Implementation: `poc/replay/synthetic_runtime.py`; tests: `tests/unit/test_m09_synthetic_runtime.py`; report: `docs/poc-reports/M09-ATOMIC-REPLAY-RUNTIME-REPORT.md`. Mark complete only after CI success. This does not establish MySQL/distributed atomicity, independent safety fencing or M09-V.
 
 
 ### G-A evidence update
