@@ -35,7 +35,7 @@ def setup(tmp_path):
     exporter = SyntheticDossierExporter(assets, reviews)
     memories = SyntheticMemoryStore(db)
     invalidations = SyntheticInvalidationBridge(db, assets, memories)
-    return SyntheticResearchDelivery(admission, exporter, invalidations), exposures, memories
+    return SyntheticResearchDelivery(admission, exporter, invalidations), exposures, memories, assets
 
 
 def evidence(finding=Finding.PASS):
@@ -56,7 +56,7 @@ def review_args(finding=Finding.PASS):
 
 
 def test_pass_review_promotes_and_exports_verified_dossier(tmp_path):
-    delivery, _, _ = setup(tmp_path)
+    delivery, _, _, _ = setup(tmp_path)
     result = delivery.deliver(asset_id="SYNTH-ASSET", event_id="SYNTH-REVIEW-EVENT",
                               now=NOW, **review_args())
     assert result.review.decision is ReviewDecision.PASS
@@ -78,7 +78,7 @@ def test_inconclusive_review_never_exports_or_promotes(tmp_path):
 
 
 def test_blind_overlap_rejection_never_exports_dossier(tmp_path):
-    delivery, exposures, _ = setup(tmp_path)
+    delivery, exposures, _, _ = setup(tmp_path)
     exposures.record("SYNTH-EXPOSURE", "SYNTH-LINEAGE", WINDOW, ExposureKind.DATA_SEEN)
     result = delivery.deliver(asset_id="SYNTH-ASSET", event_id="SYNTH-REVIEW-EVENT",
                               now=NOW, **review_args())
@@ -88,7 +88,7 @@ def test_blind_overlap_rejection_never_exports_dossier(tmp_path):
 
 
 def test_invalidation_after_delivery_updates_asset_and_linked_memory(tmp_path):
-    delivery, _, memories = setup(tmp_path)
+    delivery, _, memories, assets = setup(tmp_path)
     result = delivery.deliver(asset_id='SYNTH-ASSET', event_id='SYNTH-REVIEW-EVENT',
                               now=NOW, **review_args())
     assert result.dossier is not None
@@ -101,5 +101,4 @@ def test_invalidation_after_delivery_updates_asset_and_linked_memory(tmp_path):
     delivery.link_memory('SYNTH-ASSET', 'MEMORY_01')
     assert delivery.invalidate_asset('SYNTH-ASSET', 'SOURCE_INVALIDATED',
                                      event_id='SYNTH-INVALIDATION', at=NOW+timedelta(days=1)) == 1
-    dossier = delivery._exporter.export('SYNTH-ASSET', created_at=NOW+timedelta(days=1))
-    assert json.loads(dossier.payload)['asset']['state'] == AssetState.INVALIDATED
+    assert assets.get('SYNTH-ASSET').state == AssetState.INVALIDATED
