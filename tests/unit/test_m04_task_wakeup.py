@@ -1,0 +1,51 @@
+import pytest
+from datetime import UTC, datetime, timedelta
+from sqlalchemy import create_engine
+from poc.events.store import OutboxStore
+from poc.scheduler.task_journal import SyntheticTaskJournal
+from poc.scheduler.task_wakeup import SyntheticTaskWakeups, WakeupRejected
+
+NOW = datetime(2026, 12, 13, tzinfo=UTC)
+
+def test_task_events_wake_only_ready_or_retryable_tasks(tmp_path):
+    db = tmp_path / "wake.sqlite"
+    engine = create_engine(f"sqlite+pysqlite:///{db}")
+    journal = SyntheticTaskJournal(engine)
+    journal.initialize()
+    journal.create("task-1", max_attempts=2, lease_duration=10, retry_delay=2, now=1)
+    wakeups = SyntheticTaskWakeups(db)
+    events = OutboxStore(engine).authoritative_events()
+    event = events[0]
+    from poc.events.store import Event
+    evt = Event(event["event_id"], event["aggregate_id"], event["aggregate_version"], event["event_type"], event["payload"], event["created_at"].replace(tzinfo=UTC) if event["created_at"].tzinfo is None else event["created_at"])
+    assert wakeups.consume(evt)
+    assert not wakeups.consume(evt)
+    claimed = wakeups.claim("worker-1", now=NOW)
+    assert len(claimed) == 1 and claimed[0]["task_id"] == "task-1"
+    with pytest.raises(WakeupRejected, match="lease lost"):
+        wakeups.acknowledge(evt.event_id, "worker-2", now=NOW + timedelta(seconds=1))
+    wakeups.acknowledge(evt.event_id, "worker-1", now=NOW + timedelta(seconds=1))
+    assert wakeups.claim("worker-1", now=NOW + timedelta(seconds=2)) == ()
+    wakeups.close()
+    engine.dispose()
+
+def test_expired_wakeup_lease_can_be_reclaimed(tmp_path):
+    db = tmp_path / "lease.sqlite"
+    engine = create_engine(f"sqlite+pysqlite:///{db}")
+    journal = SyntheticTaskJournal(engine)
+    journal.initialize()
+    journal.create("task-2", max_attempts=1, lease_duration=10, retry_delay=2, now=1)
+    wakeups = SyntheticTaskWakeups(db)
+    row = OutboxStore(engine).authoritative_events()[0]
+    from poc.events.store import Event
+    evt = Event(row["event_id"], row["aggregate_id"], row["aggregate_version"], row["event_type"], row["payload"], row["created_at"].replace(tzinfo=UTC) if row["created_at"].tzinfo is None else row["created_at"])
+    wakeups.consume(evt)
+    first = wakeups.claim("worker-1", now=NOW, lease_seconds=2)[0]
+    second = wakeups.claim("worker-2", now=NOW + timedelta(seconds=3), lease_seconds=2)[0]
+    assert first["event_id"] == second["event_id"]
+    assert second["attempts"] == 2
+    with pytest.raises(WakeupRejected):
+        wakeups.acknowledge(evt.event_id, "worker-1", now=NOW + timedelta(seconds=3))
+    wakeups.acknowledge(evt.event_id, "worker-2", now=NOW + timedelta(seconds=4))
+    wakeups.close()
+    engine.dispose()

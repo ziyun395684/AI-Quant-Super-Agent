@@ -522,3 +522,8 @@
 ## 2026-12-13 — M04 durable route recovery
 - Added dispatcher recovery path that reads immutable assignment from task journal, revalidates current role/tool policy and reclaims only under the same Agent/work type/tool set. Added restart/retry and missing-binding tests. CI pending.
 - Does not start an autonomous worker or invoke a model; M04 formal worker/event-wakeup and independent identity remain open.
+
+
+## 2026-12-13 — M04 durable task wake-up G-A slice
+- Added idempotent Outbox→Inbox task wake-up consumer for READY/RETRY_WAIT states and persistent lease-based wake-up queue with expiry/reclaim and owner-fenced acknowledgement. Two tests cover duplicate event delivery and expired lease reclaim. CI pending.
+- Local SQLite synthetic queue only; no Redis Streams relay, real worker/model invocation, authorization or full M04-V.
