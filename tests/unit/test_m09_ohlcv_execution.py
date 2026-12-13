@@ -46,3 +46,23 @@ def test_conflicting_retry(tmp_path):
     service.advance(RUN,1,ACCOUNT,order)
     with pytest.raises(ValueError,match="conflicting"):
         service.advance(RUN,1,ACCOUNT,replace(order,quantity_lots=3))
+
+
+def test_guarded_execution_obeys_stop_and_stale_fence(tmp_path):
+    from sqlalchemy import create_engine
+    from poc.security.control import SafetyControl, OperationBlocked
+    service, order = setup(tmp_path)
+    engine = create_engine(f"sqlite+pysqlite:///{service.database}")
+    control = SafetyControl(engine, services=("executor",))
+    control.initialize()
+    initial = control.snapshot()
+    with pytest.raises(OperationBlocked):
+        service.advance_guarded(control, RUN, 1, ACCOUNT, order, fencing_token=initial.fencing_token)
+    control.acknowledge_stopped(service_id="executor", fencing_token=initial.fencing_token)
+    running = control.recover(actor="operator", reason="fixture", human_confirmed=True)
+    assert service.advance_guarded(control, RUN, 1, ACCOUNT, order, fencing_token=running.fencing_token)
+    control.stop(actor="operator", reason="fixture stop")
+    with pytest.raises(OperationBlocked):
+        service.advance_guarded(control, RUN, 2, ACCOUNT, replace(order, ordinal=2), fencing_token=running.fencing_token)
+    assert service.ledger.snapshot(ACCOUNT).ledger_entries == 1
+    engine.dispose()

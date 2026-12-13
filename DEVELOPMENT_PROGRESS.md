@@ -434,3 +434,8 @@
 ## 2026-12-13 — M09-01 frozen plan execution
 - CI 49085302796 passed. Added synthetic frozen-plan execution adapter with account binding, cursor, receipt and ledger effects in one SQLite transaction; deterministic matching from persisted OHLCV, duplicate order rejection and restart/rollback tests. CI pending.
 - Separate fixture from legacy close clock; no protected safety gate, persistent order submission or full market rules. Standalone ledger remains accessible. AT06/AT11 and G7-A open. Next: independent stop gate and unified execution boundary.
+
+
+## 2026-12-13 — M02/M09 guarded execution adapter
+- CI 49085404209 passed. Added trusted local SQLite guarded adapter using existing SafetyControl and same physical transaction for matching effects. Rejects different authority database; STOP/stale fence regression added. CI pending.
+- Offline unguarded fixture remains callable, protected deployment and all order exits not closed; AT11/REP-10 and G7-A remain open. Next: seal fixture bypass and persist order intent.
