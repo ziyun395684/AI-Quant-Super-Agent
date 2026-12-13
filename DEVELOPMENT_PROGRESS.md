@@ -415,3 +415,7 @@
 ## 2026-12-13 — M09-01 account valuation
 - NET_V2 CI 49084827665 succeeded. Added consistent-snapshot mark-to-market valuation, equity, realized/unrealized/net PnL and explicit reconciliation residual. Missing, extra or nonpositive marks reject. Added five parameterized regression cases; CI pending.
 - Marks are caller-supplied synthetic inputs, not frozen PIT evidence. Rounding residual is reported, not eliminated; independent safety, authoritative market binding and G7-A remain open. Next READY: frozen market input and safety integration.
+
+
+## 2026-12-13 — M05/M09 frozen close valuation adapter
+- Prior account valuation CI 49084951825 passed. Existing M05 snapshots contain close ticks only, not OHLC/volume; do not fabricate matching evidence. Added content-addressed PIT close mark adapter, explicit tick conversion, missing-symbol and delayed-ingestion rejection, four tests. CI pending. Valuation adapter assumes quiescent fixture account; atomic valuation and frozen OHLC schema, safety gate remain open. AT03/AT06/AT11 remain open.
