@@ -481,3 +481,8 @@
 ## 2026-12-13 — M10/M11 G-A slice CI verified
 - CI 49086930511: Python 3.11 unit tests PASS; frontend typecheck/production build PASS. This run includes asset lifecycle payload digest + state projection verification, dossier fail-closed tamper tests, M10→M11 partial propagation retry and private-memory link rejection, and UTC outbox timestamp normalization.
 - OpenSpec M10 task 6.1 and M11 task 5.1 checked for these synthetic G-A slices only. M10 formal provenance/qualification, M11 protected ACL/event-bus/transitive lineage, and M08 independent review remain open.
+
+
+## 2026-12-13 — M08→M10 synthetic admission pipeline
+- Added explicit orchestration from frozen M08 submission/G1–G7-A review to M10 asset promotion. Only PASS binds exact review manifest digest and promotes; INCONCLUSIVE/REJECT never promote. Three pipeline tests added; CI pending.
+- Synthetic reviewer fixture and synthetic G7-A only; no real independent reviewer, formal qualification, approved threshold or M10-V. M08/M10 formal blockers remain.
