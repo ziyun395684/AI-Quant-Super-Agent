@@ -340,3 +340,10 @@
 
 
 - M11 CI follow-up: an earlier run against an intermediate commit failed because the initial memory-store implementation did not yet preserve historical validity and the reviewer-return path used the reviewer's ACL rather than the owner context. Corrected the current implementation: additive `invalidated_at` migration, point-in-time reads before invalidation, and owner-scoped internal return after review. Added explicit historical-read and legacy-schema migration tests. The intermediate failure remains recorded; the corrected tree requires a fresh CI result before G-A is marked complete.
+
+
+## 2026-12-13 — M04 ten-agent role roster and deterministic routing
+
+- Added `poc/scheduler/agent_roster.py`: explicit A00–A09 PRD role identities, ten typed work categories with exactly one default owner, per-role tool allowlists, A06-only blind-data/research-approval declaration, and prohibition on agent permission changes.
+- Added `tests/unit/test_m04_agent_roster.py` (15 cases) and `docs/poc-reports/M04-TEN-AGENT-ROUTER-REPORT.md`.
+- Router returns deterministic assignment metadata only; it does not invoke models, execute tools, start workers or provide an authentication boundary. M04-V / AT01 remain open. CI pending.

@@ -9,3 +9,8 @@
 
 - [ ] 2.1 AT01/11 TASK-01/02/06/07/08/09/10、POC-08/10：正式接线 NOT_RUN；SQLite 与 MySQL 合成 CAS/Outbox/检查点机制见 1.2/1.3。责任 M04+M01/M02/M06；实际 Worker、Outbox/Inbox、业务副作用与独立 STOP/授权接线后注入多 Worker、重启、重投与断连。
 - [ ] 2.2 AT09 BUD-08/AT01、POC-08/10：NOT_RUN；责任 M04+M02/M03/M14；事件唤醒、十身份及授权、循环检查点、讨论和预算边界就绪后联验；模式切换与 LangGraph 候选单独核验，不受此状态机局部测试替代。
+
+
+## 3. Ten-agent role roster G-A slice (2026-12-13)
+
+- [ ] 3.1 Declare A00–A09 roles, typed task categories, unique default routing, tool allowlists, A06-only blind-data/research approval and immutable permission policy. Implementation: `poc/scheduler/agent_roster.py`; tests: `tests/unit/test_m04_agent_roster.py`; report: `docs/poc-reports/M04-TEN-AGENT-ROUTER-REPORT.md`. Mark complete only after CI success. Model invocation and worker execution remain separate tasks.
