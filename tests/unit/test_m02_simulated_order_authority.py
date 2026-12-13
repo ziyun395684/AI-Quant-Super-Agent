@@ -196,3 +196,34 @@ def test_uninitialized_safety_store_does_not_allow_writes(tmp_path):
     finally:
         engine.dispose()
     assert _rows(path) == []
+
+
+def test_order_lifecycle_requires_running_authority_and_is_terminal(local_authority):
+    _, control, journal, fence = local_authority
+    journal.record(_INTENT, fencing_token=fence)
+    assert journal.lifecycle(_INTENT)["status"] == "RECORDED"
+    digest = "a" * 64
+    assert journal.transition(_INTENT, "MATCHED", fencing_token=fence, evidence_digest=digest)
+    assert not journal.transition(_INTENT, "MATCHED", fencing_token=fence, evidence_digest=digest)
+    with pytest.raises(SimulatedOrderConflict, match="terminal"):
+        journal.transition(_INTENT, "CANCELLED", fencing_token=fence, reason_code="USER_CANCELLED")
+    assert journal.lifecycle(_INTENT)["evidence_digest"] == digest
+
+
+def test_order_lifecycle_is_fenced_after_stop(local_authority):
+    _, control, journal, fence = local_authority
+    journal.record(_INTENT, fencing_token=fence)
+    stopping = control.stop(actor="local-test", reason="block lifecycle")
+    with pytest.raises(OperationBlocked):
+        journal.transition(_INTENT, "CANCELLED", fencing_token=fence, reason_code="USER_CANCELLED")
+    control.acknowledge_stopped(service_id=_SERVICE, fencing_token=stopping.fencing_token)
+    assert journal.lifecycle(_INTENT)["status"] == "RECORDED"
+
+
+def test_order_lifecycle_rejects_unbound_or_invalid_evidence(local_authority):
+    _, _, journal, fence = local_authority
+    with pytest.raises(SimulatedOrderUnavailable):
+        journal.transition(_INTENT, "CANCELLED", fencing_token=fence, reason_code="USER_CANCELLED")
+    journal.record(_INTENT, fencing_token=fence)
+    with pytest.raises(ValueError, match="digest"):
+        journal.transition(_INTENT, "MATCHED", fencing_token=fence, evidence_digest="bad")

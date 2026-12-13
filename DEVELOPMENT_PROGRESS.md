@@ -452,3 +452,9 @@
 
 ## 2026-12-13 — M02/M09 unguarded API regression correction
 - CI 49085808948 failed: 463 passed, 3 failed; all failures were stale test calls to removed public `advance` API (AttributeError), not execution logic. Updated remaining fixture calls to explicitly private `_advance_fixture`; public API remains guarded-only. Frontend build passed. Rerun pending.
+
+
+## 2026-12-13 — M02/M09 order lifecycle and CI correction
+- CI 49085808948 failed with 463 passed/3 failed due to stale fixture tests calling the removed public unguarded replay advance API. Updated all remaining fixture calls to explicitly private helper. Rerun pending.
+- Added safety-fenced order lifecycle RECORDED→MATCHED/REJECTED/CANCELLED, immutable terminal state, evidence digest/reason-code validation, idempotent exact terminal receipt and STOP rejection. Added three authority integration tests. CI pending.
+- Lifecycle is a synthetic local intent/evidence record, not broker execution or independently authenticated service. AT11/REP-10/M02-V remain open.
