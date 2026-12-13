@@ -71,3 +71,15 @@ def test_acknowledgement_is_idempotent_after_client_retry(tmp_path):
     assert wakeups.claim("worker-2", now=now+timedelta(seconds=3)) == ()
     wakeups.close()
     engine.dispose()
+
+
+def test_existing_wakeup_table_migrates_ack_columns(tmp_path):
+    import sqlite3
+    db = tmp_path / "legacy.sqlite"
+    with sqlite3.connect(db) as conn:
+        conn.execute("CREATE TABLE m04_task_wakeups (event_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, state TEXT NOT NULL, available_at TEXT NOT NULL, lease_owner TEXT, lease_until TEXT, attempts INTEGER NOT NULL DEFAULT 0)")
+    wakeups = SyntheticTaskWakeups(db)
+    with sqlite3.connect(db) as conn:
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(m04_task_wakeups)")}
+    assert {"status", "acknowledged_by", "acknowledged_at"} <= columns
+    wakeups.close()
