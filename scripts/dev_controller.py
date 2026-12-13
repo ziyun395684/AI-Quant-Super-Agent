@@ -48,6 +48,23 @@ def flatten(data: dict[str, Any]) -> dict[str, dict[str, Any]]:
         missing = set(task["depends_on"]) - result.keys()
         if missing:
             raise QueueError(f"{task_id} has unknown dependencies: {sorted(missing)}")
+
+    visiting: set[str] = set()
+    visited: set[str] = set()
+
+    def visit(task_id: str) -> None:
+        if task_id in visiting:
+            raise QueueError(f"dependency cycle detected at {task_id}")
+        if task_id in visited:
+            return
+        visiting.add(task_id)
+        for dependency in result[task_id]["depends_on"]:
+            visit(dependency)
+        visiting.remove(task_id)
+        visited.add(task_id)
+
+    for task_id in result:
+        visit(task_id)
     return result
 
 
