@@ -73,3 +73,29 @@ def test_event_id_cannot_be_reused_for_another_reason(tmp_path):
         bridge.request_invalidation(
             "SYNTH-ASSET", "DATA_REVOKED", event_id="SYNTH-INVALIDATE", at=NOW
         )
+
+
+def test_partial_propagation_recovers_when_memory_already_invalidated(tmp_path):
+    assets, memories, bridge = setup(tmp_path)
+    at = NOW + timedelta(days=1)
+    bridge.enqueue_invalidation('SYNTH-ASSET', 'SOURCE_INVALIDATED', event_id='SYNTH-INVALIDATE', at=at)
+    reason_digest = sha256(b'SYNTH-ASSET:SOURCE_INVALIDATED:SYNTH-INVALIDATE').hexdigest()
+    memory_event = 'INV_' + sha256(b'SYNTH-INVALIDATE:MEMORY_01').hexdigest()[:24].upper()
+    memories.invalidate('MEMORY_01', reason_digest=reason_digest, at=at, event_id=memory_event)
+    assert bridge.drain() == 1
+    assert bridge.pending() == 0
+    assert assets.get('SYNTH-ASSET').state == AssetState.INVALIDATED
+
+
+def test_bridge_rejects_link_to_another_agents_private_memory(tmp_path):
+    db = tmp_path / 'private-link.sqlite'
+    reviews = SyntheticReviewLedger(db)
+    assets = SyntheticAssetRegistry(db, reviews)
+    memories = SyntheticMemoryStore(db)
+    bridge = SyntheticInvalidationBridge(db, assets, memories)
+    assets.register('SYNTH-ASSET', D1, D2, event_id='SYNTH-REG', now=NOW)
+    memories.add('MEMORY_02', MemoryType.STRATEGY, 'A03', MemoryVisibility.PRIVATE,
+                 'private', D3, experiment_digest=D1, created_at=NOW,
+                 confidence=.7, event_id='EVENT_PRIVATE')
+    with pytest.raises(MemoryRejected):
+        bridge.link('SYNTH-ASSET', 'MEMORY_02')
