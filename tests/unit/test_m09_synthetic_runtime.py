@@ -53,7 +53,7 @@ def test_tick_and_fill_commit_atomically_and_exact_redelivery_is_noop(tmp_path):
     assert runtime.advance_tick("SYNTH-RUN", 1, ids[0], account_id=ACCOUNT, fill=fill)
     after = runtime.ledger.snapshot(ACCOUNT)
     assert after.cash == Decimal("79.98000000")
-    assert after.positions == (("SYN_A", 2, Decimal("10.00000000")),)
+    assert after.positions == (("SYN_A", 2, Decimal("10.01000000")),)
     assert runtime.advance_tick("SYNTH-RUN", 1, ids[0], account_id=ACCOUNT, fill=fill) is False
     assert runtime.ledger.snapshot(ACCOUNT) == after
     assert runtime.clock.cursor("SYNTH-RUN").sequence == 1

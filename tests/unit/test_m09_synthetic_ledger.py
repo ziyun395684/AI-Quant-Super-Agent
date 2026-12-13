@@ -32,7 +32,7 @@ def test_buy_fill_updates_cash_position_and_append_ledger(tmp_path):
     assert ledger.apply_fill(ACCOUNT, fill)
     snapshot = ledger.snapshot(ACCOUNT)
     assert snapshot.cash == Decimal("899.90000000")
-    assert snapshot.positions == (("SYN_A", 10, Decimal("10.00000000")),)
+    assert snapshot.positions == (("SYN_A", 10, Decimal("10.01000000")),)
     assert snapshot.ledger_entries == 1
 
 
@@ -45,7 +45,7 @@ def test_sell_fill_reduces_position_and_realizes_profit(tmp_path):
     snapshot = ledger.snapshot(ACCOUNT)
     assert snapshot.cash == Decimal("1004.79500000")
     assert snapshot.positions == (("SYN_A", 0, Decimal("0E-8")),)
-    assert snapshot.realized_pnl == Decimal("4.89500000")
+    assert snapshot.realized_pnl == Decimal("4.79500000")
     assert snapshot.ledger_entries == 2
 
 
@@ -103,3 +103,16 @@ def test_account_survives_reopen(tmp_path):
     ledger.apply_fill(ACCOUNT, fill)
     reopened = SyntheticAccountLedger(database)
     assert reopened.snapshot(ACCOUNT) == ledger.snapshot(ACCOUNT)
+
+
+def test_partial_exit_allocates_buy_fee_and_flat_account_reconciles(tmp_path):
+    ledger = SyntheticAccountLedger(tmp_path / "partial.sqlite")
+    ledger.create_account(ACCOUNT, "1000")
+    ledger.apply_fill(ACCOUNT, make_fill())
+    ledger.apply_fill(ACCOUNT, make_fill(side="SELL", ordinal=2, limit="10.5", open_price="10.5", qty=4))
+    partial = ledger.snapshot(ACCOUNT)
+    assert partial.realized_pnl == Decimal("1.918")
+    assert partial.positions == (("SYN_A", 6, Decimal("10.01")),)
+    ledger.apply_fill(ACCOUNT, make_fill(side="SELL", ordinal=3, limit="10.5", open_price="10.5", qty=6))
+    flat = ledger.snapshot(ACCOUNT)
+    assert flat.realized_pnl == flat.cash - flat.initial_cash == Decimal("4.795")

@@ -406,3 +406,7 @@
 ## 2026-12-13 — M09-01 shared ledger accounting
 - Prior CI 49084307859 passed. Extracted one transaction-owned accounting implementation for standalone ledger and replay runtime; runtime rejects preexisting fill rather than advancing cursor without new effect. Snapshot reads use a single transaction. Added negative regression; CI pending.
 - Existing fee accounting convention retained for compatibility (buy fee reduces cash but is not included in realized P&L); net realized P&L correction and migration, frozen OHLC binding and independent safety remain open. AT06/AT11 not signed.
+
+
+## 2026-12-13 — M09-01 net fee accounting
+- Shared ledger CI 49084421102 passed. New synthetic accounts use NET_V2 cost policy: buy fee included in weighted average acquisition cost, sell fee deducted from realized proceeds. Existing populated accounts without policy reject new fills pending explicit migration; no historical rewrite. Updated expected values and added partial/flat reconciliation test. CI pending. Weighted average rounding residuals, mark-to-market, frozen OHLC and safety integration remain open; AT06/AT11 not signed.

@@ -87,6 +87,11 @@ class SyntheticAccountLedger:
                 "FOREIGN KEY(account_id) REFERENCES synthetic_accounts(account_id))"
             )
 
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS synthetic_account_cost_policy ("
+                "account_id TEXT PRIMARY KEY, policy TEXT NOT NULL)"
+            )
+
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self._database, timeout=10, isolation_level=None)
         conn.execute("PRAGMA foreign_keys=ON")
@@ -110,6 +115,8 @@ class SyntheticAccountLedger:
             if row is None or row[0] != str(cash):
                 conn.rollback()
                 raise LedgerConflict("account already exists with different initial cash")
+            if not conn.execute("SELECT 1 FROM synthetic_fills WHERE account_id=?", (account_id,)).fetchone():
+                conn.execute("INSERT INTO synthetic_account_cost_policy VALUES(?, 'NET_V2') ON CONFLICT(account_id) DO NOTHING", (account_id,))
             conn.commit()
         return self.snapshot(account_id)
 
@@ -160,6 +167,9 @@ class SyntheticAccountLedger:
             if prior == (account_id, payload):
                 return False
             raise LedgerConflict("fill identity was previously used with different content")
+        policy = conn.execute("SELECT policy FROM synthetic_account_cost_policy WHERE account_id=?", (account_id,)).fetchone()
+        if policy != ("NET_V2",):
+            raise LedgerRejected("legacy account requires explicit accounting migration")
         cash = _money(account[0], "cash")
         position = conn.execute(
             "SELECT quantity, average_cost FROM synthetic_positions "
@@ -170,12 +180,12 @@ class SyntheticAccountLedger:
         realized_delta = Decimal("0")
         if fill.side == "BUY":
             if cash + cash_delta < 0:
-                    raise LedgerRejected("insufficient synthetic cash")
+                raise LedgerRejected("insufficient synthetic cash")
             new_qty = old_qty + qty
-            new_avg = _money((old_avg * old_qty + price * qty) / new_qty, "average_cost")
+            new_avg = _money((old_avg * old_qty + price * qty + fee) / new_qty, "average_cost")
         else:
             if old_qty < qty:
-                    raise LedgerRejected("sell quantity exceeds available long position")
+                raise LedgerRejected("sell quantity exceeds available long position")
             new_qty = old_qty - qty
             realized_delta = _money((price - old_avg) * qty - fee, "realized_delta")
             new_avg = old_avg if new_qty else Decimal("0")
