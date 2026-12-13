@@ -6,6 +6,7 @@ from poc.audit.synthetic_review import ReviewDecision, ReviewRecord
 from poc.assets.synthetic_admission_pipeline import SyntheticAdmissionPipeline
 from poc.assets.synthetic_dossier import ResearchDossier, SyntheticDossierExporter
 from poc.assets.synthetic_registry import AssetSnapshot
+from poc.research.synthetic_invalidation_bridge import SyntheticInvalidationBridge
 
 
 class DeliveryRejected(ValueError):
@@ -23,9 +24,11 @@ class SyntheticResearchDelivery:
     """One orchestration boundary for synthetic review, promotion and dossier export."""
 
     def __init__(self, admission: SyntheticAdmissionPipeline,
-                 exporter: SyntheticDossierExporter) -> None:
+                 exporter: SyntheticDossierExporter,
+                 invalidations: SyntheticInvalidationBridge | None = None) -> None:
         self._admission = admission
         self._exporter = exporter
+        self._invalidations = invalidations
 
     def deliver(self, *, asset_id: str, event_id: str, now: datetime,
                 **review_args) -> ResearchDelivery:
@@ -43,3 +46,14 @@ class SyntheticResearchDelivery:
         if dossier.asset_id != asset_id or not dossier.digest:
             raise DeliveryRejected("dossier identity or digest is invalid")
         return ResearchDelivery(review, asset, dossier)
+
+    def invalidate_asset(self, asset_id: str, reason: str, *, event_id: str,
+                         at: datetime) -> int:
+        if self._invalidations is None:
+            raise DeliveryRejected('M10→M11 invalidation bridge is not configured')
+        try:
+            return self._invalidations.request_invalidation(
+                asset_id, reason, event_id=event_id, at=at
+            )
+        except (ValueError, KeyError) as exc:
+            raise DeliveryRejected('asset and linked-memory invalidation did not complete') from exc
