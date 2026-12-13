@@ -51,3 +51,23 @@ def test_expired_wakeup_lease_can_be_reclaimed(tmp_path):
     wakeups.acknowledge(evt.event_id, "worker-2", now=claim_time + timedelta(seconds=4))
     wakeups.close()
     engine.dispose()
+
+
+def test_acknowledgement_is_idempotent_after_client_retry(tmp_path):
+    db = tmp_path / "ack.sqlite"
+    engine = create_engine(f"sqlite+pysqlite:///{db}")
+    journal = SyntheticTaskJournal(engine)
+    journal.initialize()
+    journal.create("task-3", max_attempts=1, lease_duration=10, retry_delay=2, now=1)
+    wakeups = SyntheticTaskWakeups(db)
+    row = OutboxStore(engine).authoritative_events()[0]
+    from poc.events.store import Event
+    evt = Event(row["event_id"], row["aggregate_id"], row["aggregate_version"], row["event_type"], row["payload"], row["created_at"].replace(tzinfo=UTC) if row["created_at"].tzinfo is None else row["created_at"])
+    wakeups.consume(evt)
+    now = evt.created_at.replace(tzinfo=UTC) + timedelta(seconds=1)
+    wakeups.claim("worker-1", now=now)
+    assert wakeups.acknowledge(evt.event_id, "worker-1", now=now+timedelta(seconds=1)) is True
+    assert wakeups.acknowledge(evt.event_id, "worker-1", now=now+timedelta(seconds=2)) is False
+    assert wakeups.claim("worker-2", now=now+timedelta(seconds=3)) == ()
+    wakeups.close()
+    engine.dispose()
