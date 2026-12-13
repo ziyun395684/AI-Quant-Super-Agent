@@ -376,3 +376,8 @@
 - Added `poc/research/synthetic_invalidation_bridge.py`: durable outbox intent before M10 asset invalidation, retryable propagation to linked M11 memory, idempotent drain. Added crash-recovery, duplicate and event-conflict tests. Local sequential outbox only.
 - Added `poc/assets/synthetic_dossier.py`: deterministic redacted research dossier binds candidate/code digests, lifecycle events and M08 review digest; no source bytes or blind raw data. Added 4 tests.
 - CI results: M11 corrected review-return implementation commit `3f5c79c` passed full Python and frontend jobs. The first invalidation-bridge run exposed two test assertions using enum identity against string-valued state; corrected to value equality and narrowed the expected exception. Current latest batch CI must pass before marking these new slices complete.
+
+
+## 2026-12-13 — M04-01 / AT01, AT05 role boundary correction
+- Read MASTER_TODO, AGENTS, BLOCKERS, ACCEPTANCE_CRITERIA and agent-orchestration skill. Raw blind data must remain within isolated execution; no agent, including A06, receives raw-read permission from the fixture roster. Role mapping is immutable. A06 retains review metadata capability only; not a production authorization grant.
+- Updated roster regression tests; CI pending. M04-V, M08-V and AT01/05 remain open. B07 and isolated blind execution remain blockers. Next READY: durable assignment binding and M09 account/order integration; detailed parent design files unavailable in repository, no formal acceptance inferred.

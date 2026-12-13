@@ -34,8 +34,8 @@ def test_role_tool_allowlist_is_enforced():
                    required_tools=frozenset({"broker.live_order"}))
 
 
-def test_only_a06_can_read_blind_data_or_approve_research():
-    assert can_access_blind_data(AgentId.A06)
+def test_no_agent_reads_raw_blind_data_and_only_a06_reviews():
+    assert not can_access_blind_data(AgentId.A06)
     assert can_approve_research(AgentId.A06)
     for agent in AgentId:
         if agent is not AgentId.A06:
@@ -57,3 +57,8 @@ def test_mutable_or_untyped_tool_requests_are_rejected():
 def test_invalid_task_identity_is_rejected():
     with pytest.raises(RoutingRejected):
         route_task("", WorkType.BACKTEST)
+
+
+def test_role_mapping_cannot_be_modified():
+    with pytest.raises(TypeError):
+        ROLES[AgentId.A00] = ROLES[AgentId.A06]

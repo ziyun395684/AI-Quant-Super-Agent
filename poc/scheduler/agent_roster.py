@@ -7,6 +7,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import StrEnum
+from types import MappingProxyType
+from typing import Mapping
 
 
 class AgentId(StrEnum):
@@ -51,7 +53,7 @@ class AgentRole:
     can_change_permissions: bool = False
 
 
-ROLES: dict[AgentId, AgentRole] = {
+ROLES: Mapping[AgentId, AgentRole] = MappingProxyType({
     AgentId.A00: AgentRole(AgentId.A00, "Super Agent", "global planning and coordination",
         frozenset({WorkType.ORCHESTRATION}), frozenset({"task.read", "task.plan", "agent.assign", "report.write"})),
     AgentId.A01: AgentRole(AgentId.A01, "Market Scout", "opportunity discovery from authorized historical data",
@@ -66,14 +68,14 @@ ROLES: dict[AgentId, AgentRole] = {
         frozenset({WorkType.BACKTEST}), frozenset({"backtest.run.synthetic", "evaluation.read"})),
     AgentId.A06: AgentRole(AgentId.A06, "Independent Auditor", "independent evidence and blind-data audit",
         frozenset({WorkType.INDEPENDENT_AUDIT}), frozenset({"audit.read.evidence", "audit.review.write"}),
-        can_approve_research=True, can_read_blind_data=True),
+        can_approve_research=True),
     AgentId.A07: AgentRole(AgentId.A07, "Risk Manager", "risk analysis and hard-stop recommendations",
         frozenset({WorkType.RISK_REVIEW}), frozenset({"risk.evaluate", "risk.veto.write"})),
     AgentId.A08: AgentRole(AgentId.A08, "Historical Replay Agent", "deterministic historical replay",
         frozenset({WorkType.HISTORICAL_REPLAY}), frozenset({"replay.run.synthetic", "replay.evidence.write"})),
     AgentId.A09: AgentRole(AgentId.A09, "Asset Knowledge Agent", "strategy asset lifecycle and knowledge",
         frozenset({WorkType.ASSET_KNOWLEDGE}), frozenset({"asset.read", "asset.archive", "memory.write.pending"})),
-}
+})
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,8 +98,8 @@ def validate_roles() -> None:
         seen.update(role.work_types)
         if role.can_change_permissions:
             raise RoutingRejected("no agent may change its own or another agent's permissions")
-        if agent_id is not AgentId.A06 and role.can_read_blind_data:
-            raise RoutingRejected("blind-data read is restricted to the independent auditor")
+        if role.can_read_blind_data:
+            raise RoutingRejected("raw blind data is restricted to isolated execution, not agents")
         if agent_id is not AgentId.A06 and role.can_approve_research:
             raise RoutingRejected("independent research approval is restricted to A06")
     if seen != set(WorkType):
