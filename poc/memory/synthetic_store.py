@@ -84,7 +84,7 @@ class SyntheticMemoryStore:
                 "memory_id TEXT PRIMARY KEY, memory_type TEXT NOT NULL, owner_agent TEXT NOT NULL, "
                 "visibility TEXT NOT NULL, content TEXT NOT NULL, source_digest TEXT NOT NULL, "
                 "experiment_digest TEXT, created_at TEXT NOT NULL, confidence REAL NOT NULL, "
-                "status TEXT NOT NULL, verified_at TEXT, revision INTEGER NOT NULL DEFAULT 1)"
+                "status TEXT NOT NULL, verified_at TEXT, invalidated_at TEXT, revision INTEGER NOT NULL DEFAULT 1)"
             )
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS synthetic_memory_events ("
@@ -193,7 +193,11 @@ class SyntheticMemoryStore:
                 (event_id, memory_id, digest, timestamp.isoformat(timespec="microseconds")),
             )
             conn.commit()
-        return self.get(memory_id, actor=reviewer_agent, as_of=timestamp)
+        with closing(self._connect()) as conn:
+            owner = conn.execute(
+                "SELECT owner_agent FROM synthetic_memories WHERE memory_id=?", (memory_id,)
+            ).fetchone()[0]
+        return self.get(memory_id, actor=owner, as_of=timestamp)
 
     def invalidate(self, memory_id: str, *, reason_digest: str, at: datetime, event_id: str) -> None:
         _id(memory_id, "memory ID"); _id(event_id, "event ID"); _digest(reason_digest)
@@ -218,8 +222,9 @@ class SyntheticMemoryStore:
                 conn.rollback()
                 return
             conn.execute(
-                "UPDATE synthetic_memories SET status='INVALID', revision=revision+1 WHERE memory_id=?",
-                (memory_id,),
+                "UPDATE synthetic_memories SET status='INVALID', invalidated_at=?, "
+                "revision=revision+1 WHERE memory_id=?",
+                (timestamp.isoformat(timespec="microseconds"), memory_id),
             )
             conn.execute(
                 "INSERT INTO synthetic_memory_events(event_id, memory_id, event_type, payload_digest, created_at) "
@@ -234,8 +239,8 @@ class SyntheticMemoryStore:
         with closing(self._connect()) as conn:
             row = conn.execute(
                 "SELECT memory_id, memory_type, owner_agent, visibility, content, source_digest, "
-                "experiment_digest, created_at, confidence, status FROM synthetic_memories "
-                "WHERE memory_id=? AND created_at<=?", (memory_id, timestamp.isoformat(timespec="microseconds"))
+                "experiment_digest, created_at, confidence, status, verified_at, invalidated_at "
+                "FROM synthetic_memories WHERE memory_id=? AND created_at<=?", (memory_id, timestamp.isoformat(timespec="microseconds"))
             ).fetchone()
         if row is None:
             raise KeyError(memory_id)
@@ -244,11 +249,19 @@ class SyntheticMemoryStore:
             raise MemoryRejected("private agent memory access denied")
         if visibility is MemoryVisibility.RESTRICTED and actor != "A06":
             raise MemoryRejected("restricted audit memory access denied")
-        if row[9] != MemoryStatus.VALID.value:
+        effective_status = row[9]
+        if row[9] == MemoryStatus.INVALID.value:
+            if row[11] is None:
+                raise MemoryRejected("invalid memory lacks an invalidation timestamp")
+            if timestamp.isoformat(timespec="microseconds") < row[11]:
+                effective_status = MemoryStatus.VALID.value
+        if effective_status != MemoryStatus.VALID.value:
             raise MemoryRejected("only verified valid memories can be retrieved")
+        if row[10] is None:
+            raise MemoryRejected("valid memory lacks verification timestamp")
         return MemoryRecord(
             row[0], MemoryType(row[1]), row[2], visibility, row[4], row[5], row[6],
-            datetime.fromisoformat(row[7]), row[8], MemoryStatus(row[9]),
+            datetime.fromisoformat(row[7]), row[8], MemoryStatus(effective_status),
         )
 
     def list_visible(self, *, actor: str, as_of: datetime, memory_type: MemoryType | None = None) -> tuple[MemoryRecord, ...]:
