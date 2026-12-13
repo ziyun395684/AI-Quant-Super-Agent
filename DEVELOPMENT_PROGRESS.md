@@ -410,3 +410,8 @@
 
 ## 2026-12-13 — M09-01 net fee accounting
 - Shared ledger CI 49084421102 passed. New synthetic accounts use NET_V2 cost policy: buy fee included in weighted average acquisition cost, sell fee deducted from realized proceeds. Existing populated accounts without policy reject new fills pending explicit migration; no historical rewrite. Updated expected values and added partial/flat reconciliation test. CI pending. Weighted average rounding residuals, mark-to-market, frozen OHLC and safety integration remain open; AT06/AT11 not signed.
+
+
+## 2026-12-13 — M09-01 account valuation
+- NET_V2 CI 49084827665 succeeded. Added consistent-snapshot mark-to-market valuation, equity, realized/unrealized/net PnL and explicit reconciliation residual. Missing, extra or nonpositive marks reject. Added five parameterized regression cases; CI pending.
+- Marks are caller-supplied synthetic inputs, not frozen PIT evidence. Rounding residual is reported, not eliminated; independent safety, authoritative market binding and G7-A remain open. Next READY: frozen market input and safety integration.

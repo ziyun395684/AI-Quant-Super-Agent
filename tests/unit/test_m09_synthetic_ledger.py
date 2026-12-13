@@ -116,3 +116,33 @@ def test_partial_exit_allocates_buy_fee_and_flat_account_reconciles(tmp_path):
     ledger.apply_fill(ACCOUNT, make_fill(side="SELL", ordinal=3, limit="10.5", open_price="10.5", qty=6))
     flat = ledger.snapshot(ACCOUNT)
     assert flat.realized_pnl == flat.cash - flat.initial_cash == Decimal("4.795")
+
+
+def test_mark_to_market_reconciles_net_equity(tmp_path):
+    ledger = SyntheticAccountLedger(tmp_path / "value.sqlite")
+    ledger.create_account(ACCOUNT, "1000")
+    ledger.apply_fill(ACCOUNT, make_fill())
+    value = ledger.value(ACCOUNT, {"SYN_A": "10.5"})
+    assert value.market_value == Decimal("105")
+    assert value.equity == Decimal("1004.9")
+    assert value.unrealized_pnl == value.net_pnl == Decimal("4.9")
+    assert value.reconciliation_residual == 0
+
+
+@pytest.mark.parametrize("marks", [{}, {"SYN_A": "0"}, {"SYN_A": "10", "SYN_B": "10"}])
+def test_invalid_marks_rejected(tmp_path, marks):
+    ledger = SyntheticAccountLedger(tmp_path / "marks.sqlite")
+    ledger.create_account(ACCOUNT, "1000")
+    ledger.apply_fill(ACCOUNT, make_fill())
+    with pytest.raises(LedgerRejected):
+        ledger.value(ACCOUNT, marks)
+
+
+def test_flat_valuation_requires_no_marks(tmp_path):
+    ledger = SyntheticAccountLedger(tmp_path / "flat.sqlite")
+    ledger.create_account(ACCOUNT, "1000")
+    ledger.apply_fill(ACCOUNT, make_fill())
+    ledger.apply_fill(ACCOUNT, make_fill(side="SELL", ordinal=2, limit="10.5", open_price="10.5"))
+    value = ledger.value(ACCOUNT, {})
+    assert value.net_pnl == value.realized_pnl == Decimal("4.795")
+    assert value.unrealized_pnl == value.reconciliation_residual == 0

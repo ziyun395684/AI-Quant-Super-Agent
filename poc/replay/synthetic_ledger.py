@@ -48,6 +48,18 @@ class AccountSnapshot:
     ledger_entries: int
 
 
+@dataclass(frozen=True, slots=True)
+class AccountValuation:
+    account_id: str
+    cash: Decimal
+    market_value: Decimal
+    equity: Decimal
+    realized_pnl: Decimal
+    unrealized_pnl: Decimal
+    net_pnl: Decimal
+    reconciliation_residual: Decimal
+
+
 class SyntheticAccountLedger:
     """SQLite-backed deterministic cash/equity position ledger for synthetic fills.
 
@@ -237,3 +249,28 @@ class SyntheticAccountLedger:
             account_id, _money(account[0], "initial_cash"), _money(account[1], "cash"),
             _money(account[2], "realized_pnl"), positions, count,
         )
+
+    def value(self, account_id: str, marks: dict[str, Decimal | str | int]) -> AccountValuation:
+        """Value a consistent account snapshot using explicit synthetic marks.
+
+        Marks are supplied by the fixture caller, not an authoritative PIT feed.
+        """
+        snapshot = self.snapshot(account_id)
+        active = {instrument: (qty, avg) for instrument, qty, avg in snapshot.positions if qty}
+        if type(marks) is not dict or set(marks) != set(active):
+            raise LedgerRejected("marks must cover exactly the open positions")
+        market_value = Decimal("0")
+        cost = Decimal("0")
+        for instrument, (qty, avg) in active.items():
+            mark = _money(marks[instrument], "mark")
+            if mark <= 0:
+                raise LedgerRejected("mark must be positive")
+            market_value += mark * qty
+            cost += avg * qty
+        market_value = _money(market_value, "market_value")
+        equity = _money(snapshot.cash + market_value, "equity")
+        unrealized = _money(market_value - cost, "unrealized")
+        net = _money(equity - snapshot.initial_cash, "net_pnl")
+        residual = _money(net - snapshot.realized_pnl - unrealized, "residual")
+        return AccountValuation(account_id, snapshot.cash, market_value, equity,
+                                snapshot.realized_pnl, unrealized, net, residual)
