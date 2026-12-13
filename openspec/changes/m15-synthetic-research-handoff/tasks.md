@@ -12,3 +12,6 @@
 ## 3. M15 review-to-delivery orchestration G-A slice (2026-12-13)
 
 - [x] 3.1 Connect frozen M08 review → M10 asset admission → integrity-verified redacted dossier export. PASS alone may promote/export; REJECT and INCONCLUSIVE remain candidate-only and produce no dossier. Implementation: `poc/assets/synthetic_research_delivery.py`; tests: `tests/unit/test_m15_synthetic_research_delivery.py`; CI run 49087997855 PASS. Synthetic G-A only; no formal qualification, independent reviewer identity, real opportunity scanning or M15-V.
+
+
+- [x] 3.2 Extend M15 delivery through M10→M11 invalidation: asset-memory links require explicit point-in-time authorization; invalidation after dossier delivery propagates through durable outbox and asset lifecycle reflects INVALIDATED. Implementation: `poc/assets/synthetic_research_delivery.py`, `poc/research/synthetic_invalidation_bridge.py`; tests: `tests/unit/test_m15_synthetic_research_delivery.py`. CI run pending. Synthetic local G-A only; production event bus and transitive lineage remain open.
