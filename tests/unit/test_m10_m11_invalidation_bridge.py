@@ -5,7 +5,7 @@ import pytest
 
 from poc.assets.synthetic_registry import SyntheticAssetRegistry, AssetState
 from poc.audit.synthetic_review import ReviewDecision, ReviewRecord, SyntheticReviewLedger
-from poc.memory.synthetic_store import MemoryStatus, MemoryType, MemoryVisibility, SyntheticMemoryStore
+from poc.memory.synthetic_store import MemoryRejected, MemoryStatus, MemoryType, MemoryVisibility, SyntheticMemoryStore
 from poc.research.synthetic_invalidation_bridge import (
     PropagationRejected, SyntheticInvalidationBridge,
 )
@@ -37,8 +37,8 @@ def test_asset_invalidation_propagates_to_linked_memory(tmp_path):
     assert bridge.request_invalidation(
         "SYNTH-ASSET", "SOURCE_INVALIDATED", event_id="SYNTH-INVALIDATE", at=NOW + timedelta(days=1)
     ) == 1
-    assert assets.get("SYNTH-ASSET").state is AssetState.INVALIDATED
-    with pytest.raises(Exception, match="verified valid"):
+    assert assets.get("SYNTH-ASSET").state == AssetState.INVALIDATED
+    with pytest.raises(MemoryRejected, match="verified valid"):
         memories.get("MEMORY_01", actor="A02", as_of=NOW + timedelta(days=2))
     assert bridge.pending() == 0
 
