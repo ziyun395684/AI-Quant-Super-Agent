@@ -39,3 +39,5 @@
 - [ ] 6.5 Correct V2 journal contract regression, enforce positive retry delay, claim CAS generation and durable supersession after reopen. Prior CI 49093545291: 509 passed / 1 failed (old payload assertion), frontend PASS. Batch rerun pending. Legacy retry migration and dependency wake-up remain open.
 
 - [ ] 6.6 Gate durable wake-up claims on immutable task prerequisites reaching SUCCEEDED; child notification remains durable while blocked and becomes claimable after parent success. Added journal query and integration regression; batch CI pending. Still local SQLite G-A only.
+
+- [ ] 6.7 Fix import syntax regression introduced by dependency-aware wakeup and verify dependency gating; CI 49093889381 failed during collection due to literal newline escape in import. Corrected in batch commit, manual CI pending.

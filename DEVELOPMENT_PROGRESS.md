@@ -570,3 +570,7 @@
 ## 2026-12-13 — M04 dependency-aware wake-up batch
 - CI 49093783786 PASS: prior V2 event contract correction 510 Python tests and frontend build passed.
 - Added prerequisite-state query to task journal and dependency gate to wake-up claim. Durable child notification is retained while parents are unfinished and becomes claimable after success; regression covers premature claim denial and release. CI pending. No worker invocation/authorization or formal M04-V.
+
+## 2026-12-13 — CI frequency policy and M04 import correction
+- CI 49093889381 failed during Python collection because task_wakeup.py contained a literal `\\n` in an import line; frontend build passed. Fixed import in this batch.
+- CI trigger policy changed: remove automatic push trigger; retain pull_request to develop and workflow_dispatch. Full CI is manually dispatched once per coherent 3–5 small-task batch or completed module; PR checks remain automatic. Added rule to AGENTS.md. This commit needs one manual full CI dispatch after batch completion.

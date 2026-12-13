@@ -33,3 +33,6 @@ Skills是可复用工作流指令，不是安全边界或授权机制。所有�
 
 ## 批量提交与 CI（2026-12-13）
 每轮先完成一个关联功能批次及测试、OpenSpec、进度记录，再以单一多文件 Git tree/commit 更新开发分支，原则上仅触发一次 CI。中间编辑不更新远端分支；失败时集中修复再跑，文档-only 更新沿用 paths-ignore。禁止为节省 CI 降低验收标准。跨会话以 develop HEAD、OpenSpec tasks、DEVELOPMENT_PROGRESS 和实际 CI 为准；未验证任务不得勾选。
+
+## CI 批次触发规则
+默认不因直接 push develop 自动运行完整 CI。每个完整开发批次合并提交后，由维护者通过 Actions 手动触发一次完整 CI；PR 指向 develop 时自动运行。纯文档/OpenSpec 更新不运行完整 CI。提交前必须执行本批相关快速测试/静态检查；CI 失败先集中修复后再运行。阶段性验收和安全边界变更必须保留完整 CI 证据。禁止通过减少 CI 次数跳过验证。
