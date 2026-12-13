@@ -75,6 +75,33 @@ class SyntheticResearchHandoff:
             command = Command(Action.FAIL, revision, now, lease=lease)
         return self._tasks.transition(task_id, command)
 
+    def recover_outcome(self, task_id: str, protocol_id: str, *, lease: LeaseRef,
+                        revision: int, now: int) -> Task:
+        """Reconcile a committed experiment after a lost task completion response.
+
+        A terminal task is returned only if its durable outcome agrees; this
+        method never reruns an experiment or overwrites a terminal task.
+        """
+        attempt = self._attempt(task_id, protocol_id)
+        outcome = attempt.outcome
+        task = self._tasks.load(task_id)
+        if outcome is None or outcome.kind is OutcomeKind.CANCELLED:
+            raise HandoffRejected("attempt has no recoverable outcome")
+        if task.max_attempts != 1:
+            raise HandoffRejected("fixed fixture requires a single-attempt task")
+        if lease.task_id != task_id or lease.generation != task.attempts:
+            raise HandoffRejected("recovery lease identity mismatch")
+        if outcome.kind is OutcomeKind.COMPLETED:
+            self._attempts.evidence(outcome.detail)
+            if task.state is TaskState.SUCCEEDED and task.result == outcome.detail:
+                return task
+        elif task.state is TaskState.FAILED and task.result is None:
+            return task
+        if task.state is not TaskState.RUNNING:
+            raise HandoffRejected("terminal task and experiment outcome disagree")
+        return self.record_outcome(task_id, protocol_id, lease=lease,
+                                   revision=revision, now=now)
+
     def check_candidate(
         self,
         *,

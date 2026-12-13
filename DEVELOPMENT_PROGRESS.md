@@ -540,3 +540,7 @@
 
 ## M04 wake-up sequence and generation hardening
 - Consume non-ready task events through Inbox without enqueuing, preventing version gaps on retry transitions. Acknowledgements require the lease generation, including same-owner reclaim. Updated existing callers and added two regression tests. CI pending. Queue remains a notification mechanism, not an authorized worker; dependency wakeup, backoff timing and actual worker integration remain open.
+
+
+## M06/M15 terminal outcome reconciliation
+- Prior M04 CI 49091611385 passed. Added explicit recovery of committed synthetic experiment outcomes after lost completion response, preserving existing strict transition API. Successful and failed outcomes reconcile without duplicate Outbox events; mismatched terminal results and lease generations reject. Three regression tests added; CI pending. Local single-attempt fixture only, not authenticated worker recovery or expired-lease takeover.

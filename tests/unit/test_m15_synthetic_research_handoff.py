@@ -273,3 +273,37 @@ def test_m16_restore_between_experiment_commit_and_task_handoff(components):
         ]
     finally:
         recovered_engine.dispose()
+
+
+def test_recover_committed_outcome_without_duplicate_events(components):
+    database, engine, tasks, active, _, _, _, handoff = components
+    result = _run(database, _snapshots(database))
+    args = dict(lease=active.lease, revision=active.revision, now=2)
+    completed = handoff.recover_outcome(TASK, PROTOCOL, **args)
+    assert completed.result == result
+    assert handoff.recover_outcome(TASK, PROTOCOL, **args) == completed
+    assert len(OutboxStore(engine).authoritative_events()) == 3
+    with pytest.raises(HandoffRejected, match="lease identity"):
+        handoff.recover_outcome(TASK, PROTOCOL, **(args | {
+            "lease": replace(active.lease, generation=99)}))
+
+
+def test_recover_failed_experiment_without_duplicate_events(components):
+    database, engine, tasks, active, _, _, _, handoff = components
+    with pytest.raises(ValueError, match="cannot borrow"):
+        _run(database, _snapshots(database), cash=1)
+    args = dict(lease=active.lease, revision=active.revision, now=2)
+    failed = handoff.recover_outcome(TASK, PROTOCOL, **args)
+    assert failed.state is TaskState.FAILED
+    assert handoff.recover_outcome(TASK, PROTOCOL, **args) == failed
+    assert len(OutboxStore(engine).authoritative_events()) == 3
+
+
+def test_recovery_rejects_conflicting_terminal_result(components):
+    database, engine, tasks, active, _, _, _, handoff = components
+    _run(database, _snapshots(database))
+    tasks.transition(TASK, Command(Action.SUCCEED, active.revision, 2,
+                                   lease=active.lease, digest="f"*64))
+    with pytest.raises(HandoffRejected, match="disagree"):
+        handoff.recover_outcome(TASK, PROTOCOL, lease=active.lease,
+                                revision=active.revision, now=3)
