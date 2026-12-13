@@ -329,3 +329,11 @@
 - Added `poc/assets/synthetic_registry.py`: immutable candidate/code digest registration; CANDIDATE → SYNTHETIC_REVIEWED transition requires persisted M08 synthetic PASS and binds review manifest digest; ARCHIVED and INVALIDATED lifecycle states; invalidated assets cannot be resurrected or promoted; append-only lifecycle event receipts with idempotency/conflict checks.
 - Added `tests/unit/test_m10_synthetic_registry.py` (7 focused tests) and `docs/poc-reports/M10-SYNTHETIC-ASSET-REGISTRY-REPORT.md`.
 - Boundary: synthetic review only, no formal R/production qualification, no trading permission, SQLite fixture only; cross-module invalidation propagation remains open. M10-V / AT07 remain open. CI pending.
+
+
+## 2026-12-13 — M11 synthetic six-class memory store
+
+- Added `poc/memory/synthetic_store.py`: implements PRD MEM-001–006 categories (WORK, EXPERIMENT, MARKET, STRATEGY, ENGINEERING, HUMAN_DECISION); source/experiment digest, owner, visibility, timestamp, confidence and status metadata.
+- Supports SHARED, PRIVATE (owner-only), RESTRICTED (A06 fixture-only) visibility. New memories are PENDING; accepted review moves to VALID; unaccepted review remains REVIEW; invalidation blocks future retrieval. Point-in-time reads exclude not-yet-created memories.
+- Added `tests/unit/test_m11_synthetic_store.py` (8 cases) and `docs/poc-reports/M11-SYNTHETIC-MEMORY-STORE-REPORT.md`.
+- Boundary: local SQLite fixture; agent IDs/reviewer are not authenticated identities; no vector search or full transitive lineage integration. M11-V / AT08 remain open. CI pending.

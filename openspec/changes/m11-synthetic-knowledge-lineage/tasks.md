@@ -6,3 +6,8 @@
 
 - [ ] 2.1 MEM-UI-21/23/25–27、POC-05–07/23、AT08：PARTIAL。本地仅合成血缘。责任 M11+M02/M04/M06/M10；受保护记忆授权、可信复验和实际研究/资产依赖接线后，验证六类记忆与分层权限、时点、审核、失效传播及重建。
 - [ ] 2.2 EVO-L1/L2/L3、AT08：NOT_RUN。责任 M11+M02/M04，正式独立基准、变更归类、批准与版本切换就绪后验收回退及核心变更阻断。
+
+
+## 3. Synthetic six-class memory store G-A slice (2026-12-13)
+
+- [ ] 3.1 Implement PRD MEM-001–006 memory classes with source/experiment lineage, timestamps, confidence, review state, shared/private/restricted visibility and point-in-time retrieval. Implementation: `poc/memory/synthetic_store.py`; tests: `tests/unit/test_m11_synthetic_store.py`; report: `docs/poc-reports/M11-SYNTHETIC-MEMORY-STORE-REPORT.md`. Mark complete only after CI success. Local SQLite fixture; formal ACL, independent review and M11-V remain open.
