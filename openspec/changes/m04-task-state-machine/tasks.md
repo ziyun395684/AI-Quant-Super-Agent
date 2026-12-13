@@ -23,7 +23,7 @@
 
 ## 5. Synthetic agent dispatcher G-A slice (2026-12-13)
 
-- [ ] 5.1 Connect A00–A09 role routing to durable task journal claim/lease, heartbeat, checkpoint, success/failure. Implementation: `poc/scheduler/agent_dispatcher.py`; tests: `tests/unit/test_m04_agent_dispatcher.py`; report: `docs/poc-reports/M04-SYNTHETIC-AGENT-DISPATCHER-REPORT.md`. Mark complete only after CI success. Model invocation and persistent work-type recovery remain open.
+- [x] 5.1 Connect A00–A09 role routing to durable task journal claim/lease, heartbeat, checkpoint, success/failure. Implementation: `poc/scheduler/agent_dispatcher.py`; tests: `tests/unit/test_m04_agent_dispatcher.py`; report: `docs/poc-reports/M04-SYNTHETIC-AGENT-DISPATCHER-REPORT.md`. Mark complete only after CI success. Model invocation and persistent work-type recovery remain open.
 
 
 ## 6. Durable task event wake-up G-A slice (2026-12-13)
