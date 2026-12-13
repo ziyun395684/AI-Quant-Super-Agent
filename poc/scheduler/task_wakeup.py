@@ -32,10 +32,19 @@ class SyntheticTaskWakeups:
         task_id, state = payload.get("task_id"), payload.get("state")
         if not isinstance(task_id, str) or not task_id or state not in {"ready", "retry_wait", "running", "paused", "succeeded", "failed", "cancelled"}:
             raise WakeupRejected("invalid task event payload")
+        schema = payload.get("schema_version", 1)
+        delay = payload.get("delay_seconds", 0)
+        if type(schema) is not int or schema not in (1, 2) or type(delay) is not int or not 0 <= delay <= 86400:
+            raise WakeupRejected("invalid wake-up delay")
+        if schema == 2 and "delay_seconds" not in payload:
+            raise WakeupRejected("missing wake-up delay")
+        if schema == 1 and state == "retry_wait":
+            raise WakeupRejected("legacy retry event requires explicit migration")
         def handler(conn, accepted):
+            conn.exec_driver_sql("UPDATE m04_task_wakeups SET status='SUPERSEDED',lease_owner=NULL,lease_until=NULL WHERE task_id=? AND status='READY'", (task_id,))
             if state not in self.READY_STATES:
                 return
-            conn.exec_driver_sql("INSERT INTO m04_task_wakeups(event_id,task_id,state,available_at) VALUES(?,?,?,?)", (accepted.event_id, task_id, state, (accepted.created_at.replace(tzinfo=UTC) if accepted.created_at.tzinfo is None else accepted.created_at.astimezone(UTC)).isoformat(timespec="microseconds")))
+            conn.exec_driver_sql("INSERT INTO m04_task_wakeups(event_id,task_id,state,available_at) VALUES(?,?,?,?)", (accepted.event_id, task_id, state, ((accepted.created_at.replace(tzinfo=UTC) if accepted.created_at.tzinfo is None else accepted.created_at.astimezone(UTC)) + timedelta(seconds=delay)).isoformat(timespec="microseconds")))
         with self.engine.begin() as conn:
             return OutboxStore.consume_once(conn, self.consumer, event, handler)
 

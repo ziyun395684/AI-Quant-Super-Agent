@@ -32,4 +32,6 @@
 
 - [x] 6.2 Persist ACKED wake-up records; exact same-owner acknowledgement retry is idempotent, acknowledged rows are not reclaimed, and pre-existing local wake-up tables receive additive acknowledgement columns. Tests: `tests/unit/test_m04_task_wakeup.py`; CI run 49089573274 PASS. Local SQLite fixture only.
 
-- [ ] 6.3 Consume all task lifecycle versions and fence acknowledgements by lease generation; test retry event sequence and same-owner stale receipt. CI pending.
+- [x] 6.3 Consume all task lifecycle versions and fence acknowledgements by lease generation; test retry event sequence and same-owner stale receipt. CI 49091611385 PASS.
+
+- [ ] 6.4 Version task event delay contract, defer retry notifications, supersede stale notifications on newer lifecycle events, reject legacy retry without migration; CI pending. Next: dependency-triggered wake-up, legacy event migration and actual worker authorization.

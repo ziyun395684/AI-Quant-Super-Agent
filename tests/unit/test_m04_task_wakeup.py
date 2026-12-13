@@ -100,7 +100,9 @@ def test_nonready_events_advance_inbox_sequence(tmp_path):
         event = Event(row["event_id"], row["aggregate_id"], row["aggregate_version"],
                       row["event_type"], row["payload"], row["created_at"].replace(tzinfo=UTC))
         assert wakeups.consume(event)
-    assert len(wakeups.claim("worker", now=event.created_at + timedelta(seconds=1))) == 2
+    assert wakeups.claim("worker", now=event.created_at + timedelta(seconds=1)) == ()
+    claimed = wakeups.claim("worker", now=event.created_at + timedelta(seconds=2))
+    assert len(claimed) == 1 and claimed[0]["state"] == "retry_wait"
     wakeups.close()
     engine.dispose()
 
@@ -116,4 +118,38 @@ def test_same_owner_stale_generation_cannot_acknowledge(tmp_path):
     with pytest.raises(WakeupRejected, match="lease lost"):
         wakeups.acknowledge(event.event_id, "worker", now=NOW+timedelta(seconds=3), generation=first["attempts"])
     assert wakeups.acknowledge(event.event_id, "worker", now=NOW+timedelta(seconds=3), generation=second["attempts"])
+    wakeups.close()
+
+
+def test_pause_supersedes_claimed_notification(tmp_path):
+    from poc.events.store import Event
+    wakeups = SyntheticTaskWakeups(tmp_path / "supersede.sqlite")
+    ready = Event("event-1", "task-stream", 1, "synthetic.task.created",
+                  {"task_id": "task-1", "state": "ready"}, NOW)
+    paused = Event("event-2", "task-stream", 2, "synthetic.task.pause",
+                   {"task_id": "task-1", "state": "paused"}, NOW)
+    wakeups.consume(ready)
+    wakeups.claim("worker", now=NOW)
+    wakeups.consume(paused)
+    assert wakeups.claim("other", now=NOW+timedelta(seconds=60)) == ()
+    with pytest.raises(WakeupRejected):
+        wakeups.acknowledge("event-1", "worker", now=NOW, generation=1)
+    wakeups.close()
+
+
+def test_invalid_retry_delay_does_not_consume_event(tmp_path):
+    from poc.events.store import Event
+    wakeups = SyntheticTaskWakeups(tmp_path / "delay.sqlite")
+    for payload in ({"schema_version": 2}, {"schema_version": 2, "delay_seconds": -1},
+                    {"schema_version": 1}):
+        event = Event("event-1", "task-stream", 1, "synthetic.task.fail",
+                      {"task_id": "task-1", "state": "retry_wait", **payload}, NOW)
+        with pytest.raises(WakeupRejected):
+            wakeups.consume(event)
+    valid = Event("event-1", "task-stream", 1, "synthetic.task.fail",
+                  {"task_id": "task-1", "state": "retry_wait",
+                   "schema_version": 2, "delay_seconds": 5}, NOW)
+    assert wakeups.consume(valid)
+    assert wakeups.claim("worker", now=NOW+timedelta(seconds=4)) == ()
+    assert len(wakeups.claim("worker", now=NOW+timedelta(seconds=5))) == 1
     wakeups.close()

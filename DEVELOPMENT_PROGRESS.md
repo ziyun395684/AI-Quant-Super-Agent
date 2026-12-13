@@ -560,3 +560,6 @@
 ## 2026-12-13 — diagnostic integrity and batch CI checkpoint
 - Prior code c9274a8 CI 49093228493 PASS. This batch rejects missing/changed diagnostics on terminal retry, prevents retroactive annotation of legacy failures, and adds exact retry, additive migration and tamper regressions. CI pending. Local synthetic G-A only.
 - AGENTS.md now requires one multi-file commit and one CI per coherent batch. Next verify CI, then reconcile queue against actual evidence and continue M04/M09. No formal acceptance or OpenSpec archive.
+
+## 2026-12-13 — M04 retry notification batch
+- Prior diagnostic integrity batch CI 49093409597 PASS. M04 event schema v2 carries relative delay, queue defers retries and supersedes older READY notifications on newer lifecycle events. Added delay boundary and stale lease tests. CI pending. Legacy retry events require explicit migration; dependency-triggered wakeup, actual worker and protected authorization remain open. Queue calibration deferred until task evidence is reconciled.

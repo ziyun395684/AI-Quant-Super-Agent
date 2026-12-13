@@ -13,4 +13,4 @@
 
 - [x] 3.3 Structured mismatch field names persisted atomically with M06 failed outcome; no success evidence. Commit `c9274a8`, CI 49093228493 PASS. Next: verify diagnostic integrity and legacy compatibility. Formal AT04 remains open.
 
-- [ ] 3.4 M06 diagnostic immutability and legacy compatibility regression; batch CI pending. Formal AT04 remains open.
+- [x] 3.4 M06 diagnostic immutability and legacy compatibility regression; CI 49093409597 PASS. Formal AT04 remains open.
