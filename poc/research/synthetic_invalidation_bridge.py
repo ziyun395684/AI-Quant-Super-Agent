@@ -57,10 +57,12 @@ class SyntheticInvalidationBridge:
     def _connect(self) -> sqlite3.Connection:
         return sqlite3.connect(self._database, timeout=10, isolation_level=None)
 
-    def link(self, asset_id: str, memory_id: str) -> None:
+    def link(self, asset_id: str, memory_id: str, *, as_of: datetime) -> None:
         _id(asset_id); _memory_id(memory_id)
+        if not isinstance(as_of, datetime) or as_of.utcoffset() is None:
+            raise PropagationRejected("timezone-aware link validation time required")
         asset = self._assets.get(asset_id)
-        memory = self._memories.get(memory_id, actor="A02", as_of=datetime.now().astimezone())
+        memory = self._memories.get(memory_id, actor="A02", as_of=as_of.astimezone(UTC))
         if asset.state in (AssetState.INVALIDATED, AssetState.ARCHIVED):
             raise PropagationRejected("cannot link memory to an inactive asset")
         with closing(self._connect()) as conn, conn:

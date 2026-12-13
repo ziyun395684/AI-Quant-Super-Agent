@@ -503,3 +503,7 @@
 - CI 49087997855: Python 3.11 unit tests PASS; frontend typecheck/production build PASS.
 - New M15 orchestrator connects M08 frozen review, M10 asset admission and verified redacted dossier. PASS binds review digest, promotes and exports; REJECT/INCONCLUSIVE neither promote nor export. Three integration tests passed.
 - M15 G-A task 3.1 recorded complete. Formal M15 AT01–12, actual opportunity scanning, protected roles, live/authorized data, real dual-backtest, independent audit and M15-V remain open. No OpenSpec change archived.
+
+
+## 2026-12-13 — M15 integration CI failure correction
+- CI 49088388094: 481 passed, 2 failed. One was a stale test tuple unpack after setup gained dependencies; the other exposed wall-clock coupling in asset-memory link validation. Updated link API to require explicit timezone-aware as_of, removed implicit system clock from this path, and corrected fixture unpack. Frontend build passed. Rerun pending.

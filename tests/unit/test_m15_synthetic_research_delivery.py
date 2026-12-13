@@ -98,7 +98,7 @@ def test_invalidation_after_delivery_updates_asset_and_linked_memory(tmp_path):
                  confidence=.9, event_id='MEMORY-CREATED')
     memories.verify('MEMORY_01', reviewer_agent='A06', verified_at=NOW,
                     accepted=True, event_id='MEMORY-VERIFIED')
-    delivery.link_memory('SYNTH-ASSET', 'MEMORY_01')
+    delivery.link_memory('SYNTH-ASSET', 'MEMORY_01', as_of=NOW)
     assert delivery.invalidate_asset('SYNTH-ASSET', 'SOURCE_INVALIDATED',
                                      event_id='SYNTH-INVALIDATION', at=NOW+timedelta(days=1)) == 1
     assert assets.get('SYNTH-ASSET').state == AssetState.INVALIDATED
