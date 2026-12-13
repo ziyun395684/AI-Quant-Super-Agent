@@ -1,9 +1,7 @@
 """Durable, idempotent task wake-up consumer for the synthetic scheduler."""
 from __future__ import annotations
 from datetime import UTC, datetime, timedelta
-from contextlib import closing
 from pathlib import Path
-import sqlite3
 
 from sqlalchemy import create_engine
 from poc.events.store import Event, OutboxStore
@@ -35,7 +33,7 @@ class SyntheticTaskWakeups:
         if not isinstance(task_id, str) or not task_id or state not in self.READY_STATES:
             return False
         def handler(conn, accepted):
-            conn.exec_driver_sql("INSERT INTO m04_task_wakeups(event_id,task_id,state,available_at) VALUES(?,?,?,?)", (accepted.event_id, task_id, state, accepted.created_at.astimezone(UTC).isoformat(timespec="microseconds")))
+            conn.exec_driver_sql("INSERT INTO m04_task_wakeups(event_id,task_id,state,available_at) VALUES(?,?,?,?)", (accepted.event_id, task_id, state, (accepted.created_at.replace(tzinfo=UTC) if accepted.created_at.tzinfo is None else accepted.created_at.astimezone(UTC)).isoformat(timespec="microseconds")))
         with self.engine.begin() as conn:
             return OutboxStore.consume_once(conn, self.consumer, event, handler)
 
@@ -48,12 +46,12 @@ class SyntheticTaskWakeups:
             rows = conn.exec_driver_sql("SELECT event_id,task_id,state,attempts FROM m04_task_wakeups WHERE status='READY' AND available_at<=? AND (lease_until IS NULL OR lease_until<=?) ORDER BY available_at,event_id LIMIT ?", (now.isoformat(timespec="microseconds"), now.isoformat(timespec="microseconds"), limit)).mappings().all()
             claimed = []
             for row in rows:
-                result = conn.exec_driver_sql("UPDATE m04_task_wakeups SET lease_owner=?,lease_until=?,attempts=attempts+1 WHERE event_id=? AND (lease_until IS NULL OR lease_until<=?)", (owner, until.isoformat(timespec="microseconds"), row["event_id"], now.isoformat(timespec="microseconds")))
+                result = conn.exec_driver_sql("UPDATE m04_task_wakeups SET lease_owner=?,lease_until=?,attempts=attempts+1 WHERE event_id=? AND status='READY' AND (lease_until IS NULL OR lease_until<=?)", (owner, until.isoformat(timespec="microseconds"), row["event_id"], now.isoformat(timespec="microseconds")))
                 if result.rowcount == 1:
                     claimed.append({**dict(row), "lease_owner": owner, "lease_until": until, "attempts": row["attempts"] + 1})
             return tuple(claimed)
 
-    def acknowledge(self, event_id: str, owner: str, *, now: datetime) -> None:
+    def acknowledge(self, event_id: str, owner: str, *, now: datetime) -> bool:
         if not isinstance(now, datetime) or now.utcoffset() is None:
             raise WakeupRejected("timezone-aware acknowledgement time required")
         timestamp = now.astimezone(UTC).isoformat(timespec="microseconds")
