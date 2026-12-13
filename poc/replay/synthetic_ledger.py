@@ -114,7 +114,16 @@ class SyntheticAccountLedger:
         return self.snapshot(account_id)
 
     def apply_fill(self, account_id: str, fill) -> bool:
-        """Apply a validated SyntheticFill; return False for an exact duplicate."""
+        """Apply one synthetic fill in an owned transaction."""
+        with closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            result = self._apply_fill(conn, account_id, fill)
+            conn.commit()
+            return result
+
+    @staticmethod
+    def _apply_fill(conn: sqlite3.Connection, account_id: str, fill) -> bool:
+        """Shared accounting implementation; caller owns transaction."""
         _account_id(account_id)
         from poc.replay.synthetic_matching import SyntheticFill
 
@@ -137,73 +146,67 @@ class SyntheticAccountLedger:
         payload = json.dumps(payload_obj, sort_keys=True, separators=(",", ":"))
         notional = _money(price * qty, "notional")
         cash_delta = _money(-notional - fee if fill.side == "BUY" else notional - fee, "cash_delta")
-        with closing(self._connect()) as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            account = conn.execute(
-                "SELECT cash, realized_pnl FROM synthetic_accounts WHERE account_id=?",
-                (account_id,),
-            ).fetchone()
-            if account is None:
-                conn.rollback()
-                raise LedgerRejected("account does not exist")
-            prior = conn.execute(
-                "SELECT account_id, payload FROM synthetic_fills WHERE fill_id=?",
-                (fill.fill_id,),
-            ).fetchone()
-            if prior is not None:
-                conn.rollback()
-                if prior == (account_id, payload):
-                    return False
-                raise LedgerConflict("fill identity was previously used with different content")
-            cash = _money(account[0], "cash")
-            position = conn.execute(
-                "SELECT quantity, average_cost FROM synthetic_positions "
-                "WHERE account_id=? AND instrument=?",
-                (account_id, fill.instrument),
-            ).fetchone()
-            old_qty, old_avg = (0, Decimal("0")) if position is None else (position[0], _money(position[1], "average_cost"))
-            realized_delta = Decimal("0")
-            if fill.side == "BUY":
-                if cash + cash_delta < 0:
-                    conn.rollback()
+        account = conn.execute(
+            "SELECT cash, realized_pnl FROM synthetic_accounts WHERE account_id=?",
+            (account_id,),
+        ).fetchone()
+        if account is None:
+            raise LedgerRejected("account does not exist")
+        prior = conn.execute(
+            "SELECT account_id, payload FROM synthetic_fills WHERE fill_id=?",
+            (fill.fill_id,),
+        ).fetchone()
+        if prior is not None:
+            if prior == (account_id, payload):
+                return False
+            raise LedgerConflict("fill identity was previously used with different content")
+        cash = _money(account[0], "cash")
+        position = conn.execute(
+            "SELECT quantity, average_cost FROM synthetic_positions "
+            "WHERE account_id=? AND instrument=?",
+            (account_id, fill.instrument),
+        ).fetchone()
+        old_qty, old_avg = (0, Decimal("0")) if position is None else (position[0], _money(position[1], "average_cost"))
+        realized_delta = Decimal("0")
+        if fill.side == "BUY":
+            if cash + cash_delta < 0:
                     raise LedgerRejected("insufficient synthetic cash")
-                new_qty = old_qty + qty
-                new_avg = _money((old_avg * old_qty + price * qty) / new_qty, "average_cost")
-            else:
-                if old_qty < qty:
-                    conn.rollback()
+            new_qty = old_qty + qty
+            new_avg = _money((old_avg * old_qty + price * qty) / new_qty, "average_cost")
+        else:
+            if old_qty < qty:
                     raise LedgerRejected("sell quantity exceeds available long position")
-                new_qty = old_qty - qty
-                realized_delta = _money((price - old_avg) * qty - fee, "realized_delta")
-                new_avg = old_avg if new_qty else Decimal("0")
-            new_cash = _money(cash + cash_delta, "cash")
-            new_realized = _money(_money(account[1], "realized_pnl") + realized_delta, "realized_pnl")
-            conn.execute(
-                "INSERT INTO synthetic_fills(fill_id, account_id, payload) VALUES(?, ?, ?)",
-                (fill.fill_id, account_id, payload),
-            )
-            conn.execute(
-                "UPDATE synthetic_accounts SET cash=?, realized_pnl=? WHERE account_id=?",
-                (str(new_cash), str(new_realized), account_id),
-            )
-            conn.execute(
-                "INSERT INTO synthetic_positions(account_id, instrument, quantity, average_cost) "
-                "VALUES(?, ?, ?, ?) ON CONFLICT(account_id, instrument) DO UPDATE SET "
-                "quantity=excluded.quantity, average_cost=excluded.average_cost",
-                (account_id, fill.instrument, new_qty, str(new_avg)),
-            )
-            conn.execute(
-                "INSERT INTO synthetic_ledger_entries(fill_id, account_id, instrument, side, "
-                "quantity, price, fee, cash_delta, realized_delta) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (fill.fill_id, account_id, fill.instrument, fill.side, qty, str(price),
-                 str(fee), str(cash_delta), str(realized_delta)),
-            )
-            conn.commit()
+            new_qty = old_qty - qty
+            realized_delta = _money((price - old_avg) * qty - fee, "realized_delta")
+            new_avg = old_avg if new_qty else Decimal("0")
+        new_cash = _money(cash + cash_delta, "cash")
+        new_realized = _money(_money(account[1], "realized_pnl") + realized_delta, "realized_pnl")
+        conn.execute(
+            "INSERT INTO synthetic_fills(fill_id, account_id, payload) VALUES(?, ?, ?)",
+            (fill.fill_id, account_id, payload),
+        )
+        conn.execute(
+            "UPDATE synthetic_accounts SET cash=?, realized_pnl=? WHERE account_id=?",
+            (str(new_cash), str(new_realized), account_id),
+        )
+        conn.execute(
+            "INSERT INTO synthetic_positions(account_id, instrument, quantity, average_cost) "
+            "VALUES(?, ?, ?, ?) ON CONFLICT(account_id, instrument) DO UPDATE SET "
+            "quantity=excluded.quantity, average_cost=excluded.average_cost",
+            (account_id, fill.instrument, new_qty, str(new_avg)),
+        )
+        conn.execute(
+            "INSERT INTO synthetic_ledger_entries(fill_id, account_id, instrument, side, "
+            "quantity, price, fee, cash_delta, realized_delta) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (fill.fill_id, account_id, fill.instrument, fill.side, qty, str(price),
+             str(fee), str(cash_delta), str(realized_delta)),
+        )
         return True
 
     def snapshot(self, account_id: str) -> AccountSnapshot:
         _account_id(account_id)
         with closing(self._connect()) as conn:
+            conn.execute("BEGIN")
             account = conn.execute(
                 "SELECT initial_cash, cash, realized_pnl FROM synthetic_accounts WHERE account_id=?",
                 (account_id,),

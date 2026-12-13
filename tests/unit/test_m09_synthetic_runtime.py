@@ -132,3 +132,15 @@ def test_future_fill_rejected(tmp_path):
     with pytest.raises(ReplayRuntimeConflict, match="fill time"):
         runtime.advance_tick("SYNTH-RUN", 1, ids[0], account_id=ACCOUNT, fill=fill)
     assert runtime.clock.cursor("SYNTH-RUN").sequence == 0
+
+
+def test_preexisting_ledger_fill_cannot_advance_replay(tmp_path):
+    database, ids = make_database(tmp_path)
+    runtime = SyntheticReplayRuntime(database)
+    runtime.ledger.create_account(ACCOUNT, "100")
+    runtime.clock.freeze("SYNTH-RUN", ids)
+    fill = make_fill()
+    runtime.ledger.apply_fill(ACCOUNT, fill)
+    with pytest.raises(ReplayRuntimeConflict, match="outside this tick"):
+        runtime.advance_tick("SYNTH-RUN", 1, ids[0], account_id=ACCOUNT, fill=fill)
+    assert runtime.clock.cursor("SYNTH-RUN").sequence == 0

@@ -401,3 +401,8 @@
 ## 2026-12-13 — M09-01 replay account and order binding
 - M04 dependency CI 49082665631 succeeded. M09 runtime now binds account and fill-run namespace on first use, rejects account switching, future fills and repeated order effects across ticks. Binding and effects share cursor transaction. Existing consumed legacy runs fail closed on new ticks until explicit migration. Added three negative tests; CI pending.
 - AT06/AT11 remain open: caller-supplied fill is not proof of matching against frozen OHLC, independent safety and legacy migration not implemented. Next READY: authoritative matching input and safety gate.
+
+
+## 2026-12-13 — M09-01 shared ledger accounting
+- Prior CI 49084307859 passed. Extracted one transaction-owned accounting implementation for standalone ledger and replay runtime; runtime rejects preexisting fill rather than advancing cursor without new effect. Snapshot reads use a single transaction. Added negative regression; CI pending.
+- Existing fee accounting convention retained for compatibility (buy fee reduces cash but is not included in realized P&L); net realized P&L correction and migration, frozen OHLC binding and independent safety remain open. AT06/AT11 not signed.
