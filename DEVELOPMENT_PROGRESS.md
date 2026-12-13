@@ -507,3 +507,7 @@
 
 ## 2026-12-13 — M15 integration CI failure correction
 - CI 49088388094: 481 passed, 2 failed. One was a stale test tuple unpack after setup gained dependencies; the other exposed wall-clock coupling in asset-memory link validation. Updated link API to require explicit timezone-aware as_of, removed implicit system clock from this path, and corrected fixture unpack. Frontend build passed. Rerun pending.
+
+
+## 2026-12-13 — M15/M10/M11 deterministic link-test correction
+- CI 49088574325: 476 passed/7 failed. Six failures were existing M10/M11 tests not updated for the new explicit point-in-time `link(..., as_of=...)` contract; one was a stale M15 setup tuple unpack. Updated all affected fixtures to supply explicit NOW and corrected unpack. Frontend build passed. Rerun pending.

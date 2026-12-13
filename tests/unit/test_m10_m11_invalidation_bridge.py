@@ -28,7 +28,7 @@ def setup(tmp_path):
                  created_at=NOW, confidence=0.8, event_id="EVENT_CREATE")
     memories.verify("MEMORY_01", reviewer_agent="A06", verified_at=NOW,
                     accepted=True, event_id="EVENT_VERIFY")
-    bridge.link("SYNTH-ASSET", "MEMORY_01")
+    bridge.link("SYNTH-ASSET", "MEMORY_01", as_of=NOW)
     return assets, memories, bridge
 
 
@@ -98,4 +98,4 @@ def test_bridge_rejects_link_to_another_agents_private_memory(tmp_path):
                  'private', D3, experiment_digest=D1, created_at=NOW,
                  confidence=.7, event_id='EVENT_PRIVATE')
     with pytest.raises(MemoryRejected):
-        bridge.link('SYNTH-ASSET', 'MEMORY_02')
+        bridge.link('SYNTH-ASSET', 'MEMORY_02', as_of=NOW)

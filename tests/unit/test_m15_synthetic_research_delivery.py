@@ -69,7 +69,7 @@ def test_pass_review_promotes_and_exports_verified_dossier(tmp_path):
 
 
 def test_inconclusive_review_never_exports_or_promotes(tmp_path):
-    delivery, _ = setup(tmp_path)
+    delivery, _, _, _ = setup(tmp_path)
     result = delivery.deliver(asset_id="SYNTH-ASSET", event_id="SYNTH-REVIEW-EVENT",
                               now=NOW, **review_args(Finding.FAIL))
     assert result.review.decision is ReviewDecision.INCONCLUSIVE
