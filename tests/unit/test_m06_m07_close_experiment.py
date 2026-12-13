@@ -171,5 +171,42 @@ def test_reconciliation_failure_is_archived_without_success_evidence(inputs, mon
     (attempt,) = register.attempts(args["protocol_id"])
     assert attempt.outcome.kind is OutcomeKind.FAILED
     assert attempt.outcome.detail == StopReason.RECONCILIATION_MISMATCH
+    diagnostic = register.failure_diagnostic(args["attempt_id"])
+    assert json.loads(diagnostic) == {
+        "schema": 1, "kind": "RECONCILIATION_MISMATCH", "fields": ["total_fees"]
+    }
     with closing(sqlite3.connect(path)) as conn:
-        assert conn.execute("SELECT digest FROM synthetic_experiment_evidence").fetchall() == [(attempt.protocol.parameters_ref,)]
+        assert set(conn.execute("SELECT digest FROM synthetic_experiment_evidence").fetchall()) == {
+            (attempt.protocol.parameters_ref,), (sha256(diagnostic).hexdigest(),)
+        }
+
+
+def test_success_has_no_failure_diagnostic(inputs):
+    path, args = inputs
+    SyntheticCloseExperiment(path, clock=lambda: NOW).run(**args)
+    with pytest.raises(KeyError):
+        SyntheticExperimentRegister(path).failure_diagnostic(args["attempt_id"])
+
+
+def test_failure_diagnostic_insert_rolls_back_terminal_outcome(inputs, monkeypatch):
+    from poc.backtest import synthetic_batch_accounting as batch
+    path, args = inputs
+    experiment = SyntheticCloseExperiment(path, clock=lambda: NOW)
+    original = batch.accounts_at_next_close
+    monkeypatch.setattr(batch, "accounts_at_next_close",
+                        lambda *a: replace(original(*a), total_fees=99))
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute("CREATE TRIGGER reject_diagnostic BEFORE INSERT ON synthetic_failure_diagnostics "
+                     "BEGIN SELECT RAISE(ABORT, 'diagnostic failure'); END")
+    with pytest.raises(sqlite3.IntegrityError, match="diagnostic failure"):
+        experiment.run(**args)
+    register = SyntheticExperimentRegister(path)
+    (attempt,) = register.attempts(args["protocol_id"])
+    assert attempt.outcome is None
+    with pytest.raises(KeyError):
+        register.failure_diagnostic(args["attempt_id"])
+    with closing(sqlite3.connect(path)) as conn:
+        assert conn.execute("SELECT digest FROM synthetic_experiment_evidence").fetchall() == [
+            (attempt.protocol.parameters_ref,)
+        ]
+
