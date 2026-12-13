@@ -16,3 +16,8 @@
 ## 3. Synthetic six-class memory store G-A slice (2026-12-13)
 
 - [x] 3.1 Implement six memory classes, source/experiment lineage, shared/private/restricted visibility, verification state and point-in-time reads. CI run `49078852558` passed on the corrected implementation before the final follow-up migration test additions; subsequent current branch CI is tracked separately. Formal ACL identity, independent review and M11-V remain open.
+
+
+## 4. M10→M11 invalidation integration G-A slice (2026-12-13)
+
+- [ ] 4.1 Consume durable M10 asset invalidation outbox and invalidate linked M11 memories idempotently. Shared test fixture only; production event bus and full transitive knowledge invalidation remain open.

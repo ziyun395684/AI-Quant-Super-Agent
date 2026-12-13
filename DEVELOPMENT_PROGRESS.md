@@ -368,3 +368,11 @@
 - Added `poc/assets/synthetic_dossier.py`: deterministic JSON export binds candidate/code digests, lifecycle events, invalidation reason and exact M08 review manifest digest. Excludes source code bytes and blind raw data; embeds explicit synthetic/non-qualification/no-live-trading limitations.
 - Added `tests/unit/test_m10_synthetic_dossier.py` (4 cases) and `docs/poc-reports/M10-SYNTHETIC-RESEARCH-DOSSIER-REPORT.md`.
 - Boundary: not a signed/tamper-proof production artifact; asset lifecycle chain and formal R remain unverified. CI pending.
+
+
+## 2026-12-13 — M04 dispatcher and M10/M11 integration batch
+
+- Added `poc/scheduler/agent_dispatcher.py`: deterministic A00–A09 route is connected to durable task journal lease lifecycle (claim, heartbeat, checkpoint, succeed/fail). Tool allowlist is checked before claim; wrong-task and stale leases are rejected. Added 5 focused tests and report. No LLM invocation or autonomous worker process.
+- Added `poc/research/synthetic_invalidation_bridge.py`: durable outbox intent before M10 asset invalidation, retryable propagation to linked M11 memory, idempotent drain. Added crash-recovery, duplicate and event-conflict tests. Local sequential outbox only.
+- Added `poc/assets/synthetic_dossier.py`: deterministic redacted research dossier binds candidate/code digests, lifecycle events and M08 review digest; no source bytes or blind raw data. Added 4 tests.
+- CI results: M11 corrected review-return implementation commit `3f5c79c` passed full Python and frontend jobs. The first invalidation-bridge run exposed two test assertions using enum identity against string-valued state; corrected to value equality and narrowed the expected exception. Current latest batch CI must pass before marking these new slices complete.

@@ -11,3 +11,12 @@
 ## 3. Synthetic strategy asset registry G-A slice (2026-12-13)
 
 - [x] 3.1 Add immutable candidate/code digest registry and lifecycle transitions CANDIDATE → SYNTHETIC_REVIEWED / ARCHIVED / INVALIDATED. Promotion requires persisted M08 synthetic PASS and binds review digest; rejected/inconclusive review and invalidated assets cannot promote. Implementation: `poc/assets/synthetic_registry.py`; tests: `tests/unit/test_m10_synthetic_registry.py`; report: `docs/poc-reports/M10-SYNTHETIC-ASSET-REGISTRY-REPORT.md`. Mark complete only after CI success. Does not satisfy formal R or M10-V.
+
+
+## 4. Synthetic research dossier export G-A slice (2026-12-13)
+
+- [ ] 4.1 Export deterministic redacted provenance dossier binding candidate/code digests, lifecycle events and exact M08 review manifest digest. Implementation: `poc/assets/synthetic_dossier.py`; tests: `tests/unit/test_m10_synthetic_dossier.py`; report: `docs/poc-reports/M10-SYNTHETIC-RESEARCH-DOSSIER-REPORT.md`. Mark complete only after CI success; export is not a signed formal qualification artifact.
+
+## 5. M10→M11 invalidation propagation G-A slice (2026-12-13)
+
+- [ ] 5.1 Persist asset invalidation intent before state mutation and retry linked memory invalidation from an outbox. Implementation: `poc/research/synthetic_invalidation_bridge.py`; tests: `tests/unit/test_m10_m11_invalidation_bridge.py`; report: `docs/poc-reports/M10-M11-SYNTHETIC-INVALIDATION-BRIDGE-REPORT.md`. Mark complete only after CI success; this is sequential local outbox processing, not distributed atomicity.
