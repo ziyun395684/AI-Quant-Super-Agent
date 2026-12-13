@@ -21,7 +21,7 @@ class SyntheticTaskWakeups:
         self.engine = create_engine(f"sqlite+pysqlite:///{self.database}")
         OutboxStore(self.engine).initialize()
         with self.engine.begin() as conn:
-            conn.exec_driver_sql("CREATE TABLE IF NOT EXISTS m04_task_wakeups (event_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, state TEXT NOT NULL, available_at TEXT NOT NULL, lease_owner TEXT, lease_until TEXT, attempts INTEGER NOT NULL DEFAULT 0)")
+            conn.exec_driver_sql("CREATE TABLE IF NOT EXISTS m04_task_wakeups (event_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, state TEXT NOT NULL, available_at TEXT NOT NULL, lease_owner TEXT, lease_until TEXT, attempts INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'READY', acknowledged_by TEXT, acknowledged_at TEXT)")
 
     def consume(self, event: Event) -> bool:
         if not isinstance(event, Event) or not event.event_type.startswith("synthetic.task."):
@@ -41,7 +41,7 @@ class SyntheticTaskWakeups:
         now = now.astimezone(UTC)
         until = now + timedelta(seconds=lease_seconds)
         with self.engine.begin() as conn:
-            rows = conn.exec_driver_sql("SELECT event_id,task_id,state,attempts FROM m04_task_wakeups WHERE available_at<=? AND (lease_until IS NULL OR lease_until<=?) ORDER BY available_at,event_id LIMIT ?", (now.isoformat(timespec="microseconds"), now.isoformat(timespec="microseconds"), limit)).mappings().all()
+            rows = conn.exec_driver_sql("SELECT event_id,task_id,state,attempts FROM m04_task_wakeups WHERE status='READY' AND available_at<=? AND (lease_until IS NULL OR lease_until<=?) ORDER BY available_at,event_id LIMIT ?", (now.isoformat(timespec="microseconds"), now.isoformat(timespec="microseconds"), limit)).mappings().all()
             claimed = []
             for row in rows:
                 result = conn.exec_driver_sql("UPDATE m04_task_wakeups SET lease_owner=?,lease_until=?,attempts=attempts+1 WHERE event_id=? AND (lease_until IS NULL OR lease_until<=?)", (owner, until.isoformat(timespec="microseconds"), row["event_id"], now.isoformat(timespec="microseconds")))
@@ -54,9 +54,13 @@ class SyntheticTaskWakeups:
             raise WakeupRejected("timezone-aware acknowledgement time required")
         timestamp = now.astimezone(UTC).isoformat(timespec="microseconds")
         with self.engine.begin() as conn:
-            result = conn.exec_driver_sql("DELETE FROM m04_task_wakeups WHERE event_id=? AND lease_owner=? AND lease_until>?", (event_id, owner, timestamp))
+            row = conn.exec_driver_sql("SELECT status,acknowledged_by FROM m04_task_wakeups WHERE event_id=?", (event_id,)).first()
+            if row is not None and row[0] == "ACKED" and row[1] == owner:
+                return False
+            result = conn.exec_driver_sql("UPDATE m04_task_wakeups SET status='ACKED',acknowledged_by=?,acknowledged_at=?,lease_owner=NULL,lease_until=NULL WHERE event_id=? AND status='READY' AND lease_owner=? AND lease_until>?", (owner, timestamp, event_id, owner, timestamp))
             if result.rowcount != 1:
                 raise WakeupRejected("wake-up lease lost or expired")
+            return True
 
     def close(self):
         self.engine.dispose()
