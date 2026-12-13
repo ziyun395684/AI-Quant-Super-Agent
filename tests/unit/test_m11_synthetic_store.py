@@ -122,3 +122,14 @@ def test_research_agent_cannot_approve_memory(tmp_path):
     add(store)
     with pytest.raises(MemoryRejected, match="independent"):
         store.verify("MEMORY_01", reviewer_agent="A02", verified_at=NOW, accepted=True, event_id="VERIFY_01")
+
+
+def test_second_invalidation_cannot_move_original_cutoff(tmp_path):
+    store = SyntheticMemoryStore(tmp_path / "memory.sqlite")
+    add(store)
+    store.verify("MEMORY_01", reviewer_agent="A06", verified_at=NOW, accepted=True, event_id="VERIFY_01")
+    store.invalidate("MEMORY_01", reason_digest=SOURCE, at=NOW + timedelta(days=1), event_id="INVALIDATE_01")
+    with pytest.raises(MemoryRejected, match="already invalidated"):
+        store.invalidate("MEMORY_01", reason_digest=SOURCE, at=NOW + timedelta(days=2), event_id="INVALIDATE_02")
+    with pytest.raises(MemoryRejected):
+        store.get("MEMORY_01", actor="A02", as_of=NOW + timedelta(days=1, hours=1))

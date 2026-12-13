@@ -6,8 +6,8 @@ It deliberately models all-or-none limit fills and must not be treated as exchan
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
-from decimal import Decimal, InvalidOperation, ROUND_DOWN
+from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 import json
 import re
@@ -31,7 +31,7 @@ def _decimal(value: Decimal | str | int, field: str) -> Decimal:
 def _aware(value: datetime, field: str) -> datetime:
     if not isinstance(value, datetime) or value.utcoffset() is None:
         raise MatchingRejected(f"{field} must be timezone-aware")
-    return value
+    return value.astimezone(UTC)
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,8 +48,8 @@ class SyntheticBar:
     def __post_init__(self) -> None:
         if not isinstance(self.instrument, str) or re.fullmatch(r"SYN_[A-Z0-9_]{1,20}", self.instrument) is None:
             raise MatchingRejected("synthetic instrument required")
-        _aware(self.event_time, "event_time")
-        _aware(self.available_at, "available_at")
+        object.__setattr__(self, "event_time", _aware(self.event_time, "event_time"))
+        object.__setattr__(self, "available_at", _aware(self.available_at, "available_at"))
         if self.available_at < self.event_time:
             raise MatchingRejected("bar cannot be available before its event time")
         prices = tuple(_decimal(getattr(self, name), name) for name in ("open", "high", "low", "close"))
@@ -83,7 +83,7 @@ class SyntheticLimitOrder:
             raise MatchingRejected("only BUY and SELL limit orders are supported")
         if type(self.ordinal) is not int or self.ordinal < 1 or type(self.quantity_lots) is not int or self.quantity_lots < 1:
             raise MatchingRejected("positive integer order ordinal and quantity required")
-        _aware(self.submitted_at, "submitted_at")
+        object.__setattr__(self, "submitted_at", _aware(self.submitted_at, "submitted_at"))
         limit = _decimal(self.limit_price, "limit_price")
         if limit <= 0:
             raise MatchingRejected("limit price must be positive")
@@ -128,6 +128,8 @@ def match_limit_order(
         raise MatchingRejected("same-bar or pre-submission matching is forbidden")
     if bar.available_at > replay_time:
         raise MatchingRejected("bar is not yet available at replay time")
+    if any(price % tick != 0 for price in (order.limit_price, bar.open, bar.high, bar.low, bar.close)):
+        raise MatchingRejected("price is not aligned to instrument tick")
     if bar.volume_lots < order.quantity_lots:
         return None
 
@@ -140,11 +142,7 @@ def match_limit_order(
             return None
         raw_price = max(bar.open, order.limit_price)
 
-    # Prices must be valid instrument ticks. A gap-open price is already a market price
-    # and is rounded down only to avoid granting a better price than the observed bar.
-    fill_price = (raw_price / tick).to_integral_value(rounding=ROUND_DOWN) * tick
-    if fill_price <= 0:
-        raise MatchingRejected("rounded fill price is invalid")
+    fill_price = raw_price
     notional = fill_price * order.quantity_lots
     fee = (notional * fee_pct).quantize(Decimal("0.00000001"))
     bar_record = {

@@ -98,3 +98,23 @@ def test_matching_is_deterministic():
     second = match_limit_order(order(), bar(), **args)
     assert first == second
     assert first.fill_id == second.fill_id
+
+
+@pytest.mark.parametrize("side", ["BUY", "SELL"])
+def test_off_tick_limit_rejected(side):
+    with pytest.raises(MatchingRejected, match="tick"):
+        match_limit_order(order(side=side, limit_price="10.005"), bar(), replay_time=BASE + timedelta(minutes=1), tick_size="0.01")
+
+
+def test_off_tick_bar_rejected():
+    with pytest.raises(MatchingRejected, match="tick"):
+        match_limit_order(order(), bar(open="10.005"), replay_time=BASE + timedelta(minutes=1), tick_size="0.01")
+
+
+def test_equivalent_timezones_produce_same_fill():
+    from datetime import timezone
+    zone = timezone(timedelta(hours=8))
+    args = dict(replay_time=BASE + timedelta(minutes=1), tick_size="0.01")
+    first = match_limit_order(order(), bar(), **args)
+    second = match_limit_order(order(submitted_at=BASE.astimezone(zone)), bar(event_time=(BASE + timedelta(minutes=1)).astimezone(zone), available_at=(BASE + timedelta(minutes=1)).astimezone(zone)), **args)
+    assert first == second

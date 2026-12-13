@@ -232,7 +232,7 @@ class SyntheticMemoryStore:
         with closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
-                "SELECT created_at, status FROM synthetic_memories WHERE memory_id=?", (memory_id,)
+                "SELECT created_at, status, invalidated_at FROM synthetic_memories WHERE memory_id=?", (memory_id,)
             ).fetchone()
             if row is None:
                 raise KeyError(memory_id)
@@ -246,6 +246,8 @@ class SyntheticMemoryStore:
                     raise MemoryRejected("memory event ID conflict")
                 conn.rollback()
                 return
+            if row[1] == MemoryStatus.INVALID.value:
+                raise MemoryRejected("memory already invalidated")
             conn.execute(
                 "UPDATE synthetic_memories SET status='INVALID', invalidated_at=?, "
                 "revision=revision+1 WHERE memory_id=?",
