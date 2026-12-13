@@ -210,3 +210,26 @@ def test_dependent_task_wakeup_waits_for_parent_success(tmp_path):
     assert [row["task_id"] for row in child_claim] == ["child"]
     wakeups.close()
     engine.dispose()
+
+
+def test_legacy_journal_notification_is_bound_on_migration(tmp_path):
+    import sqlite3
+    db = tmp_path / "legacy-bound.sqlite"
+    engine = create_engine(f"sqlite+pysqlite:///{db}")
+    journal = SyntheticTaskJournal(engine)
+    journal.initialize()
+    journal.create("parent", max_attempts=1, lease_duration=10, retry_delay=2, now=1)
+    journal.create("child", max_attempts=1, lease_duration=10, retry_delay=2, now=1,
+                   depends_on=("parent",))
+    row = next(r for r in OutboxStore(engine).authoritative_events()
+               if r["payload"]["task_id"] == "child")
+    with sqlite3.connect(db) as conn:
+        conn.execute("CREATE TABLE m04_task_wakeups (event_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, state TEXT NOT NULL, available_at TEXT NOT NULL, lease_owner TEXT, lease_until TEXT, attempts INTEGER NOT NULL DEFAULT 0)")
+        conn.execute("INSERT INTO m04_task_wakeups(event_id,task_id,state,available_at) VALUES(?,?,?,?)",
+                     (row["event_id"], "child", "ready", NOW.isoformat(timespec="microseconds")))
+    queue = SyntheticTaskWakeups(db)
+    assert queue.claim("worker", now=NOW) == ()
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("SELECT journal_bound FROM m04_task_wakeups").fetchone() == (1,)
+    queue.close()
+    engine.dispose()

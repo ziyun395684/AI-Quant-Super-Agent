@@ -585,3 +585,6 @@
 
 ## 2026-12-13 — M04 dependency integration correction
 - Read-back identified remaining literal newline in initialization, missing claim gate, and early return hiding failed ancestors. Corrected all three; journal-origin notifications now check dependency eligibility, blocked rows do not consume claim limit, parent events replay in sequence. Standalone synthetic notification fixtures remain separate; no actual worker authorization. CI pending; legacy notification migration and bounded scan remain open.
+
+## 2026-12-13 — M04 legacy notification migration batch
+- Backfill legacy notification journal binding from retained Outbox identity, add scan index, stream candidates, persist BLOCKED on terminal prerequisite failure. Added migration regression. No CI dispatched; historical retry delay reconstruction, bounded scan fairness, worker integration remain open.

@@ -47,3 +47,5 @@
 - [ ] 6.9 Propagate dependency BLOCKED state transitively across multi-level DAGs; nested failure must block leaf claim. Added recursive read-only classification and deterministic regression. CI pending.
 
 - [ ] 6.10 Repair remaining escaped initialization newline, traverse unfinished ancestors for BLOCKED propagation, bind journal-origin notifications to dependency eligibility, apply claim limit after eligibility, and consume parent events in sequence in regression. CI pending; legacy/unbound fixture notifications are not authorized execution. Existing queue migration and bounded scan remain open.
+
+- [ ] 6.11 Backfill journal-bound legacy notification rows from retained authoritative outbox, index ready scan, stream candidates instead of materializing all, and persist terminal dependency BLOCKED notifications. Added legacy migration regression. CI pending; historical retry delay reconstruction and bounded scan fairness remain open.
