@@ -419,3 +419,8 @@
 
 ## 2026-12-13 — M05/M09 frozen close valuation adapter
 - Prior account valuation CI 49084951825 passed. Existing M05 snapshots contain close ticks only, not OHLC/volume; do not fabricate matching evidence. Added content-addressed PIT close mark adapter, explicit tick conversion, missing-symbol and delayed-ingestion rejection, four tests. CI pending. Valuation adapter assumes quiescent fixture account; atomic valuation and frozen OHLC schema, safety gate remain open. AT03/AT06/AT11 remain open.
+
+
+## 2026-12-13 — M05-01 / M09-01 frozen OHLCV fixture
+- Prior frozen-close CI 49085051155 passed. Added immutable content-addressed OHLCV observation with dataset version, cutoff, ingestion, tick and volume validation; SQLite persistence and digest verification. Four regression tests, CI pending.
+- Single-bar fixture only, no source licensing, revision selection, authoritative replay plan binding or safety integration. AT03/06 remain open. Next READY: bind ordered OHLCV IDs and matching policy to replay plan before execution.
