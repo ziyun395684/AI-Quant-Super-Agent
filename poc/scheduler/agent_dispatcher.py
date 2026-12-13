@@ -49,12 +49,16 @@ class SyntheticAgentDispatcher:
             raise DispatchRejected("durable task lease does not match routed agent")
         return AgentDispatch(assignment, changed)
 
-    @staticmethod
-    def _verify(dispatch: AgentDispatch, task: Task) -> None:
+    def _verify(self, dispatch: AgentDispatch, task: Task) -> None:
         if type(dispatch) is not AgentDispatch:
             raise DispatchRejected("typed dispatch receipt required")
         if task.task_id != dispatch.assignment.task_id:
             raise DispatchRejected("dispatch receipt belongs to another task")
+        expected = {"agent_id": dispatch.assignment.agent_id.value,
+                    "work_type": dispatch.assignment.work_type.value,
+                    "required_tools": sorted(dispatch.assignment.required_tools)}
+        if self._journal.assignment(task.task_id) != expected or dispatch.task.task_id != task.task_id:
+            raise DispatchRejected("dispatch assignment differs from durable binding")
         if dispatch.task.lease is None or dispatch.task.lease.worker_id != dispatch.assignment.agent_id.value:
             raise DispatchRejected("dispatch agent and original lease disagree")
         if task.lease != dispatch.task.lease or task.state is not TaskState.RUNNING:

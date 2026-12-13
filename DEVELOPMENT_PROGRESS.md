@@ -386,3 +386,8 @@
 ## 2026-12-13 — M04-01 durable assignment binding
 - First routed claim stores work type, agent and tool set in the same transaction as task lease and Outbox event. Subsequent claims must match, including after restart. Direct unbound claim of a bound task is denied. Existing unbound fixture tasks remain compatible.
 - Added restart/reroute regression. CI pending; no protected identity or worker execution, AT01/AT11 and M04-V remain open. Next: receipt validation and M09 integration.
+
+
+## 2026-12-13 — M04-01 receipt policy verification
+- CI runs 49081771657, 49082033250 and 49082243399 completed successfully. Durable assignment baseline verified by CI.
+- Journal validates first binding against canonical role policy; dispatcher compares receipt work type, tools, agent and task identity to persisted binding. Added forged-tool and invalid-first-binding negative tests. New CI pending. Synthetic fixture only; no authenticated worker or production safety boundary. M04-V remains open.

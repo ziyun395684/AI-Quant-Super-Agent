@@ -10,6 +10,7 @@ from sqlalchemy import JSON, Column, Integer, MetaData, String, Table, insert, s
 from sqlalchemy.engine import Connection, Engine
 
 from poc.events.store import Event, OutboxStore
+from poc.scheduler.agent_roster import WorkType, route_task, RoutingRejected
 from poc.scheduler.task_state import LeaseRef, Task, TaskState, TransitionDenied
 
 metadata = MetaData()
@@ -113,6 +114,11 @@ class SyntheticTaskJournal:
         with self._engine.connect() as conn:
             return self._load(conn, _key(task_id))
 
+    def assignment(self, task_id: str) -> dict | None:
+        with self._engine.connect() as conn:
+            return conn.execute(select(_assignments.c.binding).where(
+                _assignments.c.task_key == _key(task_id))).scalar_one_or_none()
+
     def transition(self, task_id: str, command: Command, *, assignment: dict | None = None) -> Task:
         key = _key(task_id)
         with self._engine.begin() as conn:
@@ -123,6 +129,15 @@ class SyntheticTaskJournal:
             if assignment is not None:
                 if command.action is not Action.CLAIM or assignment.get("agent_id") != command.worker_id:
                     raise TransitionDenied("invalid assignment binding")
+                try:
+                    routed = route_task(task_id, WorkType(assignment["work_type"]),
+                                        required_tools=frozenset(assignment["required_tools"]))
+                    canonical = {"agent_id": routed.agent_id.value, "work_type": routed.work_type.value,
+                                 "required_tools": sorted(routed.required_tools)}
+                except (KeyError, TypeError, ValueError) as exc:
+                    raise TransitionDenied("invalid assignment policy") from exc
+                if assignment != canonical:
+                    raise TransitionDenied("invalid assignment policy")
                 if binding is None:
                     conn.execute(insert(_assignments).values(task_key=key, binding=assignment))
             changed = command.apply(current)

@@ -97,3 +97,27 @@ def test_assignment_survives_restart_and_cannot_be_rerouted(tmp_path):
     receipt = dispatcher.claim("task-1", WorkType.BACKTEST, revision=current.revision, now=20)
     assert receipt.lease.worker_id == "A05"
     engine.dispose()
+
+
+def test_forged_tool_scope_cannot_complete(tmp_path):
+    from dataclasses import replace
+    engine, journal, dispatcher = setup(tmp_path / "forged.sqlite")
+    journal.create("task-1", max_attempts=2, lease_duration=10, retry_delay=2, now=10)
+    receipt = dispatcher.claim("task-1", WorkType.BACKTEST, revision=0, now=10)
+    forged = replace(receipt, assignment=replace(receipt.assignment, required_tools=frozenset({"broker.live_order"})))
+    with pytest.raises(DispatchRejected, match="durable binding"):
+        dispatcher.succeed(forged, RESULT, now=11)
+    assert journal.load("task-1").state is TaskState.RUNNING
+    engine.dispose()
+
+
+def test_journal_rejects_invalid_first_assignment(tmp_path):
+    from poc.scheduler.task_journal import Action, Command
+    engine, journal, dispatcher = setup(tmp_path / "invalid.sqlite")
+    journal.create("task-1", max_attempts=2, lease_duration=10, retry_delay=2, now=10)
+    with pytest.raises(TransitionDenied, match="assignment policy"):
+        journal.transition("task-1", Command(Action.CLAIM, 0, 10, worker_id="A02"),
+                           assignment={"agent_id": "A02", "work_type": "BACKTEST", "required_tools": []})
+    assert journal.assignment("task-1") is None
+    assert journal.load("task-1").state is TaskState.READY
+    engine.dispose()
