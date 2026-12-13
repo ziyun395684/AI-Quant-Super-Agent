@@ -544,3 +544,7 @@
 
 ## M06/M15 terminal outcome reconciliation
 - Prior M04 CI 49091611385 passed. Added explicit recovery of committed synthetic experiment outcomes after lost completion response, preserving existing strict transition API. Successful and failed outcomes reconcile without duplicate Outbox events; mismatched terminal results and lease generations reject. Three regression tests added; CI pending. Local single-attempt fixture only, not authenticated worker recovery or expired-lease takeover.
+
+
+## M07 independent batch arithmetic and reconciliation
+- Prior M06/M15 CI 49091822111 PASS. Added independent batch arithmetic for the fixed close fixture, exact full-result reconciliation with existing sequential accounting, and seven parameterized regression cases. CI pending. Shared snapshot reader and fixed strategy only; not a production dual engine, no vectorized dependency, no formal AT04 or G1–G5.

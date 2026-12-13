@@ -104,3 +104,28 @@ def test_rejects_expensive_trade_without_leverage(store):
     exact = accounts_at_next_close(store, steps, FixedThreshold(113, 100, 2))
     assert exact.points[-1].cash == 0
     assert exact.points[-1].equity == 111
+
+
+@pytest.mark.parametrize("prices", [[110,115,96,90,120], [99,98], [100,105,130,122], [100], [100,99,100,99]])
+def test_batch_and_event_exact_reconciliation(store, prices):
+    from poc.backtest.synthetic_batch_accounting import reconcile
+    steps = schedule(store, prices)
+    assert reconcile(store, steps, CONFIG) == accounts_at_next_close(store, steps, CONFIG)
+
+
+def test_batch_rejects_lookahead_and_borrowing(store):
+    from poc.backtest.synthetic_batch_accounting import batch_accounting
+    with pytest.raises(NotAvailable):
+        batch_accounting(store, schedule(store, [110,112], first_lag=DAY), CONFIG)
+    with pytest.raises(ValueError, match="borrow cash"):
+        batch_accounting(store, schedule(store, [110,111]), FixedThreshold(112,100,2))
+
+
+def test_reconciliation_rejects_difference(store, monkeypatch):
+    from dataclasses import replace
+    from poc.backtest import synthetic_batch_accounting as batch
+    steps = schedule(store, [110,115])
+    actual = accounts_at_next_close(store, steps, CONFIG)
+    monkeypatch.setattr(batch, "accounts_at_next_close", lambda *args: replace(actual, total_fees=999))
+    with pytest.raises(ValueError, match="total_fees"):
+        batch.reconcile(store, steps, CONFIG)
