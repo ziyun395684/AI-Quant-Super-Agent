@@ -1,0 +1,83 @@
+from datetime import UTC, datetime, timedelta
+from hashlib import sha256
+import json
+
+from poc.audit.synthetic_review import ReviewDecision, SyntheticReviewLedger
+from poc.audit.synthetic_review_service import SyntheticAuditCoordinator
+from poc.assets.synthetic_registry import AssetState, SyntheticAssetRegistry
+from poc.assets.synthetic_admission_pipeline import SyntheticAdmissionPipeline
+from poc.assets.synthetic_dossier import SyntheticDossierExporter
+from poc.assets.synthetic_research_delivery import SyntheticResearchDelivery
+from poc.security.synthetic_audit_submission import SubmissionArtifacts, SyntheticAuditSubmissions
+from poc.security.synthetic_blind_exposure import ExposureKind, SyntheticBlindExposure, SyntheticBlindWindow
+from poc.research.synthetic_admission import Gate, GateEvidence, Finding
+
+NOW = datetime(2026, 12, 13, 12, tzinfo=UTC)
+VERSION = sha256(b"version").hexdigest()
+REPLAY = sha256(b"replay").hexdigest()
+ARTIFACTS = SubmissionArtifacts(b"code", b"{} ", b"[]", b"protocol")
+WINDOW = SyntheticBlindWindow("SYNTH-TEST-SERIES", NOW.date(), (NOW + timedelta(days=10)).date())
+
+
+def setup(tmp_path):
+    db = tmp_path / "delivery.sqlite"
+    submissions = SyntheticAuditSubmissions(db)
+    submissions.freeze("SYNTH-SUBMISSION", "SYNTH-CANDIDATE", ARTIFACTS)
+    exposures = SyntheticBlindExposure(db)
+    reviews = SyntheticReviewLedger(db)
+    coordinator = SyntheticAuditCoordinator(db, submissions, exposures, reviews)
+    assets = SyntheticAssetRegistry(db, reviews)
+    assets.register("SYNTH-ASSET", sha256(b"candidate").hexdigest(),
+                    sha256(b"code").hexdigest(), event_id="SYNTH-REG", now=NOW)
+    admission = SyntheticAdmissionPipeline(coordinator, assets)
+    exporter = SyntheticDossierExporter(assets, reviews)
+    return SyntheticResearchDelivery(admission, exporter), exposures
+
+
+def evidence(finding=Finding.PASS):
+    return tuple(
+        GateEvidence(gate=gate, finding=finding, version=VERSION,
+                     artifact=REPLAY if gate is Gate.G7_A else sha256(gate.value.encode()).hexdigest(),
+                     observed_at=NOW - timedelta(minutes=1),
+                     expires_at=NOW + timedelta(days=5))
+        for gate in (Gate.G1, Gate.G2, Gate.G3, Gate.G4, Gate.G5, Gate.G6, Gate.G7_A)
+    )
+
+
+def review_args(finding=Finding.PASS):
+    return dict(review_id="SYNTH-REVIEW", candidate_id="SYNTH-CANDIDATE",
+                reviewer_id="SYNTH-REVIEWER", submission_id="SYNTH-SUBMISSION",
+                artifacts=ARTIFACTS, evidence=evidence(finding), replay_digest=REPLAY,
+                lineage_id="SYNTH-LINEAGE", blind_windows=(WINDOW,))
+
+
+def test_pass_review_promotes_and_exports_verified_dossier(tmp_path):
+    delivery, _ = setup(tmp_path)
+    result = delivery.deliver(asset_id="SYNTH-ASSET", event_id="SYNTH-REVIEW-EVENT",
+                              now=NOW, **review_args())
+    assert result.review.decision is ReviewDecision.PASS
+    assert result.asset.state == AssetState.REVIEWED
+    assert result.dossier is not None
+    document = json.loads(result.dossier.payload)
+    assert document["asset"]["review"]["review_digest"] == result.asset.review_digest
+    assert result.dossier.digest == sha256(result.dossier.payload).hexdigest()
+    assert "no_live_trading_permission" in document["limitations"]
+
+
+def test_inconclusive_review_never_exports_or_promotes(tmp_path):
+    delivery, _ = setup(tmp_path)
+    result = delivery.deliver(asset_id="SYNTH-ASSET", event_id="SYNTH-REVIEW-EVENT",
+                              now=NOW, **review_args(Finding.FAIL))
+    assert result.review.decision is ReviewDecision.INCONCLUSIVE
+    assert result.asset.state == AssetState.CANDIDATE
+    assert result.dossier is None
+
+
+def test_blind_overlap_rejection_never_exports_dossier(tmp_path):
+    delivery, exposures = setup(tmp_path)
+    exposures.record("SYNTH-EXPOSURE", "SYNTH-LINEAGE", WINDOW, ExposureKind.DATA_SEEN)
+    result = delivery.deliver(asset_id="SYNTH-ASSET", event_id="SYNTH-REVIEW-EVENT",
+                              now=NOW, **review_args())
+    assert result.review.decision is ReviewDecision.REJECT
+    assert result.asset.state == AssetState.CANDIDATE
+    assert result.dossier is None

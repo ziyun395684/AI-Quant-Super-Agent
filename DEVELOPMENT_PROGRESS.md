@@ -492,3 +492,8 @@
 - CI 49086930511 PASS: asset lifecycle event payload digest verification and projection reconstruction; dossier rejects missing/tampered history. This includes M10 dossier integrity tests and M11 outbox partial-retry/private-link tests.
 - CI 49087186624 PASS: M08 synthetic review coordinator connected to M10 asset admission pipeline. Only PASS attaches exact review manifest digest and promotes; REJECT/INCONCLUSIVE preserve candidate state. Python unit tests and frontend typecheck/production build both PASS.
 - OpenSpec M10 dossier task 4.1, M10 lifecycle integrity 6.1, M11 propagation retry/scope 5.1, and M08→M10 pipeline 5.1 recorded complete for synthetic G-A slices. Formal M08 independent review, M10 research qualification, M11 production ACL/event-bus/transitive lineage and M15 E2E remain open. No OpenSpec change archived.
+
+
+## 2026-12-13 — M15 synthetic research delivery orchestration
+- Added one M15 service connecting frozen M08 review → M10 candidate promotion → integrity-verified redacted dossier export. REJECT/INCONCLUSIVE never produce a dossier and never promote the candidate. Three integration tests added; CI pending.
+- Fixed synthetic G-A slice only; does not cover live opportunity scanning, protected worker identity, actual dual-engine backtests, independent production audit, real research qualification or AT01–12/M15-V.
