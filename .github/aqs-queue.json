@@ -20,14 +20,15 @@
           "id": "M09-01",
           "title": "Complete atomic replay runtime tests and integrity checks",
           "depends_on": [],
-          "status": "ready",
+          "status": "blocked",
           "priority": 100,
           "acceptance": [
             "Python unit CI passes",
             "exact tick redelivery is idempotent",
             "failed account mutation rolls back cursor and ledger",
             "restart resumes cursor and account"
-          ]
+          ],
+          "review_reason": "Planning freeze pending reconciliation with later code, OpenSpec and acceptance evidence; neither TODO nor PASS."
         },
         {
           "id": "M09-02",
@@ -35,14 +36,15 @@
           "depends_on": [
             "M09-01"
           ],
-          "status": "queued",
+          "status": "blocked",
           "priority": 95,
           "acceptance": [
             "intent identity binds run and ordinal",
             "duplicate intent cannot create duplicate fill",
             "conflicting intent rejected",
             "synthetic-only route enforced"
-          ]
+          ],
+          "review_reason": "Planning freeze pending reconciliation with later code, OpenSpec and acceptance evidence; neither TODO nor PASS."
         },
         {
           "id": "M09-03",
@@ -50,14 +52,15 @@
           "depends_on": [
             "M09-02"
           ],
-          "status": "queued",
+          "status": "blocked",
           "priority": 90,
           "acceptance": [
             "cash and position limits fail closed",
             "stop state blocks tick effects",
             "stale fencing token rejected",
             "no live order path"
-          ]
+          ],
+          "review_reason": "Planning freeze pending reconciliation with later code, OpenSpec and acceptance evidence; neither TODO nor PASS."
         }
       ]
     },
@@ -71,14 +74,15 @@
           "depends_on": [
             "M09-01"
           ],
-          "status": "queued",
+          "status": "blocked",
           "priority": 85,
           "acceptance": [
             "candidate and submission digest match",
             "G7-A replay digest matches",
             "hard veto blocks PASS",
             "review chain verifies"
-          ]
+          ],
+          "review_reason": "Planning freeze pending reconciliation with later code, OpenSpec and acceptance evidence; neither TODO nor PASS."
         },
         {
           "id": "M08-02",
@@ -86,13 +90,14 @@
           "depends_on": [
             "M08-01"
           ],
-          "status": "queued",
+          "status": "blocked",
           "priority": 80,
           "acceptance": [
             "overlapping exposure invalidates evidence",
             "invalidated evidence cannot be reused",
             "blind data is never exposed to research code"
-          ]
+          ],
+          "review_reason": "Planning freeze pending reconciliation with later code, OpenSpec and acceptance evidence; neither TODO nor PASS."
         }
       ]
     },
@@ -106,13 +111,14 @@
           "depends_on": [
             "M08-01"
           ],
-          "status": "queued",
+          "status": "blocked",
           "priority": 75,
           "acceptance": [
             "asset binds strategy and evidence digests",
             "rejected candidates cannot be promoted",
             "zero qualified assets is valid"
-          ]
+          ],
+          "review_reason": "Planning freeze pending reconciliation with later code, OpenSpec and acceptance evidence; neither TODO nor PASS."
         },
         {
           "id": "M10-02",
@@ -120,13 +126,14 @@
           "depends_on": [
             "M10-01"
           ],
-          "status": "queued",
+          "status": "blocked",
           "priority": 70,
           "acceptance": [
             "invalidations propagate",
             "export contains provenance",
             "no formal qualification is granted"
-          ]
+          ],
+          "review_reason": "Planning freeze pending reconciliation with later code, OpenSpec and acceptance evidence; neither TODO nor PASS."
         }
       ]
     },
@@ -140,13 +147,14 @@
           "depends_on": [
             "M10-01"
           ],
-          "status": "queued",
+          "status": "blocked",
           "priority": 65,
           "acceptance": [
             "memory records have provenance and time",
             "ACL checked on retrieval",
             "stale knowledge invalidated"
-          ]
+          ],
+          "review_reason": "Planning freeze pending reconciliation with later code, OpenSpec and acceptance evidence; neither TODO nor PASS."
         },
         {
           "id": "M11-02",
@@ -154,15 +162,18 @@
           "depends_on": [
             "M11-01"
           ],
-          "status": "queued",
+          "status": "blocked",
           "priority": 60,
           "acceptance": [
             "L3 changes blocked from auto activation",
             "candidate activation requires matching tests",
             "rollback preserves audit trail"
-          ]
+          ],
+          "review_reason": "Planning freeze pending reconciliation with later code, OpenSpec and acceptance evidence; neither TODO nor PASS."
         }
       ]
     }
-  ]
+  ],
+  "review_note": "2026-12-13: HISTORICAL PLAN, NOT CURRENT ACCEPTANCE. Some M09/M08/M10/M11 queued synthetic slices overlap later implemented code. Queue must be manually reconciled against MASTER_TODO, OpenSpec and actual test evidence before plan execution.",
+  "review_baseline_commit": "94801d825dfd70d3fd6a672c42409b034ba73521"
 }

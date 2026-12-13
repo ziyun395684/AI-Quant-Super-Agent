@@ -24,6 +24,10 @@ Do not put personal access tokens or model API keys in repository files. Use Git
 - Local validation: `python scripts/dev_controller.py validate`
 - Local planning: `python scripts/dev_controller.py plan --limit 3`
 
+## 2026-12-13 失效状态处理
+
+历史 M09/M08/M10/M11 队列与其后实施的合成切片重叠，尚未逐任务核实正式验收。本批将9个队列任务暂标为 `blocked`（非任务本身技术阻塞，纯规划冻结），保留原始标题、依赖和验收条件；`execution_mode=safe-planner` 继续供工作流结构验证，`plan` 现在应选择空数组，不能当作开发待办。恢复前逐条对照 `MASTER_TODO.md`、OpenSpec、实际代码与真实测试，将队列限定为仍需执行且证据明确的任务；禁止为通过率直接改为 `done`。
+
 ## Current planned batches
 1. M09 replay integrity and runtime.
 2. M08 audit integration.
