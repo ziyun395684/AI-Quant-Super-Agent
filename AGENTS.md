@@ -42,3 +42,6 @@ Skills是可复用工作流指令，不是安全边界或授权机制。所有�
 
 ## 当前接管入口
 新开发智能体先读 `docs/DEVELOPER-HANDOFF.md`。当前下一批 M02 分阶段安全恢复；此前关键路径记录为历史，不替代原始需求逐项追踪及 B2.2 READY 规则。
+
+## 仓库布局澄清
+当前 GitHub develop 根目录即工程根；历史父目录/aqs-poc 路径仅指原导入环境，不新建重复工程。统一入口 README.md、docs/README.md、docs/DEVELOPER-HANDOFF.md。辅助队列不得覆盖 MASTER_TODO/OpenSpec 或真实证据。
