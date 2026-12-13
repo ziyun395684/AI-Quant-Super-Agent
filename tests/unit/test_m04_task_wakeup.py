@@ -20,12 +20,13 @@ def test_task_events_wake_only_ready_or_retryable_tasks(tmp_path):
     evt = Event(event["event_id"], event["aggregate_id"], event["aggregate_version"], event["event_type"], event["payload"], event["created_at"].replace(tzinfo=UTC) if event["created_at"].tzinfo is None else event["created_at"])
     assert wakeups.consume(evt)
     assert not wakeups.consume(evt)
-    claimed = wakeups.claim("worker-1", now=NOW)
+    claim_time = evt.created_at.replace(tzinfo=UTC) + timedelta(seconds=1)
+    claimed = wakeups.claim("worker-1", now=claim_time)
     assert len(claimed) == 1 and claimed[0]["task_id"] == "task-1"
     with pytest.raises(WakeupRejected, match="lease lost"):
-        wakeups.acknowledge(evt.event_id, "worker-2", now=NOW + timedelta(seconds=1))
-    wakeups.acknowledge(evt.event_id, "worker-1", now=NOW + timedelta(seconds=1))
-    assert wakeups.claim("worker-1", now=NOW + timedelta(seconds=2)) == ()
+        wakeups.acknowledge(evt.event_id, "worker-2", now=claim_time + timedelta(seconds=1))
+    wakeups.acknowledge(evt.event_id, "worker-1", now=claim_time + timedelta(seconds=1))
+    assert wakeups.claim("worker-1", now=claim_time + timedelta(seconds=2)) == ()
     wakeups.close()
     engine.dispose()
 
@@ -40,12 +41,13 @@ def test_expired_wakeup_lease_can_be_reclaimed(tmp_path):
     from poc.events.store import Event
     evt = Event(row["event_id"], row["aggregate_id"], row["aggregate_version"], row["event_type"], row["payload"], row["created_at"].replace(tzinfo=UTC) if row["created_at"].tzinfo is None else row["created_at"])
     wakeups.consume(evt)
-    first = wakeups.claim("worker-1", now=NOW, lease_seconds=2)[0]
-    second = wakeups.claim("worker-2", now=NOW + timedelta(seconds=3), lease_seconds=2)[0]
+    claim_time = evt.created_at.replace(tzinfo=UTC) + timedelta(seconds=1)
+    first = wakeups.claim("worker-1", now=claim_time, lease_seconds=2)[0]
+    second = wakeups.claim("worker-2", now=claim_time + timedelta(seconds=3), lease_seconds=2)[0]
     assert first["event_id"] == second["event_id"]
     assert second["attempts"] == 2
     with pytest.raises(WakeupRejected):
-        wakeups.acknowledge(evt.event_id, "worker-1", now=NOW + timedelta(seconds=3))
-    wakeups.acknowledge(evt.event_id, "worker-2", now=NOW + timedelta(seconds=4))
+        wakeups.acknowledge(evt.event_id, "worker-1", now=claim_time + timedelta(seconds=3))
+    wakeups.acknowledge(evt.event_id, "worker-2", now=claim_time + timedelta(seconds=4))
     wakeups.close()
     engine.dispose()
