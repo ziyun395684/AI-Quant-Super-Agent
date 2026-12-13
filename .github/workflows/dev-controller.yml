@@ -1,6 +1,12 @@
 name: AQS Autonomous Development Planner
 
 on:
+  push:
+    branches: [develop]
+    paths:
+      - ".github/aqs-queue.json"
+      - ".github/workflows/dev-controller.yml"
+      - "scripts/dev_controller.py"
   workflow_dispatch:
     inputs:
       max_tasks:
