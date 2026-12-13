@@ -578,3 +578,7 @@
 ## 2026-12-13 — M04 dependency classification
 - Added read-only dependency status classification: WAITING while prerequisites are active, READY only when all succeeded, BLOCKED when any prerequisite failed/cancelled. Claim remains fail-closed. Added regression coverage for waiting, failed parent, and success release.
 - CI policy update committed separately: direct pushes no longer trigger full CI; pull requests to develop and manual workflow dispatch remain. Current batch should be manually dispatched after this batch is complete. CI run not yet triggered; PR merge remains gated by CI.
+
+## 2026-12-13 — M04 import repair and transitive dependency status
+- CI 49096643365 confirmed failure: Python collection found literal `\\n` in task_wakeup.py import; frontend build passed. Fixed the actual backslash-n and verified fetched source contains separate import lines.
+- Extended dependency classification transitively across ancestor chains; failed/cancelled ancestor blocks all descendants, unfinished ancestor leaves them WAITING. Added nested DAG regression. CI pending; no direct push CI by policy.

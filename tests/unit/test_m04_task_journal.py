@@ -121,3 +121,22 @@ def test_dependency_status_ready_only_after_parent_success(tmp_path):
                                                digest="b" * 64))
     assert journal.dependency_status("child") == "READY"
     engine.dispose()
+
+
+def test_nested_dependency_failure_propagates_to_leaf(tmp_path):
+    engine, journal = open_journal(tmp_path / "nested-dependency.sqlite")
+    seed(journal)
+    journal.create("middle", max_attempts=1, lease_duration=5, retry_delay=2, now=10,
+                   depends_on=("fixed-task",))
+    journal.create("leaf", max_attempts=1, lease_duration=5, retry_delay=2, now=10,
+                   depends_on=("middle",))
+    assert journal.dependency_status("leaf") == "WAITING"
+    parent = journal.transition("fixed-task", Command(Action.CLAIM, 0, 10, worker_id="worker"))
+    retry = journal.transition("fixed-task", Command(Action.FAIL, 1, 11, lease=parent.lease))
+    second = journal.transition("fixed-task", Command(Action.CLAIM, retry.revision, 14, worker_id="worker"))
+    journal.transition("fixed-task", Command(Action.FAIL, second.revision, 15, lease=second.lease))
+    assert journal.dependency_status("middle") == "BLOCKED"
+    assert journal.dependency_status("leaf") == "BLOCKED"
+    with pytest.raises(TransitionDenied, match="dependency"):
+        journal.transition("leaf", Command(Action.CLAIM, 0, 16, worker_id="worker"))
+    engine.dispose()

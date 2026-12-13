@@ -43,3 +43,5 @@
 - [ ] 6.7 Fix import syntax regression introduced by dependency-aware wakeup and verify dependency gating; CI 49093889381 failed during collection due to literal newline escape in import. Corrected in batch commit, manual CI pending.
 
 - [ ] 6.8 Classify dependency graph readiness as WAITING/READY/BLOCKED; failed/cancelled prerequisite must not leave child appearing as ordinary pending work. Added deterministic status and claim-rejection tests. CI pending; no automatic CI on direct push under new batch policy.
+
+- [ ] 6.9 Propagate dependency BLOCKED state transitively across multi-level DAGs; nested failure must block leaf claim. Added recursive read-only classification and deterministic regression. CI pending.

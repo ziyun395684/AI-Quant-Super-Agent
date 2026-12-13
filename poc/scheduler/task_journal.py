@@ -136,15 +136,33 @@ class SyntheticTaskJournal:
         """Classify immutable prerequisites without mutating the task."""
         key = _key(task_id)
         with self._engine.connect() as conn:
-            self._load(conn, key)
-            parents = conn.execute(select(_dependencies.c.parent_key).where(
-                _dependencies.c.task_key == key)).scalars().all()
-            states = [self._load(conn, parent).state for parent in parents]
-        if any(state in (TaskState.FAILED, TaskState.CANCELLED) for state in states):
-            return "BLOCKED"
-        if all(state is TaskState.SUCCEEDED for state in states):
-            return "READY"
-        return "WAITING"
+            visiting: set[str] = set()
+            memo: dict[str, str] = {}
+
+            def classify(node: str) -> str:
+                if node in memo:
+                    return memo[node]
+                if node in visiting:
+                    raise TransitionDenied("dependency cycle detected")
+                visiting.add(node)
+                task = self._load(conn, node)
+                if task.state in (TaskState.FAILED, TaskState.CANCELLED):
+                    status = "BLOCKED"
+                elif task.state is not TaskState.SUCCEEDED and node != key:
+                    status = "WAITING"
+                else:
+                    parents = conn.execute(select(_dependencies.c.parent_key).where(
+                        _dependencies.c.task_key == node)).scalars().all()
+                    parent_states = [classify(parent) for parent in parents]
+                    status = ("BLOCKED" if "BLOCKED" in parent_states else
+                              "WAITING" if "WAITING" in parent_states else "READY")
+                    if node == key and task.state not in (TaskState.READY, TaskState.RETRY_WAIT):
+                        status = "WAITING"
+                visiting.remove(node)
+                memo[node] = status
+                return status
+
+            return classify(key)
 
     def dependencies_satisfied(self, task_id: str) -> bool:
         return self.dependency_status(task_id) == "READY"
