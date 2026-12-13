@@ -27,3 +27,10 @@
 
 - 3.1 and 4.1 focused implementation tests are included in GitHub Actions run [49074988292](https://github.com/ziyun395684/AI-Quant-Super-Agent/actions/runs/49074988292): Python 3.11 unit tests PASS; frontend production build PASS. The prior ledger run 49074716285 failed due to fee fixture expectation mismatch; the fixture was corrected and the subsequent run passed.
 - 5.1 remains unchecked until the atomic runtime tests pass in CI.
+
+
+
+## 6. Guarded OHLCV execution and order lifecycle G-A/G-B slice (2026-12-13)
+
+- [ ] 6.1 Remove public unguarded replay execution API; only the guarded entry requires SafetyControl and same physical transaction. Local fixture helper remains private and is not a security boundary. Tests: `tests/unit/test_m09_ohlcv_execution.py`; CI run 49086153771 PASS.
+- [ ] 6.2 Bind persisted synthetic order lifecycle to the safety authority, immutable terminal evidence and STOP/fence behavior. Implementation: `poc/replay/simulated_order_journal.py`; tests: `tests/unit/test_m02_simulated_order_authority.py`; CI run 49086153771 PASS. This is not broker execution or production safety deployment; AT06/AT11/G7-A remain open.
