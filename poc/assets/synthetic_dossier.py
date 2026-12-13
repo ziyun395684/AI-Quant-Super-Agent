@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from hashlib import sha256
 import json
 
-from poc.assets.synthetic_registry import SyntheticAssetRegistry
+from poc.assets.synthetic_registry import SyntheticAssetRegistry, AssetRejected, AssetConflict
 from poc.audit.synthetic_review import SyntheticReviewLedger
 
 
@@ -34,7 +34,10 @@ class SyntheticDossierExporter:
             raise DossierRejected("timezone-aware export timestamp required")
         timestamp = created_at.astimezone(UTC)
         asset = self._assets.get(asset_id)
-        events = self._assets.events(asset_id)
+        try:
+            events = self._assets.verify_events(asset_id)
+        except (AssetRejected, AssetConflict) as exc:
+            raise DossierRejected('asset lifecycle evidence failed integrity verification') from exc
         review = None
         if asset.review_id is not None:
             try:
