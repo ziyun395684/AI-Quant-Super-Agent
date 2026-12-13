@@ -582,3 +582,6 @@
 ## 2026-12-13 — M04 import repair and transitive dependency status
 - CI 49096643365 confirmed failure: Python collection found literal `\\n` in task_wakeup.py import; frontend build passed. Fixed the actual backslash-n and verified fetched source contains separate import lines.
 - Extended dependency classification transitively across ancestor chains; failed/cancelled ancestor blocks all descendants, unfinished ancestor leaves them WAITING. Added nested DAG regression. CI pending; no direct push CI by policy.
+
+## 2026-12-13 — M04 dependency integration correction
+- Read-back identified remaining literal newline in initialization, missing claim gate, and early return hiding failed ancestors. Corrected all three; journal-origin notifications now check dependency eligibility, blocked rows do not consume claim limit, parent events replay in sequence. Standalone synthetic notification fixtures remain separate; no actual worker authorization. CI pending; legacy notification migration and bounded scan remain open.

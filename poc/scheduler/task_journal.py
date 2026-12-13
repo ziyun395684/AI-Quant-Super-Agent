@@ -148,15 +148,16 @@ class SyntheticTaskJournal:
                 task = self._load(conn, node)
                 if task.state in (TaskState.FAILED, TaskState.CANCELLED):
                     status = "BLOCKED"
-                elif task.state is not TaskState.SUCCEEDED and node != key:
-                    status = "WAITING"
                 else:
                     parents = conn.execute(select(_dependencies.c.parent_key).where(
                         _dependencies.c.task_key == node)).scalars().all()
                     parent_states = [classify(parent) for parent in parents]
                     status = ("BLOCKED" if "BLOCKED" in parent_states else
                               "WAITING" if "WAITING" in parent_states else "READY")
-                    if node == key and task.state not in (TaskState.READY, TaskState.RETRY_WAIT):
+                    if status != "BLOCKED" and (
+                        (node != key and task.state is not TaskState.SUCCEEDED)
+                        or (node == key and task.state not in (TaskState.READY, TaskState.RETRY_WAIT))
+                    ):
                         status = "WAITING"
                 visiting.remove(node)
                 memo[node] = status

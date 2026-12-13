@@ -18,11 +18,12 @@ class SyntheticTaskWakeups:
         self.database = str(database)
         self.consumer = consumer
         self.engine = create_engine(f"sqlite+pysqlite:///{self.database}")
-        OutboxStore(self.engine).initialize()\n        self.journal = SyntheticTaskJournal(self.engine)
+        self.journal = SyntheticTaskJournal(self.engine)
+        self.journal.initialize()
         with self.engine.begin() as conn:
-            conn.exec_driver_sql("CREATE TABLE IF NOT EXISTS m04_task_wakeups (event_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, state TEXT NOT NULL, available_at TEXT NOT NULL, lease_owner TEXT, lease_until TEXT, attempts INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'READY', acknowledged_by TEXT, acknowledged_at TEXT)")
+            conn.exec_driver_sql("CREATE TABLE IF NOT EXISTS m04_task_wakeups (event_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, state TEXT NOT NULL, available_at TEXT NOT NULL, lease_owner TEXT, lease_until TEXT, attempts INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'READY', acknowledged_by TEXT, acknowledged_at TEXT, journal_bound INTEGER NOT NULL DEFAULT 0)")
             columns = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(m04_task_wakeups)").fetchall()}
-            for name, definition in (("status", "TEXT NOT NULL DEFAULT 'READY'"), ("acknowledged_by", "TEXT"), ("acknowledged_at", "TEXT")):
+            for name, definition in (("status", "TEXT NOT NULL DEFAULT 'READY'"), ("acknowledged_by", "TEXT"), ("acknowledged_at", "TEXT"), ("journal_bound", "INTEGER NOT NULL DEFAULT 0")):
                 if name not in columns:
                     conn.exec_driver_sql(f"ALTER TABLE m04_task_wakeups ADD COLUMN {name} {definition}")
 
@@ -47,7 +48,7 @@ class SyntheticTaskWakeups:
             conn.exec_driver_sql("UPDATE m04_task_wakeups SET status='SUPERSEDED',lease_owner=NULL,lease_until=NULL WHERE task_id=? AND status='READY'", (task_id,))
             if state not in self.READY_STATES:
                 return
-            conn.exec_driver_sql("INSERT INTO m04_task_wakeups(event_id,task_id,state,available_at) VALUES(?,?,?,?)", (accepted.event_id, task_id, state, ((accepted.created_at.replace(tzinfo=UTC) if accepted.created_at.tzinfo is None else accepted.created_at.astimezone(UTC)) + timedelta(seconds=delay)).isoformat(timespec="microseconds")))
+            conn.exec_driver_sql("INSERT INTO m04_task_wakeups(event_id,task_id,state,available_at,journal_bound) VALUES(?,?,?,?,?)", (accepted.event_id, task_id, state, ((accepted.created_at.replace(tzinfo=UTC) if accepted.created_at.tzinfo is None else accepted.created_at.astimezone(UTC)) + timedelta(seconds=delay)).isoformat(timespec="microseconds"), int(accepted.aggregate_id.startswith("synthetic-task:"))))
         with self.engine.begin() as conn:
             return OutboxStore.consume_once(conn, self.consumer, event, handler)
 
@@ -57,9 +58,13 @@ class SyntheticTaskWakeups:
         now = now.astimezone(UTC)
         until = now + timedelta(seconds=lease_seconds)
         with self.engine.begin() as conn:
-            rows = conn.exec_driver_sql("SELECT event_id,task_id,state,attempts FROM m04_task_wakeups WHERE status='READY' AND available_at<=? AND (lease_until IS NULL OR lease_until<=?) ORDER BY available_at,event_id LIMIT ?", (now.isoformat(timespec="microseconds"), now.isoformat(timespec="microseconds"), limit)).mappings().all()
+            rows = conn.exec_driver_sql("SELECT event_id,task_id,state,attempts,journal_bound FROM m04_task_wakeups WHERE status='READY' AND available_at<=? AND (lease_until IS NULL OR lease_until<=?) ORDER BY available_at,event_id", (now.isoformat(timespec="microseconds"), now.isoformat(timespec="microseconds"))).mappings().all()
             claimed = []
             for row in rows:
+                if len(claimed) >= limit:
+                    break
+                if row["journal_bound"] and not self.journal.dependencies_satisfied(row["task_id"]):
+                    continue
                 result = conn.exec_driver_sql("UPDATE m04_task_wakeups SET lease_owner=?,lease_until=?,attempts=attempts+1 WHERE event_id=? AND status='READY' AND attempts=? AND available_at<=? AND (lease_until IS NULL OR lease_until<=?)", (owner, until.isoformat(timespec="microseconds"), row["event_id"], row["attempts"], now.isoformat(timespec="microseconds"), now.isoformat(timespec="microseconds")))
                 if result.rowcount == 1:
                     claimed.append({**dict(row), "lease_owner": owner, "lease_until": until, "attempts": row["attempts"] + 1})
