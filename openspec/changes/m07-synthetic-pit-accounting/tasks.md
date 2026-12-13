@@ -7,6 +7,8 @@
 - [ ] 2.1 AT04 / POC-16/17、BT-003～014：PARTIAL；一个合成基准，不是双引擎。责任 M07+M05/M06：正式授权数据、历史制度、策略版本和执行前登记就绪后，通过双引擎对照、差异归因、真实市场约束、订单明细与检查点恢复；AT11 TASK-04 一并补验。
 - [ ] 2.2 AT04 G1–G5：NOT_RUN；仅两个合成精确指标。责任 M07+M06/M08；在冻结协议、无泄漏 OOS 划分、样本和授权数据、独立审计就绪后补八维评价、金标准指标、压力、滚动稳健性及 DSR/PBO 适用性，不自动确定阈值。
 
-- [ ] 3.1 Independent batch arithmetic versus sequential fixed close fixture, exact full-result reconciliation and mismatch rejection. CI pending; formal dual engine remains open.
+- [x] 3.1 Independent batch arithmetic versus sequential fixed close fixture, exact full-result reconciliation and mismatch rejection. CI 49092016845 PASS; formal dual engine remains open.
 
-- [ ] 3.2 Require exact dual-path reconciliation in registered experiment execution; version evaluation reference, persist successful reconciliation marker and distinct mismatch failure reason. CI pending.
+- [x] 3.2 Require exact dual-path reconciliation in registered experiment execution; version evaluation reference, persist successful reconciliation marker and distinct mismatch failure reason. CI 49092399087 PASS.
+
+- [ ] 3.3 Structured mismatch field names persisted atomically with M06 failed outcome; no success evidence. Commit `c9274a8`, CI pending verification. Next: verify diagnostic integrity and legacy compatibility. Formal AT04 remains open.
