@@ -107,3 +107,18 @@ def test_invalidation_preserves_historical_point_in_time_read(tmp_path):
     assert historical.status is MemoryStatus.VALID
     with pytest.raises(MemoryRejected):
         store.get("MEMORY_01", actor="A02", as_of=invalidated_at + timedelta(seconds=1))
+
+
+def test_future_verification_is_not_visible(tmp_path):
+    store = SyntheticMemoryStore(tmp_path / "memory.sqlite")
+    add(store)
+    store.verify("MEMORY_01", reviewer_agent="A06", verified_at=NOW + timedelta(hours=1), accepted=True, event_id="VERIFY_01")
+    with pytest.raises(MemoryRejected, match="unavailable"):
+        store.get("MEMORY_01", actor="A02", as_of=NOW)
+
+
+def test_research_agent_cannot_approve_memory(tmp_path):
+    store = SyntheticMemoryStore(tmp_path / "memory.sqlite")
+    add(store)
+    with pytest.raises(MemoryRejected, match="independent"):
+        store.verify("MEMORY_01", reviewer_agent="A02", verified_at=NOW, accepted=True, event_id="VERIFY_01")

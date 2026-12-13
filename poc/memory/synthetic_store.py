@@ -163,13 +163,15 @@ class SyntheticMemoryStore:
     def verify(self, memory_id: str, *, reviewer_agent: str, verified_at: datetime,
                accepted: bool, event_id: str) -> MemoryRecord:
         _id(memory_id, "memory ID"); _id(reviewer_agent, "reviewer agent"); _id(event_id, "event ID")
+        if reviewer_agent != "A06":
+            raise MemoryRejected("independent fixture reviewer required")
         if type(accepted) is not bool:
             raise MemoryRejected("explicit boolean review decision required")
         timestamp = _utc(verified_at, "verified_at")
         with closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
-                "SELECT status, created_at FROM synthetic_memories WHERE memory_id=?", (memory_id,)
+                "SELECT status, created_at, verified_at FROM synthetic_memories WHERE memory_id=?", (memory_id,)
             ).fetchone()
             if row is None:
                 raise KeyError(memory_id)
@@ -177,15 +179,17 @@ class SyntheticMemoryStore:
                 raise MemoryRejected("invalid or archived memory cannot be revalidated")
             if timestamp.isoformat(timespec="microseconds") < row[1]:
                 raise MemoryRejected("verification cannot precede memory creation")
+            if row[2] is not None and timestamp.isoformat(timespec="microseconds") < row[2]:
+                raise MemoryRejected("verification clock moved backwards")
             status = MemoryStatus.VALID if accepted else MemoryStatus.REVIEW
             payload = {"status": status.value, "reviewer": reviewer_agent,
                        "verified_at": timestamp.isoformat(timespec="microseconds")}
             digest = sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
             prior = conn.execute(
-                "SELECT payload_digest FROM synthetic_memory_events WHERE event_id=?", (event_id,)
+                "SELECT payload_digest, memory_id FROM synthetic_memory_events WHERE event_id=?", (event_id,)
             ).fetchone()
             if prior is not None:
-                if prior[0] != digest:
+                if prior != (digest, memory_id):
                     raise MemoryRejected("memory event ID conflict")
                 conn.rollback()
                 stored = conn.execute(
@@ -235,10 +239,10 @@ class SyntheticMemoryStore:
             if timestamp.isoformat(timespec="microseconds") < row[0]:
                 raise MemoryRejected("invalidation cannot precede memory creation")
             prior = conn.execute(
-                "SELECT payload_digest FROM synthetic_memory_events WHERE event_id=?", (event_id,)
+                "SELECT payload_digest, memory_id FROM synthetic_memory_events WHERE event_id=?", (event_id,)
             ).fetchone()
             if prior is not None:
-                if prior[0] != digest:
+                if prior != (digest, memory_id):
                     raise MemoryRejected("memory event ID conflict")
                 conn.rollback()
                 return
@@ -278,8 +282,8 @@ class SyntheticMemoryStore:
                 effective_status = MemoryStatus.VALID.value
         if effective_status != MemoryStatus.VALID.value:
             raise MemoryRejected("only verified valid memories can be retrieved")
-        if row[10] is None:
-            raise MemoryRejected("valid memory lacks verification timestamp")
+        if row[10] is None or row[10] > timestamp.isoformat(timespec="microseconds"):
+            raise MemoryRejected("memory verification is unavailable at this time")
         return MemoryRecord(
             row[0], MemoryType(row[1]), row[2], visibility, row[4], row[5], row[6],
             datetime.fromisoformat(row[7]), row[8], MemoryStatus(effective_status),
