@@ -44,7 +44,7 @@ D01–D10 优先：十 Agent、十大中心、唯一公共群聊、六类动态�
 ### 改动范围与当前结论
 - 本轮仅调整三个开放 OpenSpec tasks 文件的分组/重复编号，使固定 CLI 严格结构验证通过；未更改需求、实现、任务完成勾选或归档状态。
 - 先前 p311 单元测试与前端构建通过只是各自范围的工程证据。M00/M01仍仅为限定 PoC；M02–M16验收未闭合；M17-V **未通过**。不宣布仓库全面清理或 V1.0 交付完成。
-- 本检查点写入时，OpenSpec/文档改动尚未提交。提交后必须回读远端 develop SHA/CI，并以实际结果补记；禁止强推、历史重写或合并 main。
+- 整理记录提交 `8f8b1275b2340e98191d1ecb4e9c5e3811a09002` 已推送；`git fetch` 后本地 HEAD、`origin/develop` 与 `git ls-remote` SHA 一致，工作区干净。该提交仅更改 Markdown 与 OpenSpec 文件，CI workflow 的 `paths-ignore` 明确跳过 Markdown、`docs/**`、`openspec/**`，故本次 **未触发 CI（NOT_RUN）**。GitHub API 查询返回404且 gh CLI 未认证，无法独立读取 Actions 页面；不宣称CI通过。禁止强推、历史重写或合并 main。
 
 ### 下一步
 1. 逐项审查 MASTER_TODO 与 25 个 OpenSpec 开放变更的需求编号、代码、真实测试/证据和状态，不把 `tasks.md` 勾选等同验收；先处理引用证据缺失和规划器状态对账。
