@@ -144,3 +144,24 @@ def test_preexisting_ledger_fill_cannot_advance_replay(tmp_path):
     with pytest.raises(ReplayRuntimeConflict, match="outside this tick"):
         runtime.advance_tick("SYNTH-RUN", 1, ids[0], account_id=ACCOUNT, fill=fill)
     assert runtime.clock.cursor("SYNTH-RUN").sequence == 0
+
+
+@pytest.mark.parametrize("mutation", [
+    "DELETE FROM synthetic_replay_effects WHERE sequence=1",
+    "UPDATE synthetic_replay_effects SET snapshot_id='wrong' WHERE sequence=1",
+    "UPDATE synthetic_replay_effects SET payload_digest='invalid' WHERE sequence=1",
+])
+def test_reopen_rejects_inconsistent_receipt_history(tmp_path, mutation):
+    import sqlite3
+    database, ids = make_database(tmp_path)
+    runtime = SyntheticReplayRuntime(database)
+    runtime.ledger.create_account(ACCOUNT, "100")
+    runtime.clock.freeze("SYNTH-RUN", ids)
+    runtime.advance_tick("SYNTH-RUN", 1, ids[0], account_id=ACCOUNT, fill=make_fill())
+    with sqlite3.connect(database) as conn:
+        conn.execute(mutation)
+    reopened = SyntheticReplayRuntime(database)
+    with pytest.raises(ReplayRuntimeConflict, match="receipt"):
+        reopened.advance_tick("SYNTH-RUN", 2, ids[1], account_id=ACCOUNT)
+    assert reopened.clock.cursor("SYNTH-RUN").sequence == 1
+    assert reopened.ledger.snapshot(ACCOUNT).cash == Decimal("79.98000000")

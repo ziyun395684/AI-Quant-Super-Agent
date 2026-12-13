@@ -84,6 +84,7 @@ class SyntheticReplayRuntime:
             version, plan, consumed, _ = SyntheticReplayClock._read(conn, run_id)
             if sequence > len(plan) or plan[sequence - 1][0] != snapshot_id:
                 raise ReplayRuntimeConflict("tick does not match frozen replay plan")
+            self._verify_receipts(conn, run_id, plan, consumed)
             receipt = conn.execute(
                 "SELECT snapshot_id, payload_digest FROM synthetic_replay_effects "
                 "WHERE run_id=? AND sequence=?", (run_id, sequence)
@@ -140,6 +141,20 @@ class SyntheticReplayRuntime:
             )
             conn.commit()
         return True
+
+    @staticmethod
+    def _verify_receipts(conn: sqlite3.Connection, run_id: str, plan, consumed: int) -> None:
+        rows = conn.execute(
+            "SELECT sequence, snapshot_id, payload_digest FROM synthetic_replay_effects "
+            "WHERE run_id=? ORDER BY sequence", (run_id,)
+        ).fetchall()
+        if len(rows) != consumed or consumed > len(plan):
+            raise ReplayRuntimeConflict("replay receipt coverage mismatch")
+        for expected, (sequence, snapshot_id, digest) in enumerate(rows, 1):
+            if (sequence != expected or snapshot_id != plan[expected - 1][0]
+                    or not isinstance(digest, str) or len(digest) != 64
+                    or any(c not in "0123456789abcdef" for c in digest)):
+                raise ReplayRuntimeConflict("replay receipt integrity mismatch")
 
     @staticmethod
     def _apply_fill(conn: sqlite3.Connection, account_id: str, fill: SyntheticFill) -> None:

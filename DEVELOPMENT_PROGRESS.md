@@ -588,3 +588,8 @@
 
 ## 2026-12-13 — M04 legacy notification migration batch
 - Backfill legacy notification journal binding from retained Outbox identity, add scan index, stream candidates, persist BLOCKED on terminal prerequisite failure. Added migration regression. No CI dispatched; historical retry delay reconstruction, bounded scan fairness, worker integration remain open.
+
+## 2026-12-13 — key-path reset and M09 replay recovery
+- MASTER_TODO review: M00/M01 limited acceptance complete; M02–M16 remain partial/open; M17 not accepted. M04 accumulated unverified changes; stop optional refinements and prioritize regression closure. Queue BATCH-01 M09 remains ready pending evidence; do not mark complete without CI.
+- M09 runtime now checks contiguous receipt coverage and frozen snapshot identity before advancing/retrying; three corruption regressions added. CI pending. No real orders/data/model access.
+- Read-back of actual CI workflow shows push trigger still present; earlier claim of removal was incorrect. Keep automatic develop CI for this consolidated verification batch; avoid further pushes until results inspected.

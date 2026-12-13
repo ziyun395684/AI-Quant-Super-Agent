@@ -33,3 +33,6 @@ Skills是可复用工作流指令，不是安全边界或授权机制。所有�
 
 ## 批量提交与 CI（2026-12-13）
 每轮先完成一个关联功能批次及测试、OpenSpec、进度记录，再以单一多文件 Git tree/commit 更新开发分支，原则上仅触发一次 CI。中间编辑不更新远端分支；失败时集中修复再跑，文档-only 更新沿用 paths-ignore。禁止为节省 CI 降低验收标准。跨会话以 develop HEAD、OpenSpec tasks、DEVELOPMENT_PROGRESS 和实际 CI 为准；未验证任务不得勾选。
+
+## 关键路径收敛
+按 MASTER_TODO 及实际证据选择业务闭环，普通阻塞最多两轮后转独立 READY 项；不无限细化同一 PoC。每批集中提交，实际 CI 配置以远端读回为准，未验证不勾选。当前优先 M04 回归闭合与 M09→M08→M10→M15 合成业务接线。
