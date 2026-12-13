@@ -17,3 +17,8 @@
 ## 4. Synthetic audit coordinator G-A slice (2026-12-13)
 
 - [x] 4.1 Bind frozen candidate submission, G1–G6/G7-A evidence, replay digest and blind-exposure ledger into a deterministic review decision. Implementation: `poc/audit/synthetic_review_service.py`; tests: `tests/unit/test_m08_synthetic_audit_service.py`; report: `docs/poc-reports/M08-SYNTHETIC-AUDIT-COORDINATOR-REPORT.md`. Mark complete only after CI success. No real reviewer identity or formal qualification is provided.
+
+
+## 5. M08→M10 synthetic review-to-admission integration (2026-12-13)
+
+- [x] 5.1 Only a PASS decision from the frozen synthetic review coordinator may attach the exact review manifest digest and promote the asset; REJECT/INCONCLUSIVE leave candidate state unchanged. Implementation: `poc/assets/synthetic_admission_pipeline.py`; tests: `tests/unit/test_m08_m10_admission_pipeline.py`; CI run 49087186624 PASS. Synthetic G-A only; no independent reviewer identity or formal qualification.
