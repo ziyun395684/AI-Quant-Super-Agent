@@ -1,0 +1,168 @@
+{
+  "schema_version": 1,
+  "project": "AI Quant Super Agent",
+  "execution_mode": "safe-planner",
+  "policy": {
+    "synthetic_data_only": true,
+    "live_trading": false,
+    "real_market_data": false,
+    "external_paid_api_calls": false,
+    "auto_merge": false,
+    "max_tasks_per_batch": 3,
+    "retry_limit": 2
+  },
+  "batches": [
+    {
+      "id": "BATCH-01",
+      "name": "M09 replay integrity and runtime",
+      "tasks": [
+        {
+          "id": "M09-01",
+          "title": "Complete atomic replay runtime tests and integrity checks",
+          "depends_on": [],
+          "status": "ready",
+          "priority": 100,
+          "acceptance": [
+            "Python unit CI passes",
+            "exact tick redelivery is idempotent",
+            "failed account mutation rolls back cursor and ledger",
+            "restart resumes cursor and account"
+          ]
+        },
+        {
+          "id": "M09-02",
+          "title": "Bind synthetic order intents to matching and replay receipts",
+          "depends_on": [
+            "M09-01"
+          ],
+          "status": "queued",
+          "priority": 95,
+          "acceptance": [
+            "intent identity binds run and ordinal",
+            "duplicate intent cannot create duplicate fill",
+            "conflicting intent rejected",
+            "synthetic-only route enforced"
+          ]
+        },
+        {
+          "id": "M09-03",
+          "title": "Add synthetic replay risk limits and deterministic stop checks",
+          "depends_on": [
+            "M09-02"
+          ],
+          "status": "queued",
+          "priority": 90,
+          "acceptance": [
+            "cash and position limits fail closed",
+            "stop state blocks tick effects",
+            "stale fencing token rejected",
+            "no live order path"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "BATCH-02",
+      "name": "M08 audit integration",
+      "tasks": [
+        {
+          "id": "M08-01",
+          "title": "Bind review ledger to frozen submissions and replay evidence",
+          "depends_on": [
+            "M09-01"
+          ],
+          "status": "queued",
+          "priority": 85,
+          "acceptance": [
+            "candidate and submission digest match",
+            "G7-A replay digest matches",
+            "hard veto blocks PASS",
+            "review chain verifies"
+          ]
+        },
+        {
+          "id": "M08-02",
+          "title": "Add blind exposure invalidation propagation",
+          "depends_on": [
+            "M08-01"
+          ],
+          "status": "queued",
+          "priority": 80,
+          "acceptance": [
+            "overlapping exposure invalidates evidence",
+            "invalidated evidence cannot be reused",
+            "blind data is never exposed to research code"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "BATCH-03",
+      "name": "M10 strategy assets",
+      "tasks": [
+        {
+          "id": "M10-01",
+          "title": "Build immutable synthetic candidate and research asset registry",
+          "depends_on": [
+            "M08-01"
+          ],
+          "status": "queued",
+          "priority": 75,
+          "acceptance": [
+            "asset binds strategy and evidence digests",
+            "rejected candidates cannot be promoted",
+            "zero qualified assets is valid"
+          ]
+        },
+        {
+          "id": "M10-02",
+          "title": "Implement evidence invalidation and exportable research dossier",
+          "depends_on": [
+            "M10-01"
+          ],
+          "status": "queued",
+          "priority": 70,
+          "acceptance": [
+            "invalidations propagate",
+            "export contains provenance",
+            "no formal qualification is granted"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "BATCH-04",
+      "name": "M11 memory and evolution",
+      "tasks": [
+        {
+          "id": "M11-01",
+          "title": "Integrate synthetic knowledge lineage and access constraints",
+          "depends_on": [
+            "M10-01"
+          ],
+          "status": "queued",
+          "priority": 65,
+          "acceptance": [
+            "memory records have provenance and time",
+            "ACL checked on retrieval",
+            "stale knowledge invalidated"
+          ]
+        },
+        {
+          "id": "M11-02",
+          "title": "Integrate controlled capability evolution and rollback",
+          "depends_on": [
+            "M11-01"
+          ],
+          "status": "queued",
+          "priority": 60,
+          "acceptance": [
+            "L3 changes blocked from auto activation",
+            "candidate activation requires matching tests",
+            "rollback preserves audit trail"
+          ]
+        }
+      ]
+    }
+  ]
+}

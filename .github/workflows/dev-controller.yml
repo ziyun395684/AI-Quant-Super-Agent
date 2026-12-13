@@ -1,0 +1,42 @@
+name: AQS Autonomous Development Planner
+
+on:
+  workflow_dispatch:
+    inputs:
+      max_tasks:
+        description: Maximum dependency-ready tasks to include in this planning batch
+        required: false
+        default: "3"
+  schedule:
+    - cron: "17 */6 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aqs-development-planner
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: develop
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Validate development queue
+        run: python scripts/dev_controller.py validate
+      - name: Build next dependency-ready batch
+        run: |
+          python scripts/dev_controller.py plan --limit "${{ inputs.max_tasks || '3' }}"
+      - name: Upload development checkpoint
+        uses: actions/upload-artifact@v4
+        with:
+          name: aqs-development-checkpoint-${{ github.run_number }}
+          path: .github/aqs-checkpoint.json
+          if-no-files-found: error
+          retention-days: 30
