@@ -57,3 +57,11 @@ class SyntheticResearchDelivery:
             )
         except (ValueError, KeyError) as exc:
             raise DeliveryRejected('asset and linked-memory invalidation did not complete') from exc
+
+    def link_memory(self, asset_id: str, memory_id: str) -> None:
+        if self._invalidations is None:
+            raise DeliveryRejected('M10→M11 invalidation bridge is not configured')
+        try:
+            self._invalidations.link(asset_id, memory_id)
+        except (ValueError, KeyError) as exc:
+            raise DeliveryRejected('asset-memory link is not permitted') from exc
