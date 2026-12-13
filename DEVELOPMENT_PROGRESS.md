@@ -306,3 +306,11 @@
 - Added `tests/unit/test_m09_synthetic_runtime.py` for atomic commit, duplicate delivery, rollback, conflicting retry and reopen recovery.
 - Added `docs/poc-reports/M09-ATOMIC-REPLAY-RUNTIME-REPORT.md`. Local SQLite G-A only; no distributed DB, independent safety service, formal market rules, futures margin or broker route. M09-V / AT06 remain open.
 - CI surfaced two incorrect fee expectations in the previous ledger tests: test helper used a 10% fee while assertions expected 0.1%. Corrected the fixture to 0.1% and aligned sell cash/realized-P&L expectations. The prior CI run was 351 passed, 2 failed; rerun pending.
+
+
+## 2026-12-13 — M08 synthetic review ledger
+
+- Added `poc/audit/synthetic_review.py`: typed PASS/REJECT/INCONCLUSIVE review records bound to candidate, synthetic reviewer identity, frozen submission digest and evidence digest. PASS with hard failures and REJECT without hard failures are rejected.
+- Added SQLite append-only review journal with exact-retry idempotency, conflicting review-ID rejection, SHA-256 predecessor chain and integrity verification for modified manifests, deleted chain entries and orphan records.
+- Added `tests/unit/test_m08_synthetic_review_ledger.py` (8 focused tests) and `docs/poc-reports/M08-SYNTHETIC-REVIEW-LEDGER-REPORT.md`.
+- Boundary: local synthetic record integrity only; not independent process/identity authority, blind-data isolation, tamper-proof storage or formal qualification. M08-V / AT05 remain open. CI pending.

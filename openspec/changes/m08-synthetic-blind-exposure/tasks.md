@@ -7,3 +7,8 @@
 
 - [ ] 2.1 AUD-06 / AUD-UI-029 / AT05：PARTIAL。责任 M08+M02/M05/M06；独立身份和存储、权威样本覆盖、可信谱系、反馈披露及真实重用拒绝接线后，复验修订及跨来源重叠。台账没有真实数据和 G6 资格接口。
 - [ ] 2.2 POC-18 AUD-01–05、07–12 / AT05/12：NOT_RUN。责任 M08+M02/M06/M07；受保护盲测存储、隔离执行及批准接口、独立复算和完整实验/结果证据接线后，按编号验证访问、篡改、披露、出站、完整性、否决与失效。
+
+
+## 3. Synthetic review ledger G-A slice (2026-12-13)
+
+- [ ] 3.1 Add append-only synthetic audit decision records with PASS/REJECT/INCONCLUSIVE constraints, candidate/submission/evidence binding, idempotency and SHA-256 chain verification. Implementation: `poc/audit/synthetic_review.py`; tests: `tests/unit/test_m08_synthetic_review_ledger.py`; report: `docs/poc-reports/M08-SYNTHETIC-REVIEW-LEDGER-REPORT.md`. Mark complete only after CI success. Does not satisfy independent deployment, blind isolation or M08-V.
