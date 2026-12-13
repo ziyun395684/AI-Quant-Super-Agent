@@ -49,6 +49,31 @@ class SyntheticAgentDispatcher:
             raise DispatchRejected("durable task lease does not match routed agent")
         return AgentDispatch(assignment, changed)
 
+    def recover_claim(self, task_id: str, *, revision: int, now: int) -> AgentDispatch:
+        """Reclaim a retry using the immutable persisted route; never re-route by caller choice."""
+        binding = self._journal.assignment(task_id)
+        if not isinstance(binding, dict) or set(binding) != {"agent_id", "work_type", "required_tools"}:
+            raise DispatchRejected("durable task assignment is missing or malformed")
+        try:
+            work_type = WorkType(binding["work_type"])
+            tools = frozenset(binding["required_tools"])
+            assignment = route_task(task_id, work_type, required_tools=tools)
+        except (TypeError, ValueError) as exc:
+            raise DispatchRejected("durable task assignment violates current role policy") from exc
+        expected = {"agent_id": assignment.agent_id.value,
+                    "work_type": assignment.work_type.value,
+                    "required_tools": sorted(assignment.required_tools)}
+        if binding != expected:
+            raise DispatchRejected("durable task assignment differs from current role policy")
+        changed = self._journal.transition(
+            task_id,
+            Command(Action.CLAIM, revision, now, worker_id=assignment.agent_id.value),
+            assignment=expected,
+        )
+        if changed.lease is None or changed.lease.worker_id != assignment.agent_id.value:
+            raise DispatchRejected("recovered lease does not match durable assignment")
+        return AgentDispatch(assignment, changed)
+
     def _verify(self, dispatch: AgentDispatch, task: Task) -> None:
         if type(dispatch) is not AgentDispatch:
             raise DispatchRejected("typed dispatch receipt required")

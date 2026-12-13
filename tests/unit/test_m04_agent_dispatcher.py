@@ -162,3 +162,29 @@ def test_failed_parent_blocks_downstream(tmp_path):
     with pytest.raises(TransitionDenied, match="dependency"):
         dispatcher.claim("child", WorkType.BACKTEST, revision=0, now=12)
     engine.dispose()
+
+
+def test_recover_claim_uses_persisted_route_after_restart(tmp_path):
+    from poc.scheduler.task_journal import Action, Command
+    path = tmp_path / "recover-route.sqlite"
+    engine, journal, dispatcher = setup(path)
+    journal.create("task-1", max_attempts=2, lease_duration=10, retry_delay=2, now=10)
+    first = dispatcher.claim("task-1", WorkType.BACKTEST, revision=0, now=10,
+                              required_tools=frozenset({"backtest.run.synthetic"}))
+    journal.transition("task-1", Command(Action.EXPIRE, first.task.revision, 20))
+    engine.dispose()
+    engine, journal, dispatcher = setup(path)
+    current = journal.load("task-1")
+    recovered = dispatcher.recover_claim("task-1", revision=current.revision, now=22)
+    assert recovered.assignment == first.assignment
+    assert recovered.lease.generation == 2
+    assert recovered.lease.worker_id == "A05"
+    engine.dispose()
+
+
+def test_recovery_does_not_accept_missing_or_corrupt_assignment(tmp_path):
+    engine, journal, dispatcher = setup(tmp_path / "missing-route.sqlite")
+    journal.create("task-1", max_attempts=2, lease_duration=10, retry_delay=2, now=10)
+    with pytest.raises(DispatchRejected, match="missing or malformed"):
+        dispatcher.recover_claim("task-1", revision=0, now=10)
+    engine.dispose()

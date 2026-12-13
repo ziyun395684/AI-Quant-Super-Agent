@@ -517,3 +517,8 @@
 - CI 49088719036: Python 3.11 unit tests PASS; frontend typecheck/production build PASS. Validated M08 review→M10 asset admission→redacted dossier and subsequent M10→M11 invalidation propagation from the same delivery service.
 - Explicit point-in-time timestamp is now required when linking asset-memory dependencies; no hidden wall-clock dependency. Added integration test that invalidates a delivered asset and linked memory via durable local outbox.
 - M15 task 3.2 marked complete for synthetic G-A only. This is not distributed event-bus atomicity, production ACL or formal M15-V.
+
+
+## 2026-12-13 — M04 durable route recovery
+- Added dispatcher recovery path that reads immutable assignment from task journal, revalidates current role/tool policy and reclaims only under the same Agent/work type/tool set. Added restart/retry and missing-binding tests. CI pending.
+- Does not start an autonomous worker or invoke a model; M04 formal worker/event-wakeup and independent identity remain open.
