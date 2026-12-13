@@ -4,7 +4,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from sqlalchemy import create_engine
-from poc.events.store import Event, OutboxStore
+from poc.events.store import Event, OutboxStore\nfrom poc.scheduler.task_journal import SyntheticTaskJournal
 
 class WakeupRejected(ValueError):
     """A task event cannot be converted into a durable wake-up."""
@@ -17,7 +17,7 @@ class SyntheticTaskWakeups:
         self.database = str(database)
         self.consumer = consumer
         self.engine = create_engine(f"sqlite+pysqlite:///{self.database}")
-        OutboxStore(self.engine).initialize()
+        OutboxStore(self.engine).initialize()\n        self.journal = SyntheticTaskJournal(self.engine)
         with self.engine.begin() as conn:
             conn.exec_driver_sql("CREATE TABLE IF NOT EXISTS m04_task_wakeups (event_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, state TEXT NOT NULL, available_at TEXT NOT NULL, lease_owner TEXT, lease_until TEXT, attempts INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'READY', acknowledged_by TEXT, acknowledged_at TEXT)")
             columns = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(m04_task_wakeups)").fetchall()}

@@ -173,3 +173,41 @@ def test_superseded_notification_remains_invalid_after_reopen(tmp_path):
     with pytest.raises(WakeupRejected):
         queue.acknowledge("event-1", "worker", now=NOW, generation=1)
     queue.close()
+
+
+def test_dependent_task_wakeup_waits_for_parent_success(tmp_path):
+    from poc.events.store import Event
+    from poc.scheduler.task_journal import Action, Command
+    from poc.scheduler.task_state import TransitionDenied
+    db = tmp_path / "dependency.sqlite"
+    engine = create_engine(f"sqlite+pysqlite:///{db}")
+    journal = SyntheticTaskJournal(engine)
+    journal.initialize()
+    journal.create("parent", max_attempts=1, lease_duration=10, retry_delay=2, now=1)
+    journal.create("child", max_attempts=1, lease_duration=10, retry_delay=2, now=1,
+                   depends_on=("parent",))
+    wakeups = SyntheticTaskWakeups(db)
+    events = OutboxStore(engine).authoritative_events()
+    for row in events:
+        event = Event(row["event_id"], row["aggregate_id"], row["aggregate_version"],
+                      row["event_type"], row["payload"],
+                      row["created_at"].replace(tzinfo=UTC))
+        wakeups.consume(event)
+    claim_time = events[-1]["created_at"].replace(tzinfo=UTC) + timedelta(seconds=1)
+    claimed = wakeups.claim("worker", now=claim_time)
+    assert [row["task_id"] for row in claimed] == ["parent"]
+    with pytest.raises(TransitionDenied, match="dependency"):
+        journal.transition("child", __import__("poc.scheduler.task_journal", fromlist=["Command"]).Command(
+            Action.CLAIM, 0, 10, worker_id="worker"))
+    parent = journal.transition("parent", Command(Action.CLAIM, 0, 10, worker_id="worker"))
+    journal.transition("parent", Command(Action.SUCCEED, 1, 11, lease=parent.lease,
+                                          digest="a" * 64))
+    # The parent's terminal event supersedes its own old wake-up; child becomes eligible.
+    success = OutboxStore(engine).authoritative_events()[-1]
+    wakeups.consume(Event(success["event_id"], success["aggregate_id"],
+                          success["aggregate_version"], success["event_type"],
+                          success["payload"], success["created_at"].replace(tzinfo=UTC)))
+    child_claim = wakeups.claim("worker-2", now=claim_time + timedelta(seconds=2))
+    assert [row["task_id"] for row in child_claim] == ["child"]
+    wakeups.close()
+    engine.dispose()

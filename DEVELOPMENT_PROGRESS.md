@@ -566,3 +566,7 @@
 
 ## 2026-12-13 — M04 V2 contract correction
 - CI 49093545291: 509 passed, 1 failed in journal payload key assertion; frontend build PASS. Updated expected V2 fields and delay value, rejected zero-delay retry, strengthened claim CAS and added reopen supersession regression. One batch commit; CI pending. Legacy retry migration, dependency wake-up and queue calibration remain open; no formal M04 acceptance.
+
+## 2026-12-13 — M04 dependency-aware wake-up batch
+- CI 49093783786 PASS: prior V2 event contract correction 510 Python tests and frontend build passed.
+- Added prerequisite-state query to task journal and dependency gate to wake-up claim. Durable child notification is retained while parents are unfinished and becomes claimable after success; regression covers premature claim denial and release. CI pending. No worker invocation/authorization or formal M04-V.
