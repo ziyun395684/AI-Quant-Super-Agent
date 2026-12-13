@@ -23,3 +23,32 @@ M02-01/M02-A，PRD SEC-010/011/012、现行 AT11/12、SAFE-UI-49/50/52：分阶�
 
 ## 硬约束与工作方式
 D01–D10 优先：十 Agent、十大中心、唯一公共群聊、六类动态流；V1 授权历史数据与历史回放、G1–G6+G7-A+R，G7-B/G8 延期；禁止真实交易，默认付费预算 0，独立安全/审计不可绕过。B02/B04/B05/B07 OPEN。真实数据/模型、付费、重大架构、敏感权限须按规则确认。每批 5–8 个小任务或 1–3 个大任务，实际修改和测试后集中提交一次，CI push develop 仍启用；文档-only 路径忽略。不得 force push、重置用户修改或伪造证据。未验证不勾选，记录命令/退出码/证据，更新 OpenSpec 与进度；不重复历史无变化测试。优先原始需求逐项完成而非提交次数。会话结束前留真实检查点。
+
+
+## 仓库整理接管增量（2026-12-13；基于 develop 实测）
+
+### 基线与边界
+- 从远端重新核对 `develop`：`3f44d3328900d55f4eeadc063192fa4e087b8e82`；远端回读仍为同一 SHA。使用独立干净 worktree `C:\Users\hbq\.codex\worktrees\repo-cleanup\aqs-poc`。原工作区位于 `master` 且有未提交改动，未触碰、清理、复制或提交；本轮不合并分支。
+- 远端 `develop/main/source-import` 树及本地可见的 Git 历史均没有 `docs/modules/`。原始模块规格仍缺失，不能从 PRD/SAD摘要反推正式规格；来源恢复继续 OPEN。
+- 本地 OpenSpec 锁定包实际版本 2.4.0；CLI `list --all --json` 在本分支解析到 **25 个开放变更和1个归档变更**（不是此前文档记载的2个归档）。归档目录中的唯一变更任务全完成；其余不因结构整理而归档。
+
+### 本轮整理与验证证据
+- `conda run --no-capture-output -n p311 python -m pytest tests/unit -q --tb=short --basetemp .pytest_cache/isolated-run`：Python 3.11.17，**525 passed，exit 0**。系统 Python 3.12 下 pytest 临时目录异常的尝试为无效环境结果，不列为项目失败或通过；不以此覆盖 p311 结果。
+- `frontend`: Node v22.23.1、npm 10.9.8；`npm ci` exit 0，`npm run build`（含 `tsc --noEmit`）exit 0，Vite production build 成功。`npm audit`：0 vulnerabilities。
+- `python scripts/validate_skills.py` exit 0：12/12 项目技能有效。
+- 固定 OpenSpec 2.4.0：`openspec validate --all --strict --no-interactive --report findings` 初次发现 M07/M10 tasks 分组编号警告及 M11 重复任务编号；只做编号/标题结构修整，没有勾选任何验收。修整后同命令 **26/26 passed、0 findings**。验证只代表 OpenSpec 结构/元数据，不代表任务或模块验收。
+- 全仓 Markdown 本地链接扫描覆盖 223 个 Markdown 文件：除 `S1-01-MYSQL-REPORT.md` 中15条证据相对链接外，其他本地目标通过。被引用证据文件在原 `master` 工作树存在，但不在本次远端 `develop` 快照；不把报告中的历史测试声明当成当前 develop 可复核证据，也未从含本地改动的 master 复制文件。详见 B10。纯扫描器没有解析 Markdown 引用语法的全部扩展（如引用式链接），结果是静态检查而非渲染验收。
+- OpenSpec 本地工具目录 `npm audit` 报告 **3 high / 0 critical**（`@fission-ai/openspec` 依赖树含 `skills`、`tar`）。建议修复为降级 2.0.0，与锁定的2.4.0冲突；本轮未盲目降级/升级工具。前端生产依赖审计为零。详见 B09。
+- Gitleaks/Detect-Secrets 扫描：**NOT_RUN**（工具不可用；`detect_secrets` Python 模块未安装）。没有读取 `.secrets` 内容；未得出“全历史无秘密”结论。全 Git 历史扫描亦未执行。正式集成/系统验收、安全发布审核及 M17-V 仍为 NOT_RUN/未通过。
+
+### 改动范围与当前结论
+- 本轮仅调整三个开放 OpenSpec tasks 文件的分组/重复编号，使固定 CLI 严格结构验证通过；未更改需求、实现、任务完成勾选或归档状态。
+- 先前 p311 单元测试与前端构建通过只是各自范围的工程证据。M00/M01仍仅为限定 PoC；M02–M16验收未闭合；M17-V **未通过**。不宣布仓库全面清理或 V1.0 交付完成。
+- 本检查点写入时，OpenSpec/文档改动尚未提交。提交后必须回读远端 develop SHA/CI，并以实际结果补记；禁止强推、历史重写或合并 main。
+
+### 下一步
+1. 逐项审查 MASTER_TODO 与 25 个 OpenSpec 开放变更的需求编号、代码、真实测试/证据和状态，不把 `tasks.md` 勾选等同验收；先处理引用证据缺失和规划器状态对账。
+2. 向原始资料保管方恢复 `docs/modules/` 原文及研发工作台 V1.0 规格；在取得前只维护缺失清单，不重建假规格。
+3. 评估固定 OpenSpec CLI 的3项高危依赖告警，选择经验证且兼容项目 schema 的安全处置；完成全仓/历史凭证扫描及配置安全检查。
+4. 继续 M02/M03 中 READY 的独立任务，按原编号写实现、回归、报告；受保护身份、真实数据/模型授权、发布供应链及其他外部阻塞单独保留。
+5. 只有完成全面内容对账、链接/安全扫描、正式集成和 M17-V 验收后，才可签发最终交接。

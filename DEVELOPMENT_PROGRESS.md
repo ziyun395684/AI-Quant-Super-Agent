@@ -616,3 +616,10 @@
 
 ## 2026-12-13 — 非破坏性仓库整理
 统一根 README、文档导航与接管入口；保留旧 README 原文于 docs/archive。澄清实际根目录和历史路径。未移动业务代码、未修改 CI、未更改验收状态。
+
+### 仓库整理验证增量（2026-12-13）
+- 基线：远端 develop SHA `3f44d3328900d55f4eeadc063192fa4e087b8e82`；在独立干净 worktree 工作，原 master 工作区及修改保持不动。
+- PASS：p311/Python 3.11.17 单元测试 525；前端 Node v22.23.1/npm 10.9.8 安装、TypeScript检查和 Vite 构建；项目Skills验证12/12；OpenSpec CLI 2.4.0严格校验26/26（修复仅编号结构）。
+- PARTIAL：Markdown本地链接扫描223文件，发现S1-01报告15条证据链接在develop快照缺失；证据文件仅见于原master工作区，不从该工作区直接搬运。PRD/追踪编号196项一致、16 TBD仍不代表完整需求验收。
+- BLOCKED/NOT_RUN：原始 `docs/modules/` 从远端develop/main/source-import及可见Git历史均未恢复；全历史秘密扫描、集成/真实业务及M17-V未运行/未通过。OpenSpec工具依赖 `npm audit` 3 high（0 critical），未盲目降级固定工具；前端 npm audit 为0。
+- 详见 `docs/DEVELOPER-HANDOFF.md` 的“仓库整理接管增量”及 `BLOCKERS.md` B09/B10。此记录不改变 M00/M01 限定PoC、M02–M16未闭合、M17-V未通过的验收状态。

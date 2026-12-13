@@ -28,6 +28,8 @@
 
 - [ ] M08/M10 integration: reject mismatched frozen code before review/promotion; verify audit chain on exact retry and compare stored review hash to chain hash. CI pending. Candidate identity binding beyond code digest and independent deployment remain open.
 
+## 7. Dossier consumer verification and invalidation concurrency
+
 - [x] 7.1 Add dossier consumer-side verification: exact asset identity, canonical JSON, payload SHA-256, mandatory no-blind-data/no-live-trading limitations. Reject tampered/forged dossier before M15 delivery. Tests added; CI pending. Hash is integrity checksum, not issuer signature.
 
 - [ ] 7.2 Serialize new memory links against invalidation intent; reject competing invalidation events and count only successful DONE transitions. Crash-after-asset-commit recovery regression added. CI pending.
