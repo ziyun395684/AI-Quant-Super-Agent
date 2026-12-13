@@ -552,3 +552,7 @@
 
 ## M06/M07 mandatory synthetic reconciliation
 - Prior CI 49092016845 PASS. Experiment execution now requires exact dual-path reconciliation before successful evidence commit; versioned evaluation reference and result schema, distinct durable failure reason for mismatch, two integration tests. Existing protocol IDs frozen under v1 cannot silently change evaluation reference; use a new protocol ID. CI pending. No formal dual engine or AT04 claim; mismatch field details currently exception-only.
+
+## 2026-12-13 — M06/M07 cross-session checkpoint
+- Previous exact reconciliation CI 49092399087 PASS (commit 2cfc580f). Added structured mismatch fields and atomic diagnostic evidence linked to failed attempt, plus success/no-diagnostic and rollback regressions. Code/test head c9274a8; CI not yet verified. No formal AT04/AT02 acceptance.
+- UI baseline archived in prototypes/aqs-high-fidelity-v2.0.html and prototypes/README.md. Resume via develop, MASTER_TODO, OpenSpec tasks, and CI; next verify diagnostics and old schema compatibility. Queue remains to reconcile against actual evidence.
