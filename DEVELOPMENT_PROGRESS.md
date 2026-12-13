@@ -448,3 +448,7 @@
 
 ## 2026-12-13 — M02/M09 unguarded API regression correction
 - CI 49085808948 failed: 463 passed, 3 failed; all failures were stale test calls to removed public `advance` API (AttributeError), not execution logic. Updated remaining fixture calls to explicitly private `_advance_fixture`; public API remains guarded-only. Frontend build passed. Rerun pending.
+
+
+## 2026-12-13 — M02/M09 unguarded API regression correction
+- CI 49085808948 failed: 463 passed, 3 failed; all failures were stale test calls to removed public `advance` API (AttributeError), not execution logic. Updated remaining fixture calls to explicitly private `_advance_fixture`; public API remains guarded-only. Frontend build passed. Rerun pending.
