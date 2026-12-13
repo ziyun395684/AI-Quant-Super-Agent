@@ -85,8 +85,14 @@ class SyntheticCloseExperiment:
         try:
             result = reconcile(self._snapshots, steps, config)
             evidence = _encode({"schema": 2, "reconciliation": "EXACT_MATCH", "result": asdict(result)})
-        except ReconciliationMismatch:
-            self._fail(attempt_id, StopReason.RECONCILIATION_MISMATCH)
+        except ReconciliationMismatch as exc:
+            diagnostic = _encode({"schema": 1, "kind": "RECONCILIATION_MISMATCH",
+                                  "fields": list(exc.differences)})
+            self._register.finish(
+                attempt_id,
+                AttemptOutcome(self._clock(), OutcomeKind.FAILED, StopReason.RECONCILIATION_MISMATCH),
+                diagnostic=diagnostic,
+            )
             raise
         except (KeyError, NotAvailable, ValueError):
             self._fail(attempt_id, StopReason.INVALID_INPUT)
