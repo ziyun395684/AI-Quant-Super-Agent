@@ -458,3 +458,9 @@
 - CI 49085808948 failed with 463 passed/3 failed due to stale fixture tests calling the removed public unguarded replay advance API. Updated all remaining fixture calls to explicitly private helper. Rerun pending.
 - Added safety-fenced order lifecycle RECORDED→MATCHED/REJECTED/CANCELLED, immutable terminal state, evidence digest/reason-code validation, idempotent exact terminal receipt and STOP rejection. Added three authority integration tests. CI pending.
 - Lifecycle is a synthetic local intent/evidence record, not broker execution or independently authenticated service. AT11/REP-10/M02-V remain open.
+
+
+## 2026-12-13 — M02/M09 guarded order lifecycle batch verified
+- CI 49086153771: Python 3.11 unit tests PASS; frontend typecheck/build PASS. It includes correction of stale test calls after removing public unguarded `advance` API.
+- Added M02 order intent lifecycle under SafetyControl: RECORDED→MATCHED/REJECTED/CANCELLED, terminal immutability, exact retry idempotency, MATCHED SHA-256 evidence binding, reason-code validation and STOP/fence enforcement. Three focused authority tests passed in full unit suite.
+- Updated OpenSpec tasks in m02-independent-control-budget and m09-synthetic-replay-clock. These are local synthetic G-A slices, not REP-10 complete order-path proof or M02-V/M09-V. Independent identity/process, all outbound side effects and formal G7-A remain open.
