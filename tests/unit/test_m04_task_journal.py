@@ -100,7 +100,11 @@ def test_dependency_status_distinguishes_waiting_ready_and_blocked(tmp_path):
                    depends_on=("fixed-task",))
     assert journal.dependency_status("child") == "WAITING"
     parent = journal.transition("fixed-task", Command(Action.CLAIM, 0, 10, worker_id="worker"))
-    journal.transition("fixed-task", Command(Action.FAIL, 1, 11, lease=parent.lease))
+    retry = journal.transition("fixed-task", Command(Action.FAIL, 1, 11, lease=parent.lease))
+    assert retry.state is TaskState.RETRY_WAIT
+    second = journal.transition("fixed-task", Command(Action.CLAIM, retry.revision, 14, worker_id="worker"))
+    failed = journal.transition("fixed-task", Command(Action.FAIL, second.revision, 15, lease=second.lease))
+    assert failed.state is TaskState.FAILED
     assert journal.dependency_status("child") == "BLOCKED"
     with pytest.raises(TransitionDenied, match="dependency"):
         journal.transition("child", Command(Action.CLAIM, 0, 12, worker_id="worker"))
