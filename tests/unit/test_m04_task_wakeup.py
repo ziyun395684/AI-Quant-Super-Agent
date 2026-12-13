@@ -141,7 +141,7 @@ def test_invalid_retry_delay_does_not_consume_event(tmp_path):
     from poc.events.store import Event
     wakeups = SyntheticTaskWakeups(tmp_path / "delay.sqlite")
     for payload in ({"schema_version": 2}, {"schema_version": 2, "delay_seconds": -1},
-                    {"schema_version": 1}):
+                    {"schema_version": 1}, {"schema_version": 2, "delay_seconds": 0}):
         event = Event("event-1", "task-stream", 1, "synthetic.task.fail",
                       {"task_id": "task-1", "state": "retry_wait", **payload}, NOW)
         with pytest.raises(WakeupRejected):
@@ -153,3 +153,23 @@ def test_invalid_retry_delay_does_not_consume_event(tmp_path):
     assert wakeups.claim("worker", now=NOW+timedelta(seconds=4)) == ()
     assert len(wakeups.claim("worker", now=NOW+timedelta(seconds=5))) == 1
     wakeups.close()
+
+
+def test_superseded_notification_remains_invalid_after_reopen(tmp_path):
+    from poc.events.store import Event
+    path = tmp_path / "reopen.sqlite"
+    queue = SyntheticTaskWakeups(path)
+    ready = Event("event-1", "stream", 1, "synthetic.task.created",
+                  {"task_id": "task-1", "state": "ready"}, NOW)
+    cancelled = Event("event-2", "stream", 2, "synthetic.task.cancel",
+                      {"task_id": "task-1", "state": "cancelled"}, NOW)
+    queue.consume(ready)
+    queue.claim("worker", now=NOW)
+    queue.consume(cancelled)
+    queue.close()
+    queue = SyntheticTaskWakeups(path)
+    assert not queue.consume(ready)
+    assert queue.claim("worker", now=NOW+timedelta(seconds=60)) == ()
+    with pytest.raises(WakeupRejected):
+        queue.acknowledge("event-1", "worker", now=NOW, generation=1)
+    queue.close()

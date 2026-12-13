@@ -39,8 +39,10 @@ def test_durable_reopen_preserves_lease_checkpoint_and_event_versions(tmp_path):
     events = OutboxStore(engine).authoritative_events()
     assert sorted(item["aggregate_version"] for item in events) == [1, 2, 3, 4]
     assert {tuple(sorted(item["payload"])) for item in events} == {
-        ("revision", "schema_version", "state", "task_id")
+        ("delay_seconds", "revision", "schema_version", "state", "task_id")
     }
+    assert all(item["payload"]["schema_version"] == 2 for item in events)
+    assert events[-1]["payload"]["delay_seconds"] == 3
     engine.dispose()
 
 

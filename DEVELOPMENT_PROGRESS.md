@@ -563,3 +563,6 @@
 
 ## 2026-12-13 — M04 retry notification batch
 - Prior diagnostic integrity batch CI 49093409597 PASS. M04 event schema v2 carries relative delay, queue defers retries and supersedes older READY notifications on newer lifecycle events. Added delay boundary and stale lease tests. CI pending. Legacy retry events require explicit migration; dependency-triggered wakeup, actual worker and protected authorization remain open. Queue calibration deferred until task evidence is reconciled.
+
+## 2026-12-13 — M04 V2 contract correction
+- CI 49093545291: 509 passed, 1 failed in journal payload key assertion; frontend build PASS. Updated expected V2 fields and delay value, rejected zero-delay retry, strengthened claim CAS and added reopen supersession regression. One batch commit; CI pending. Legacy retry migration, dependency wake-up and queue calibration remain open; no formal M04 acceptance.

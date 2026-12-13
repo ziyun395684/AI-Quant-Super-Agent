@@ -35,3 +35,5 @@
 - [x] 6.3 Consume all task lifecycle versions and fence acknowledgements by lease generation; test retry event sequence and same-owner stale receipt. CI 49091611385 PASS.
 
 - [ ] 6.4 Version task event delay contract, defer retry notifications, supersede stale notifications on newer lifecycle events, reject legacy retry without migration; CI pending. Next: dependency-triggered wake-up, legacy event migration and actual worker authorization.
+
+- [ ] 6.5 Correct V2 journal contract regression, enforce positive retry delay, claim CAS generation and durable supersession after reopen. Prior CI 49093545291: 509 passed / 1 failed (old payload assertion), frontend PASS. Batch rerun pending. Legacy retry migration and dependency wake-up remain open.

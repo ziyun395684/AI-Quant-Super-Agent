@@ -38,8 +38,10 @@ class SyntheticTaskWakeups:
             raise WakeupRejected("invalid wake-up delay")
         if schema == 2 and "delay_seconds" not in payload:
             raise WakeupRejected("missing wake-up delay")
-        if schema == 1 and state == "retry_wait":
+        if schema == 1 and (state == "retry_wait" or delay != 0):
             raise WakeupRejected("legacy retry event requires explicit migration")
+        if schema == 2 and state == "retry_wait" and delay == 0:
+            raise WakeupRejected("retry requires positive delay")
         def handler(conn, accepted):
             conn.exec_driver_sql("UPDATE m04_task_wakeups SET status='SUPERSEDED',lease_owner=NULL,lease_until=NULL WHERE task_id=? AND status='READY'", (task_id,))
             if state not in self.READY_STATES:
@@ -57,7 +59,7 @@ class SyntheticTaskWakeups:
             rows = conn.exec_driver_sql("SELECT event_id,task_id,state,attempts FROM m04_task_wakeups WHERE status='READY' AND available_at<=? AND (lease_until IS NULL OR lease_until<=?) ORDER BY available_at,event_id LIMIT ?", (now.isoformat(timespec="microseconds"), now.isoformat(timespec="microseconds"), limit)).mappings().all()
             claimed = []
             for row in rows:
-                result = conn.exec_driver_sql("UPDATE m04_task_wakeups SET lease_owner=?,lease_until=?,attempts=attempts+1 WHERE event_id=? AND status='READY' AND (lease_until IS NULL OR lease_until<=?)", (owner, until.isoformat(timespec="microseconds"), row["event_id"], now.isoformat(timespec="microseconds")))
+                result = conn.exec_driver_sql("UPDATE m04_task_wakeups SET lease_owner=?,lease_until=?,attempts=attempts+1 WHERE event_id=? AND status='READY' AND attempts=? AND available_at<=? AND (lease_until IS NULL OR lease_until<=?)", (owner, until.isoformat(timespec="microseconds"), row["event_id"], row["attempts"], now.isoformat(timespec="microseconds"), now.isoformat(timespec="microseconds")))
                 if result.rowcount == 1:
                     claimed.append({**dict(row), "lease_owner": owner, "lease_until": until, "attempts": row["attempts"] + 1})
             return tuple(claimed)
