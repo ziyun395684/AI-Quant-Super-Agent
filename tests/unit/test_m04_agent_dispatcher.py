@@ -121,3 +121,44 @@ def test_journal_rejects_invalid_first_assignment(tmp_path):
     assert journal.assignment("task-1") is None
     assert journal.load("task-1").state is TaskState.READY
     engine.dispose()
+
+
+def test_dependencies_gate_claim_and_survive_restart(tmp_path):
+    path = tmp_path / "dependencies.sqlite"
+    engine, journal, dispatcher = setup(path)
+    args = dict(max_attempts=2, lease_duration=10, retry_delay=2, now=10)
+    journal.create("parent", **args)
+    journal.create("child", depends_on=("parent",), **args)
+    with pytest.raises(TransitionDenied, match="dependency"):
+        dispatcher.claim("child", WorkType.BACKTEST, revision=0, now=10)
+    assert journal.assignment("child") is None
+    engine.dispose()
+    engine, journal, dispatcher = setup(path)
+    parent = dispatcher.claim("parent", WorkType.DATA_RESEARCH, revision=0, now=10)
+    dispatcher.succeed(parent, RESULT, now=11)
+    child = dispatcher.claim("child", WorkType.BACKTEST, revision=0, now=12)
+    assert child.task.state is TaskState.RUNNING
+    engine.dispose()
+
+
+def test_invalid_dependencies_do_not_create_task(tmp_path):
+    engine, journal, dispatcher = setup(tmp_path / "invalid-deps.sqlite")
+    args = dict(max_attempts=1, lease_duration=10, retry_delay=2, now=10)
+    for deps in [("child",), ("missing",), ("missing", "missing")]:
+        with pytest.raises(TransitionDenied):
+            journal.create("child", depends_on=deps, **args)
+        with pytest.raises(TransitionDenied):
+            journal.load("child")
+    engine.dispose()
+
+
+def test_failed_parent_blocks_downstream(tmp_path):
+    engine, journal, dispatcher = setup(tmp_path / "failed-deps.sqlite")
+    args = dict(max_attempts=1, lease_duration=10, retry_delay=2, now=10)
+    journal.create("parent", **args)
+    journal.create("child", depends_on=("parent",), **args)
+    parent = dispatcher.claim("parent", WorkType.DATA_RESEARCH, revision=0, now=10)
+    dispatcher.fail(parent, now=11)
+    with pytest.raises(TransitionDenied, match="dependency"):
+        dispatcher.claim("child", WorkType.BACKTEST, revision=0, now=12)
+    engine.dispose()

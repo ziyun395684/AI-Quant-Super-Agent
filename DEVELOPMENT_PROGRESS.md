@@ -391,3 +391,8 @@
 ## 2026-12-13 — M04-01 receipt policy verification
 - CI runs 49081771657, 49082033250 and 49082243399 completed successfully. Durable assignment baseline verified by CI.
 - Journal validates first binding against canonical role policy; dispatcher compares receipt work type, tools, agent and task identity to persisted binding. Added forged-tool and invalid-first-binding negative tests. New CI pending. Synthetic fixture only; no authenticated worker or production safety boundary. M04-V remains open.
+
+
+## 2026-12-13 — M04-01 dependency gating (AT01/AT11)
+- Prior receipt-policy CI 49082565088 succeeded. Added immutable creation-time dependencies in task journal; only existing parents allowed, bounded fan-in 64, no self or duplicate edges, claim requires all parents SUCCEEDED in the task transaction. Restart and failed-parent regression tests added.
+- CI pending. This is a synthetic dependency gate, not event-driven wakeup or automatic downstream cancellation. M04-V remains open; next READY M09 integration and bounded discussion.

@@ -10,7 +10,7 @@ from sqlalchemy import JSON, Column, Integer, MetaData, String, Table, insert, s
 from sqlalchemy.engine import Connection, Engine
 
 from poc.events.store import Event, OutboxStore
-from poc.scheduler.agent_roster import WorkType, route_task, RoutingRejected
+from poc.scheduler.agent_roster import WorkType, route_task
 from poc.scheduler.task_state import LeaseRef, Task, TaskState, TransitionDenied
 
 metadata = MetaData()
@@ -27,6 +27,13 @@ _assignments = Table(
     "aqs_synthetic_task_assignment", metadata,
     Column("task_key", String(64), primary_key=True),
     Column("binding", JSON, nullable=False),
+)
+
+
+_dependencies = Table(
+    "aqs_synthetic_task_dependencies", metadata,
+    Column("task_key", String(64), primary_key=True),
+    Column("parent_key", String(64), primary_key=True),
 )
 
 
@@ -95,7 +102,8 @@ class SyntheticTaskJournal:
         OutboxStore(self._engine).initialize()
 
     def create(
-        self, task_id: str, *, max_attempts: int, lease_duration: int, retry_delay: int, now: int
+        self, task_id: str, *, max_attempts: int, lease_duration: int, retry_delay: int, now: int,
+        depends_on: tuple[str, ...] = (),
     ) -> Task:
         task = Task.new(
             task_id,
@@ -105,8 +113,18 @@ class SyntheticTaskJournal:
             now=now,
         )
         key = _key(task_id)
+        if type(depends_on) is not tuple or len(depends_on) > 64 or any(
+            not isinstance(parent, str) or not parent or parent == task_id for parent in depends_on
+        ) or len(set(depends_on)) != len(depends_on):
+            raise TransitionDenied("invalid task dependencies")
         with self._engine.begin() as conn:
+            # Only existing tasks may be parents; edges are immutable after creation.
+            # This construction prevents cycles without a mutable graph traversal.
+            for parent in depends_on:
+                self._load(conn, _key(parent))
             conn.execute(insert(_tasks).values(task_key=key, revision=0, snapshot=asdict(task)))
+            for parent in depends_on:
+                conn.execute(insert(_dependencies).values(task_key=key, parent_key=_key(parent)))
             self._append(conn, key, task, "created")
         return task
 
@@ -123,6 +141,12 @@ class SyntheticTaskJournal:
         key = _key(task_id)
         with self._engine.begin() as conn:
             current = self._load(conn, key)
+            if command.action is Action.CLAIM:
+                parents = conn.execute(select(_dependencies.c.parent_key).where(
+                    _dependencies.c.task_key == key)).scalars().all()
+                for parent in parents:
+                    if self._load(conn, parent).state is not TaskState.SUCCEEDED:
+                        raise TransitionDenied("task dependency has not succeeded")
             binding = conn.execute(select(_assignments.c.binding).where(_assignments.c.task_key == key)).scalar_one_or_none()
             if binding is not None and command.action is Action.CLAIM and assignment != binding:
                 raise TransitionDenied("immutable task assignment mismatch")
