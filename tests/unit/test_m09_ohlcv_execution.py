@@ -30,22 +30,22 @@ def test_atomic_fill_and_restart(tmp_path):
     assert reopened._advance_fixture(RUN,1,ACCOUNT,order) is False
     assert reopened.ledger.snapshot(ACCOUNT).cash == Decimal("79.98")
     with pytest.raises(ValueError,match="already filled"):
-        reopened.advance(RUN,2,ACCOUNT,order)
-    assert reopened.advance(RUN,2,ACCOUNT,replace(order,ordinal=2))
+        reopened._advance_fixture(RUN,2,ACCOUNT,order)
+    assert reopened._advance_fixture(RUN,2,ACCOUNT,replace(order,ordinal=2))
 
 def test_failure_rolls_back(tmp_path):
     service,order=setup(tmp_path,"1")
     with pytest.raises(LedgerRejected,match="insufficient"):
-        service.advance(RUN,1,ACCOUNT,order)
+        service._advance_fixture(RUN,1,ACCOUNT,order)
     assert service.ledger.snapshot(ACCOUNT).ledger_entries == 0
     with pytest.raises(ValueError,match="gap"):
-        service.advance(RUN,2,ACCOUNT,order)
+        service._advance_fixture(RUN,2,ACCOUNT,order)
 
 def test_conflicting_retry(tmp_path):
     service,order=setup(tmp_path)
-    service.advance(RUN,1,ACCOUNT,order)
+    service._advance_fixture(RUN,1,ACCOUNT,order)
     with pytest.raises(ValueError,match="conflicting"):
-        service.advance(RUN,1,ACCOUNT,replace(order,quantity_lots=3))
+        service._advance_fixture(RUN,1,ACCOUNT,replace(order,quantity_lots=3))
 
 
 def test_guarded_execution_obeys_stop_and_stale_fence(tmp_path):

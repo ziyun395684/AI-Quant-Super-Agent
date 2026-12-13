@@ -444,3 +444,7 @@
 ## 2026-12-13 — M02/M09 execution boundary hardening
 - Guarded adapter CI 49085624519 passed. Removed public unguarded `advance` method; unprotected execution now explicitly private fixture helper, while public execution path is `advance_guarded` requiring SafetyControl and same SQLite transaction. Tests updated to call fixture helper only and assert public bypass is absent.
 - Python-private helper is not a security boundary; package is still local PoC, not deployed protected service. All external/application callers must use guarded adapter. AT11/REP-10 and M02-V remain open. CI pending.
+
+
+## 2026-12-13 — M02/M09 unguarded API regression correction
+- CI 49085808948 failed: 463 passed, 3 failed; all failures were stale test calls to removed public `advance` API (AttributeError), not execution logic. Updated remaining fixture calls to explicitly private `_advance_fixture`; public API remains guarded-only. Frontend build passed. Rerun pending.
