@@ -314,3 +314,11 @@
 - Added SQLite append-only review journal with exact-retry idempotency, conflicting review-ID rejection, SHA-256 predecessor chain and integrity verification for modified manifests, deleted chain entries and orphan records.
 - Added `tests/unit/test_m08_synthetic_review_ledger.py` (8 focused tests) and `docs/poc-reports/M08-SYNTHETIC-REVIEW-LEDGER-REPORT.md`.
 - Boundary: local synthetic record integrity only; not independent process/identity authority, blind-data isolation, tamper-proof storage or formal qualification. M08-V / AT05 remain open. CI pending.
+
+
+## 2026-12-13 — M08 synthetic audit coordinator
+
+- Added `poc/audit/synthetic_review_service.py`: binds frozen candidate submission, complete G1–G6/G7-A evidence, replay-plan digest and blind-exposure overlap to an append-only review record.
+- PASS requires all seven gates to be current and passing with no recorded blind overlap; nonpassing/expired evidence yields INCONCLUSIVE; blind overlap yields REJECT with a hard-failure code. Candidate artifact or G7-A digest mismatch is rejected.
+- Added `tests/unit/test_m08_synthetic_audit_service.py` (8 focused cases) and `docs/poc-reports/M08-SYNTHETIC-AUDIT-COORDINATOR-REPORT.md`.
+- The review remains synthetic and does not authenticate an independent reviewer, protect blind market data or grant research qualification. M08-V/AT05 remain open. CI pending.

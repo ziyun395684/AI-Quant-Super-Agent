@@ -12,3 +12,8 @@
 ## 3. Synthetic review ledger G-A slice (2026-12-13)
 
 - [ ] 3.1 Add append-only synthetic audit decision records with PASS/REJECT/INCONCLUSIVE constraints, candidate/submission/evidence binding, idempotency and SHA-256 chain verification. Implementation: `poc/audit/synthetic_review.py`; tests: `tests/unit/test_m08_synthetic_review_ledger.py`; report: `docs/poc-reports/M08-SYNTHETIC-REVIEW-LEDGER-REPORT.md`. Mark complete only after CI success. Does not satisfy independent deployment, blind isolation or M08-V.
+
+
+## 4. Synthetic audit coordinator G-A slice (2026-12-13)
+
+- [ ] 4.1 Bind frozen candidate submission, G1–G6/G7-A evidence, replay digest and blind-exposure ledger into a deterministic review decision. Implementation: `poc/audit/synthetic_review_service.py`; tests: `tests/unit/test_m08_synthetic_audit_service.py`; report: `docs/poc-reports/M08-SYNTHETIC-AUDIT-COORDINATOR-REPORT.md`. Mark complete only after CI success. No real reviewer identity or formal qualification is provided.
