@@ -8,6 +8,8 @@ from poc.assets.synthetic_registry import AssetState, SyntheticAssetRegistry
 from poc.assets.synthetic_admission_pipeline import SyntheticAdmissionPipeline
 from poc.assets.synthetic_dossier import SyntheticDossierExporter
 from poc.assets.synthetic_research_delivery import SyntheticResearchDelivery
+from poc.memory.synthetic_store import MemoryType, MemoryVisibility, SyntheticMemoryStore
+from poc.research.synthetic_invalidation_bridge import SyntheticInvalidationBridge
 from poc.security.synthetic_audit_submission import SubmissionArtifacts, SyntheticAuditSubmissions
 from poc.security.synthetic_blind_exposure import ExposureKind, SyntheticBlindExposure, SyntheticBlindWindow
 from poc.research.synthetic_admission import Gate, GateEvidence, Finding
@@ -31,7 +33,9 @@ def setup(tmp_path):
                     sha256(b"code").hexdigest(), event_id="SYNTH-REG", now=NOW)
     admission = SyntheticAdmissionPipeline(coordinator, assets)
     exporter = SyntheticDossierExporter(assets, reviews)
-    return SyntheticResearchDelivery(admission, exporter), exposures
+    memories = SyntheticMemoryStore(db)
+    invalidations = SyntheticInvalidationBridge(db, assets, memories)
+    return SyntheticResearchDelivery(admission, exporter, invalidations), exposures, memories
 
 
 def evidence(finding=Finding.PASS):
@@ -52,7 +56,7 @@ def review_args(finding=Finding.PASS):
 
 
 def test_pass_review_promotes_and_exports_verified_dossier(tmp_path):
-    delivery, _ = setup(tmp_path)
+    delivery, _, _ = setup(tmp_path)
     result = delivery.deliver(asset_id="SYNTH-ASSET", event_id="SYNTH-REVIEW-EVENT",
                               now=NOW, **review_args())
     assert result.review.decision is ReviewDecision.PASS
@@ -74,10 +78,28 @@ def test_inconclusive_review_never_exports_or_promotes(tmp_path):
 
 
 def test_blind_overlap_rejection_never_exports_dossier(tmp_path):
-    delivery, exposures = setup(tmp_path)
+    delivery, exposures, _ = setup(tmp_path)
     exposures.record("SYNTH-EXPOSURE", "SYNTH-LINEAGE", WINDOW, ExposureKind.DATA_SEEN)
     result = delivery.deliver(asset_id="SYNTH-ASSET", event_id="SYNTH-REVIEW-EVENT",
                               now=NOW, **review_args())
     assert result.review.decision is ReviewDecision.REJECT
     assert result.asset.state == AssetState.CANDIDATE
     assert result.dossier is None
+
+
+def test_invalidation_after_delivery_updates_asset_and_linked_memory(tmp_path):
+    delivery, _, memories = setup(tmp_path)
+    result = delivery.deliver(asset_id='SYNTH-ASSET', event_id='SYNTH-REVIEW-EVENT',
+                              now=NOW, **review_args())
+    assert result.dossier is not None
+    memories.add('MEMORY_01', MemoryType.STRATEGY, 'A02', MemoryVisibility.SHARED,
+                 'candidate knowledge', sha256(b'source').hexdigest(),
+                 experiment_digest=sha256(b'candidate').hexdigest(), created_at=NOW,
+                 confidence=.9, event_id='MEMORY-CREATED')
+    memories.verify('MEMORY_01', reviewer_agent='A06', verified_at=NOW,
+                    accepted=True, event_id='MEMORY-VERIFIED')
+    delivery.link_memory('SYNTH-ASSET', 'MEMORY_01')
+    assert delivery.invalidate_asset('SYNTH-ASSET', 'SOURCE_INVALIDATED',
+                                     event_id='SYNTH-INVALIDATION', at=NOW+timedelta(days=1)) == 1
+    dossier = delivery._exporter.export('SYNTH-ASSET', created_at=NOW+timedelta(days=1))
+    assert json.loads(dossier.payload)['asset']['state'] == AssetState.INVALIDATED
