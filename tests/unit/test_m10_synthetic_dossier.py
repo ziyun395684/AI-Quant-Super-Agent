@@ -63,6 +63,8 @@ def test_invalidated_asset_dossier_preserves_invalidation_reason(tmp_path):
 
 
 def test_missing_or_tampered_bound_review_is_rejected(tmp_path):
+    import sqlite3
+
     assets, reviews, exporter = setup(tmp_path)
     assets.register("SYNTH-ASSET", D1, D2, event_id="SYNTH-REG", now=NOW)
     reviews.append(ReviewRecord(
@@ -72,5 +74,10 @@ def test_missing_or_tampered_bound_review_is_rejected(tmp_path):
         created_at=NOW,
     ))
     assets.attach_review("SYNTH-ASSET", "SYNTH-REVIEW", event_id="SYNTH-REVIEW-EVENT", now=NOW)
-    with pytest.raises(DossierRejected):
-        exporter.export("SYNTH-ASSET", created_at=NOW.replace(year=2027))
+    with sqlite3.connect(tmp_path / "dossier.sqlite") as conn:
+        conn.execute(
+            "UPDATE synthetic_assets SET review_digest=? WHERE asset_id=?",
+            (sha256(b"tampered").hexdigest(), "SYNTH-ASSET"),
+        )
+    with pytest.raises(DossierRejected, match="digest"):
+        exporter.export("SYNTH-ASSET", created_at=NOW)
