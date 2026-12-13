@@ -297,3 +297,12 @@
 - Added `tests/unit/test_m09_synthetic_ledger.py` (8 cases): buy accounting, sell/realized P&L, duplicate delivery, identity conflict, insufficient cash rollback, oversell rollback, idempotent account creation, reopen persistence.
 - Added `docs/poc-reports/M09-SYNTHETIC-LEDGER-REPORT.md`. Important boundary: ledger effects are not yet atomically committed with the replay cursor; futures margin/shorting/corporate actions and any real broker route are excluded. This is not M09-V.
 - CI prior to this batch: run 49074468128 succeeded (Python 3.11 unit suite and frontend build). New ledger tests await the next CI run.
+
+
+## 2026-12-13 — M09 atomic replay runtime
+
+- Added `poc/replay/synthetic_runtime.py`: a trusted local SQLite coordinator commits the replay cursor, effect receipt, optional fill identity, account cash, positions and ledger entry in one `BEGIN IMMEDIATE` transaction.
+- Exact tick redelivery is a no-op; a conflicting payload for an already accepted tick is rejected. Failed account effects roll back the cursor and account together. Reopen restores both from the same DB.
+- Added `tests/unit/test_m09_synthetic_runtime.py` for atomic commit, duplicate delivery, rollback, conflicting retry and reopen recovery.
+- Added `docs/poc-reports/M09-ATOMIC-REPLAY-RUNTIME-REPORT.md`. Local SQLite G-A only; no distributed DB, independent safety service, formal market rules, futures margin or broker route. M09-V / AT06 remain open.
+- CI surfaced two incorrect fee expectations in the previous ledger tests: test helper used a 10% fee while assertions expected 0.1%. Corrected the fixture to 0.1% and aligned sell cash/realized-P&L expectations. The prior CI run was 351 passed, 2 failed; rerun pending.

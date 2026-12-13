@@ -16,3 +16,8 @@
 ## 4. Synthetic account ledger G-A slice (2026-12-13)
 
 - [ ] 4.1 Add synthetic-only persistent cash/position ledger with atomic fill accounting, idempotency, conflict rejection and recovery tests. Implementation: `poc/replay/synthetic_ledger.py`; tests: `tests/unit/test_m09_synthetic_ledger.py`; report: `docs/poc-reports/M09-SYNTHETIC-LEDGER-REPORT.md`. Mark complete only after CI success. Replay-cursor/account atomic integration and formal M09-V remain outstanding.
+
+
+## 5. Atomic synthetic replay runtime G-A slice (2026-12-13)
+
+- [ ] 5.1 Coordinate frozen replay cursor, tick effect receipt and synthetic account fill/ledger in one SQLite transaction. Exact retry must be a no-op; conflicting retry and insufficient-cash effects must not advance cursor. Implementation: `poc/replay/synthetic_runtime.py`; tests: `tests/unit/test_m09_synthetic_runtime.py`; report: `docs/poc-reports/M09-ATOMIC-REPLAY-RUNTIME-REPORT.md`. Mark complete only after CI success. This does not establish MySQL/distributed atomicity, independent safety fencing or M09-V.
