@@ -65,10 +65,16 @@ def test_tool_allowlist_rejected_before_task_claim(tmp_path):
 
 
 def test_dispatch_receipt_cannot_be_used_for_another_task(tmp_path):
+    from dataclasses import replace
+
     engine, journal, dispatcher = setup(tmp_path / "wrong-task.sqlite")
     journal.create("task-1", max_attempts=2, lease_duration=10, retry_delay=2, now=10)
     journal.create("task-2", max_attempts=2, lease_duration=10, retry_delay=2, now=10)
     dispatch = dispatcher.claim("task-1", WorkType.BACKTEST, revision=0, now=10)
+    forged = replace(
+        dispatch,
+        assignment=replace(dispatch.assignment, task_id="task-2"),
+    )
     with pytest.raises(DispatchRejected):
-        dispatcher.succeed(dispatch, RESULT, now=11)
+        dispatcher.succeed(forged, RESULT, now=11)
     engine.dispose()
