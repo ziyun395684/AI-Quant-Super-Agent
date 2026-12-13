@@ -6,7 +6,7 @@ transaction or a substitute for production event-bus delivery guarantees.
 """
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 import re
 import sqlite3
@@ -78,7 +78,7 @@ class SyntheticInvalidationBridge:
             raise PropagationRejected("canonical invalidation reason required")
         if not isinstance(at, datetime) or at.utcoffset() is None:
             raise PropagationRejected("timezone-aware invalidation time required")
-        timestamp = at.astimezone().isoformat(timespec="microseconds")
+        timestamp = at.astimezone(UTC).isoformat(timespec="microseconds")
         with closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
             prior = conn.execute(
