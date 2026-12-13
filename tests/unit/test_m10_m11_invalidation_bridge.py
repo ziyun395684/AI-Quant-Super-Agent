@@ -61,7 +61,7 @@ def test_outbox_intent_is_durable_before_asset_transition(tmp_path):
     assert bridge.pending() == 1
     assert bridge.drain() == 1
     assert bridge.pending() == 0
-    assert assets.get("SYNTH-ASSET").state is AssetState.INVALIDATED
+    assert assets.get("SYNTH-ASSET").state == AssetState.INVALIDATED
 
 
 def test_event_id_cannot_be_reused_for_another_reason(tmp_path):
