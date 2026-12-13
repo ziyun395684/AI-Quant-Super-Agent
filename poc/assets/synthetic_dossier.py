@@ -29,6 +29,24 @@ class SyntheticDossierExporter:
         self._assets = assets
         self._reviews = reviews
 
+    def verify(self, dossier: ResearchDossier, *, expected_asset_id: str) -> None:
+        if type(dossier) is not ResearchDossier or dossier.asset_id != expected_asset_id:
+            raise DossierRejected("dossier identity mismatch")
+        if sha256(dossier.payload).hexdigest() != dossier.digest:
+            raise DossierRejected("dossier payload digest mismatch")
+        try:
+            document = json.loads(dossier.payload)
+        except (TypeError, ValueError) as exc:
+            raise DossierRejected("dossier payload is invalid") from exc
+        if (document.get("schema_version") != 1
+                or document.get("asset", {}).get("asset_id") != expected_asset_id
+                or "no_live_trading_permission" not in document.get("limitations", [])
+                or "no_blind_raw_data" not in document.get("limitations", [])):
+            raise DossierRejected("dossier content or safety limitations mismatch")
+        canonical = json.dumps(document, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+        if canonical != dossier.payload:
+            raise DossierRejected("dossier payload is not canonical")
+
     def export(self, asset_id: str, *, created_at: datetime) -> ResearchDossier:
         if not isinstance(created_at, datetime) or created_at.utcoffset() is None:
             raise DossierRejected("timezone-aware export timestamp required")

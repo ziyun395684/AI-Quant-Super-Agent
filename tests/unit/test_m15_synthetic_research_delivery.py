@@ -102,3 +102,19 @@ def test_invalidation_after_delivery_updates_asset_and_linked_memory(tmp_path):
     assert delivery.invalidate_asset('SYNTH-ASSET', 'SOURCE_INVALIDATED',
                                      event_id='SYNTH-INVALIDATION', at=NOW+timedelta(days=1)) == 1
     assert assets.get('SYNTH-ASSET').state == AssetState.INVALIDATED
+
+
+def test_delivery_verifies_exported_dossier_before_return(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from poc.assets.synthetic_research_delivery import DeliveryRejected
+    delivery, _, _, _ = setup(tmp_path)
+    exporter = delivery._exporter
+    original = exporter.export
+    def forged(*args, **kwargs):
+        result = original(*args, **kwargs)
+        return replace(result, payload=result.payload + b" ")
+    monkeypatch.setattr(exporter, "export", forged)
+    import pytest
+    with pytest.raises(DeliveryRejected, match="dossier"):
+        delivery.deliver(asset_id="SYNTH-ASSET", event_id="SYNTH-REVIEW-EVENT",
+                         now=NOW, **review_args())

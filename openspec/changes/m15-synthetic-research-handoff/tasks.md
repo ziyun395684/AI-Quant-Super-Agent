@@ -17,3 +17,5 @@
 - [x] 3.2 Extend M15 delivery through M10→M11 invalidation: asset-memory links require explicit point-in-time authorization; invalidation after dossier delivery propagates through durable outbox and asset lifecycle reflects INVALIDATED. Implementation: `poc/assets/synthetic_research_delivery.py`, `poc/research/synthetic_invalidation_bridge.py`; tests: `tests/unit/test_m15_synthetic_research_delivery.py`. CI run pending. Synthetic local G-A only; production event bus and transitive lineage remain open.
 
 - [ ] 3.3 Reconcile committed experiment outcomes after lost completion response, without rerunning experiments or duplicating task events; reject conflicting terminal results. CI pending. M06/M15/M16 local synthetic slice only.
+
+- [ ] 3.4 Verify dossier at delivery boundary, not merely trust exporter return fields; tamper and safety-limitation regressions added. CI pending. No signed qualification or production delivery.

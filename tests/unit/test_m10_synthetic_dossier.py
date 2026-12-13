@@ -101,3 +101,21 @@ def test_missing_lifecycle_event_is_rejected(tmp_path):
         conn.execute('DELETE FROM synthetic_asset_events WHERE event_id=?', ('SYNTH-REG',))
     with pytest.raises(DossierRejected, match='lifecycle evidence'):
         exporter.export('SYNTH-ASSET', created_at=NOW)
+
+
+def test_dossier_verifier_rejects_payload_digest_identity_and_safety_tampering(tmp_path):
+    from dataclasses import replace
+    assets, _, exporter = setup(tmp_path)
+    assets.register("SYNTH-ASSET", D1, D2, event_id="SYNTH-REG", now=NOW)
+    dossier = exporter.export("SYNTH-ASSET", created_at=NOW)
+    exporter.verify(dossier, expected_asset_id="SYNTH-ASSET")
+    with pytest.raises(DossierRejected, match="digest"):
+        exporter.verify(replace(dossier, payload=dossier.payload + b" "), expected_asset_id="SYNTH-ASSET")
+    with pytest.raises(DossierRejected, match="identity"):
+        exporter.verify(dossier, expected_asset_id="SYNTH-OTHER")
+    document = json.loads(dossier.payload)
+    document["limitations"].remove("no_live_trading_permission")
+    payload = json.dumps(document, sort_keys=True, separators=(",", ":")).encode("ascii")
+    forged = replace(dossier, payload=payload, digest=sha256(payload).hexdigest())
+    with pytest.raises(DossierRejected, match="safety"):
+        exporter.verify(forged, expected_asset_id="SYNTH-ASSET")

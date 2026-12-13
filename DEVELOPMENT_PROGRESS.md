@@ -599,3 +599,7 @@
 
 ## 2026-12-13 — M08/M10 admission integrity batch
 - CI 49098483326 PASS for M04 migration correction and M09 receipt coverage. Added frozen code digest check before admission review and audit ledger hash consistency on exact retry, with two regression tests. CI pending; no formal qualification. Candidate identity binding beyond code digest remains open.
+
+## 2026-12-13 — M10 dossier verification at delivery boundary
+- CI 49098683509 PASS for prior M08/M10 code binding and review-chain retry integrity.
+- Added independent dossier verification at consumer boundary: digest, canonical JSON, expected asset identity and mandatory no-blind-raw-data/no-live-trading limitations. M15 now refuses tampered or safety-weakened dossier; tests added. CI pending. Checksums do not authenticate issuer; formal signing remains open.

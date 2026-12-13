@@ -27,3 +27,5 @@
 - [x] 6.1 Verify stored lifecycle payload digests and reconstruct asset state from REGISTERED/REVIEWED/INVALIDATED/ARCHIVED events before dossier export; reject missing, tampered, reordered or projection-mismatched history. Implementation: `poc/assets/synthetic_registry.py`, `poc/assets/synthetic_dossier.py`; tests: `tests/unit/test_m10_synthetic_dossier.py`. CI pending. Local fixture integrity only; DB-admin tamper resistance and signed provenance remain open.
 
 - [ ] M08/M10 integration: reject mismatched frozen code before review/promotion; verify audit chain on exact retry and compare stored review hash to chain hash. CI pending. Candidate identity binding beyond code digest and independent deployment remain open.
+
+- [ ] 7.1 Add dossier consumer-side verification: exact asset identity, canonical JSON, payload SHA-256, mandatory no-blind-data/no-live-trading limitations. Reject tampered/forged dossier before M15 delivery. Tests added; CI pending. Hash is integrity checksum, not issuer signature.

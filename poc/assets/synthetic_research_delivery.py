@@ -43,8 +43,10 @@ class SyntheticResearchDelivery:
             dossier = self._exporter.export(asset_id, created_at=now)
         except (ValueError, KeyError) as exc:
             raise DeliveryRejected("promoted asset dossier failed integrity verification") from exc
-        if dossier.asset_id != asset_id or not dossier.digest:
-            raise DeliveryRejected("dossier identity or digest is invalid")
+        try:
+            self._exporter.verify(dossier, expected_asset_id=asset_id)
+        except ValueError as exc:
+            raise DeliveryRejected("dossier identity, digest or safety content is invalid") from exc
         return ResearchDelivery(review, asset, dossier)
 
     def invalidate_asset(self, asset_id: str, reason: str, *, event_id: str,
