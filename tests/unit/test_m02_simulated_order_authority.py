@@ -227,3 +227,26 @@ def test_order_lifecycle_rejects_unbound_or_invalid_evidence(local_authority):
     journal.record(_INTENT, fencing_token=fence)
     with pytest.raises(ValueError, match="digest"):
         journal.transition(_INTENT, "MATCHED", fencing_token=fence, evidence_digest="bad")
+
+
+@pytest.mark.parametrize("status,kwargs", [
+    ("REJECTED", {"reason_code": "RISK_LIMIT"}),
+    ("CANCELLED", {"reason_code": "OPERATOR_CANCEL"}),
+])
+def test_rejected_and_cancelled_orders_are_terminal(local_authority, status, kwargs):
+    _, _, journal, fence = local_authority
+    journal.record(_INTENT, fencing_token=fence)
+    assert journal.transition(_INTENT, status, fencing_token=fence, **kwargs)
+    assert journal.lifecycle(_INTENT)["status"] == status
+    assert not journal.transition(_INTENT, status, fencing_token=fence, **kwargs)
+    with pytest.raises(SimulatedOrderConflict, match="terminal"):
+        journal.transition(_INTENT, "MATCHED", fencing_token=fence, evidence_digest="b" * 64)
+
+
+def test_lifecycle_rejects_noncanonical_reason_and_unknown_status(local_authority):
+    _, _, journal, fence = local_authority
+    journal.record(_INTENT, fencing_token=fence)
+    with pytest.raises(ValueError, match="canonical reason"):
+        journal.transition(_INTENT, "REJECTED", fencing_token=fence, reason_code="risk limit")
+    with pytest.raises(ValueError, match="terminal"):
+        journal.transition(_INTENT, "SUBMITTED", fencing_token=fence)
