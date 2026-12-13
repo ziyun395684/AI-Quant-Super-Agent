@@ -281,3 +281,11 @@
 - 核对 M03 已提交的固定离线网关/进程夹具代码及历史证据；本轮专项重验 `python -m pytest tests/unit/test_m03_offline_gateway.py -q --junitxml=artifacts/m03-offline-model-gateway/current-recheck.xml`，当前 Windows Python 3.12，exit 0，20 passed。无代码改动，不重复扩跑 M04 历史批次。OpenSpec CLI 固定调用 `@fission-ai/openspec@2.4.1`；`openspec validate --all --report findings --no-interactive` exit 0，26/26。
 - M03-02 1.113.3 Windows wheel 同哈希校验；61 项隔离哈希锁及 OSV 快照无匹配，临时 Python 3.12 环境仅二进制哈希安装。固定本地 Mock 同语义成功，合成用量与 ProcessFixture 对齐；HTTP 500 下唯一尝试且无重试，loopback guard 观察到 0 外部连接。Ruff 0.17.7 检查/格式、py_compile 均通过。证据、失败修复和边界见 `docs/poc-reports/M03-PROCESS-FIXTURE-REPORT.md`。
 - M03-01 G-A 与 M03-02 POC 候选局部任务完成；不据此关闭 M03-V。生产授权、M02预算原子接线、正式审计/账单、真实数据授权均未验，见 OpenSpec 2.2–2.3。LiteLLM 不加入生产依赖，wheel 许可范围未作法律确认；本轮不触碰 M02 未提交改动。下一 READY：从 M05 G-A 未完成子任务继续（检查当前任务状态及合成 PIT 快照）；M02-A/B/V 与 M17-V 状态不变。
+
+
+## 2026-12-13 — M09 deterministic synthetic limit matcher
+
+- Added `poc/replay/synthetic_matching.py`: deterministic synthetic-only OHLC limit matching, BUY/SELL limit semantics, strict event/availability-time guards, tick-size rounding, volume sufficiency, fee calculation and deterministic SHA-256 fill identity.
+- Added `tests/unit/test_m09_synthetic_matching.py` with 10 focused cases covering buy/sell touch, gap-open price improvement, untouched limit, insufficient volume, future availability, same-bar rejection, invalid OHLC and determinism.
+- Added `docs/poc-reports/M09-SYNTHETIC-MATCHING-REPORT.md` documenting scope and limitations. This is a local deterministic matching slice only; it does not provide a broker route, production account ledger, partial fills, queue priority or real-market validation.
+- GitHub commits on `develop`: `05c4a7d` matcher, `a93f8d0` tests, `a7be52c` report. CI result pending at the time of this progress entry; do not mark M09-V or AT06 passed.
