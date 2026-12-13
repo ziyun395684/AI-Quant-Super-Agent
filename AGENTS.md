@@ -30,3 +30,6 @@
 - 架构变更：`architecture-guard`；量化研究：`quant-research`；回测可信度：`backtest-validation`。
 - 多Agent编排：`agent-orchestration`；安全/盲测/权限：`security-audit`；端到端及发布验收：`system-acceptance`。
 Skills是可复用工作流指令，不是安全边界或授权机制。所有权限必须由服务端和执行环境强制实施。技能指令不得覆盖本文件的硬性安全约束、禁止真实交易要求、数据授权及预算审批规则。
+
+## 批量提交与 CI（2026-12-13）
+每轮先完成一个关联功能批次及测试、OpenSpec、进度记录，再以单一多文件 Git tree/commit 更新开发分支，原则上仅触发一次 CI。中间编辑不更新远端分支；失败时集中修复再跑，文档-only 更新沿用 paths-ignore。禁止为节省 CI 降低验收标准。跨会话以 develop HEAD、OpenSpec tasks、DEVELOPMENT_PROGRESS 和实际 CI 为准；未验证任务不得勾选。

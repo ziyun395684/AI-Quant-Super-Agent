@@ -210,3 +210,59 @@ def test_failure_diagnostic_insert_rolls_back_terminal_outcome(inputs, monkeypat
             (attempt.protocol.parameters_ref,)
         ]
 
+
+
+def test_failure_diagnostic_exact_retry_and_conflict(inputs, monkeypatch):
+    from poc.backtest import synthetic_batch_accounting as batch
+    path, args = inputs
+    original = batch.accounts_at_next_close
+    monkeypatch.setattr(batch, "accounts_at_next_close",
+                        lambda *a: replace(original(*a), total_fees=99))
+    with pytest.raises(batch.ReconciliationMismatch):
+        SyntheticCloseExperiment(path, clock=lambda: NOW).run(**args)
+    register = SyntheticExperimentRegister(path)
+    (attempt,) = register.attempts(args["protocol_id"])
+    diagnostic = register.failure_diagnostic(attempt.attempt_id)
+    register.finish(attempt.attempt_id, attempt.outcome, diagnostic=diagnostic)
+    for changed in (None, b"changed"):
+        with pytest.raises(RegistrationConflict):
+            register.finish(attempt.attempt_id, attempt.outcome, diagnostic=changed)
+    assert register.failure_diagnostic(attempt.attempt_id) == diagnostic
+
+
+def test_legacy_failure_cannot_be_retroactively_annotated(inputs):
+    from poc.research.synthetic_experiment_register import AttemptOutcome
+    path, args = inputs
+    first, *rest = args["steps"]
+    args["steps"] = (replace(first, decision_time=first.decision_time - timedelta(minutes=1)), *rest)
+    with pytest.raises(NotAvailable):
+        SyntheticCloseExperiment(path, clock=lambda: NOW).run(**args)
+    register = SyntheticExperimentRegister(path)
+    (attempt,) = register.attempts(args["protocol_id"])
+    legacy_id = "SYNTH-LEGACY"
+    register.start(legacy_id, args["protocol_id"], started_at=NOW)
+    outcome = AttemptOutcome(NOW, OutcomeKind.FAILED, StopReason.RECONCILIATION_MISMATCH)
+    register.finish(legacy_id, outcome)
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute("DROP TABLE synthetic_failure_diagnostics")
+    register = SyntheticExperimentRegister(path)
+    register.finish(legacy_id, outcome)
+    with pytest.raises(RegistrationConflict):
+        register.finish(legacy_id, outcome, diagnostic=b"late")
+    with pytest.raises(KeyError):
+        register.failure_diagnostic(legacy_id)
+
+
+def test_failure_diagnostic_tamper_is_rejected(inputs, monkeypatch):
+    from poc.backtest import synthetic_batch_accounting as batch
+    path, args = inputs
+    original = batch.accounts_at_next_close
+    monkeypatch.setattr(batch, "accounts_at_next_close",
+                        lambda *a: replace(original(*a), total_fees=99))
+    with pytest.raises(batch.ReconciliationMismatch):
+        SyntheticCloseExperiment(path, clock=lambda: NOW).run(**args)
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute("UPDATE synthetic_experiment_evidence SET payload = ? WHERE digest IN "
+                     "(SELECT digest FROM synthetic_failure_diagnostics)", (b"tampered",))
+    with pytest.raises(ValueError, match="invalid synthetic experiment evidence"):
+        SyntheticExperimentRegister(path).failure_diagnostic(args["attempt_id"])

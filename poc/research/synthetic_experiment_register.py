@@ -205,8 +205,19 @@ class SyntheticExperimentRegister:
                 raise KeyError(attempt_id)
             if outcome.finished_at < datetime.fromisoformat(row[0]):
                 raise ValueError("outcome precedes attempt start")
-            if diagnostic is not None and (outcome.kind is not OutcomeKind.FAILED or outcome.detail != StopReason.RECONCILIATION_MISMATCH):
+            if diagnostic is not None and (
+                outcome.kind is not OutcomeKind.FAILED
+                or outcome.detail != StopReason.RECONCILIATION_MISMATCH
+            ):
                 raise ValueError("diagnostic requires reconciliation failure")
+            existing = conn.execute(
+                "SELECT o.attempt_id, d.digest FROM synthetic_attempt_outcomes o "
+                "LEFT JOIN synthetic_failure_diagnostics d ON d.attempt_id = o.attempt_id "
+                "WHERE o.attempt_id = ?", (attempt_id,),
+            ).fetchone()
+            diagnostic_digest = sha256(diagnostic).hexdigest() if diagnostic is not None else None
+            if existing is not None and existing[1] != diagnostic_digest:
+                raise RegistrationConflict("existing failure diagnostic differs")
             if evidence is not None:
                 if outcome.kind is not OutcomeKind.COMPLETED:
                     raise ValueError("result evidence requires a completed outcome")
@@ -226,7 +237,7 @@ class SyntheticExperimentRegister:
             )
 
             if diagnostic is not None:
-                digest = sha256(diagnostic).hexdigest()
+                digest = diagnostic_digest
                 self._store_evidence(conn, digest, diagnostic)
                 self._append(
                     conn,

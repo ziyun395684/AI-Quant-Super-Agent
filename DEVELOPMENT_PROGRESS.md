@@ -556,3 +556,7 @@
 ## 2026-12-13 — M06/M07 cross-session checkpoint
 - Previous exact reconciliation CI 49092399087 PASS (commit 2cfc580f). Added structured mismatch fields and atomic diagnostic evidence linked to failed attempt, plus success/no-diagnostic and rollback regressions. Code/test head c9274a8; CI not yet verified. No formal AT04/AT02 acceptance.
 - UI baseline archived in prototypes/aqs-high-fidelity-v2.0.html and prototypes/README.md. Resume via develop, MASTER_TODO, OpenSpec tasks, and CI; next verify diagnostics and old schema compatibility. Queue remains to reconcile against actual evidence.
+
+## 2026-12-13 — diagnostic integrity and batch CI checkpoint
+- Prior code c9274a8 CI 49093228493 PASS. This batch rejects missing/changed diagnostics on terminal retry, prevents retroactive annotation of legacy failures, and adds exact retry, additive migration and tamper regressions. CI pending. Local synthetic G-A only.
+- AGENTS.md now requires one multi-file commit and one CI per coherent batch. Next verify CI, then reconcile queue against actual evidence and continue M04/M09. No formal acceptance or OpenSpec archive.
