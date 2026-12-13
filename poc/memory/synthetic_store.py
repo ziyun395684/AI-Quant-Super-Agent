@@ -138,7 +138,10 @@ class SyntheticMemoryStore:
                 conn.rollback()
                 if prior != expected:
                     raise MemoryRejected("memory ID already exists with different content")
-                return self.get(memory_id, actor=owner_agent, as_of=timestamp)
+                return MemoryRecord(
+                    memory_id, memory_type, owner_agent, visibility, content, source_digest,
+                    experiment_digest, timestamp, float(confidence), MemoryStatus.PENDING,
+                )
             conn.execute(
                 "INSERT INTO synthetic_memories(memory_id, memory_type, owner_agent, visibility, "
                 "content, source_digest, experiment_digest, created_at, confidence, status) "
@@ -152,7 +155,10 @@ class SyntheticMemoryStore:
                 (event_id, memory_id, digest, timestamp.isoformat(timespec="microseconds")),
             )
             conn.commit()
-        return self.get(memory_id, actor=owner_agent, as_of=timestamp)
+        return MemoryRecord(
+            memory_id, memory_type, owner_agent, visibility, content, source_digest,
+            experiment_digest, timestamp, float(confidence), MemoryStatus.PENDING,
+        )
 
     def verify(self, memory_id: str, *, reviewer_agent: str, verified_at: datetime,
                accepted: bool, event_id: str) -> MemoryRecord:
@@ -182,7 +188,10 @@ class SyntheticMemoryStore:
                 if prior[0] != digest:
                     raise MemoryRejected("memory event ID conflict")
                 conn.rollback()
-                return self.get(memory_id, actor=reviewer_agent, as_of=timestamp)
+                owner = conn.execute(
+                    "SELECT owner_agent FROM synthetic_memories WHERE memory_id=?", (memory_id,)
+                ).fetchone()[0]
+                return self.get(memory_id, actor=owner, as_of=timestamp)
             conn.execute(
                 "UPDATE synthetic_memories SET status=?, verified_at=?, revision=revision+1 WHERE memory_id=?",
                 (status.value, timestamp.isoformat(timespec="microseconds"), memory_id),
