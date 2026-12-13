@@ -24,8 +24,8 @@ def test_task_events_wake_only_ready_or_retryable_tasks(tmp_path):
     claimed = wakeups.claim("worker-1", now=claim_time)
     assert len(claimed) == 1 and claimed[0]["task_id"] == "task-1"
     with pytest.raises(WakeupRejected, match="lease lost"):
-        wakeups.acknowledge(evt.event_id, "worker-2", now=claim_time + timedelta(seconds=1))
-    wakeups.acknowledge(evt.event_id, "worker-1", now=claim_time + timedelta(seconds=1))
+        wakeups.acknowledge(evt.event_id, "worker-2", now=claim_time + timedelta(seconds=1), generation=1)
+    wakeups.acknowledge(evt.event_id, "worker-1", now=claim_time + timedelta(seconds=1), generation=1)
     assert wakeups.claim("worker-1", now=claim_time + timedelta(seconds=2)) == ()
     wakeups.close()
     engine.dispose()
@@ -47,8 +47,8 @@ def test_expired_wakeup_lease_can_be_reclaimed(tmp_path):
     assert first["event_id"] == second["event_id"]
     assert second["attempts"] == 2
     with pytest.raises(WakeupRejected):
-        wakeups.acknowledge(evt.event_id, "worker-1", now=claim_time + timedelta(seconds=3))
-    wakeups.acknowledge(evt.event_id, "worker-2", now=claim_time + timedelta(seconds=4))
+        wakeups.acknowledge(evt.event_id, "worker-1", now=claim_time + timedelta(seconds=3), generation=1)
+    wakeups.acknowledge(evt.event_id, "worker-2", now=claim_time + timedelta(seconds=4), generation=2)
     wakeups.close()
     engine.dispose()
 
@@ -66,8 +66,8 @@ def test_acknowledgement_is_idempotent_after_client_retry(tmp_path):
     wakeups.consume(evt)
     now = evt.created_at.replace(tzinfo=UTC) + timedelta(seconds=1)
     wakeups.claim("worker-1", now=now)
-    assert wakeups.acknowledge(evt.event_id, "worker-1", now=now+timedelta(seconds=1)) is True
-    assert wakeups.acknowledge(evt.event_id, "worker-1", now=now+timedelta(seconds=2)) is False
+    assert wakeups.acknowledge(evt.event_id, "worker-1", now=now+timedelta(seconds=1), generation=1) is True
+    assert wakeups.acknowledge(evt.event_id, "worker-1", now=now+timedelta(seconds=2), generation=1) is False
     assert wakeups.claim("worker-2", now=now+timedelta(seconds=3)) == ()
     wakeups.close()
     engine.dispose()
@@ -82,4 +82,38 @@ def test_existing_wakeup_table_migrates_ack_columns(tmp_path):
     with sqlite3.connect(db) as conn:
         columns = {row[1] for row in conn.execute("PRAGMA table_info(m04_task_wakeups)")}
     assert {"status", "acknowledged_by", "acknowledged_at"} <= columns
+    wakeups.close()
+
+
+def test_nonready_events_advance_inbox_sequence(tmp_path):
+    from poc.events.store import Event
+    from poc.scheduler.task_journal import Action, Command
+    db = tmp_path / "sequence.sqlite"
+    engine = create_engine(f"sqlite+pysqlite:///{db}")
+    journal = SyntheticTaskJournal(engine)
+    journal.initialize()
+    journal.create("task-4", max_attempts=2, lease_duration=10, retry_delay=2, now=1)
+    active = journal.transition("task-4", Command(Action.CLAIM, 0, 1, worker_id="A05"))
+    journal.transition("task-4", Command(Action.FAIL, 1, 2, lease=active.lease))
+    wakeups = SyntheticTaskWakeups(db)
+    for row in OutboxStore(engine).authoritative_events():
+        event = Event(row["event_id"], row["aggregate_id"], row["aggregate_version"],
+                      row["event_type"], row["payload"], row["created_at"].replace(tzinfo=UTC))
+        assert wakeups.consume(event)
+    assert len(wakeups.claim("worker", now=event.created_at + timedelta(seconds=1))) == 2
+    wakeups.close()
+    engine.dispose()
+
+
+def test_same_owner_stale_generation_cannot_acknowledge(tmp_path):
+    from poc.events.store import Event
+    wakeups = SyntheticTaskWakeups(tmp_path / "fence.sqlite")
+    event = Event("event-1", "task-stream", 1, "synthetic.task.created",
+                  {"task_id": "task-1", "state": "ready"}, NOW)
+    wakeups.consume(event)
+    first = wakeups.claim("worker", now=NOW, lease_seconds=1)[0]
+    second = wakeups.claim("worker", now=NOW+timedelta(seconds=2))[0]
+    with pytest.raises(WakeupRejected, match="lease lost"):
+        wakeups.acknowledge(event.event_id, "worker", now=NOW+timedelta(seconds=3), generation=first["attempts"])
+    assert wakeups.acknowledge(event.event_id, "worker", now=NOW+timedelta(seconds=3), generation=second["attempts"])
     wakeups.close()

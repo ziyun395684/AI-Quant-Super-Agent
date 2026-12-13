@@ -536,3 +536,7 @@
 - Final CI 49089573274 PASS: Python 3.11 unit tests and frontend typecheck/production build. OpenSpec M04 tasks 6.1/6.2 checked for local synthetic G-A only. No actual Agent process, LLM call, Redis relay, protected identity or M04-V claim.
 
 - CI 49089141041 PASS: durable Agent route recovery after restart; retry claims use persisted Agent/work-type/tool binding and revalidate current role policy. OpenSpec M04 task 5.1 checked for synthetic dispatcher G-A; actual worker/model execution remains open.
+
+
+## M04 wake-up sequence and generation hardening
+- Consume non-ready task events through Inbox without enqueuing, preventing version gaps on retry transitions. Acknowledgements require the lease generation, including same-owner reclaim. Updated existing callers and added two regression tests. CI pending. Queue remains a notification mechanism, not an authorized worker; dependency wakeup, backoff timing and actual worker integration remain open.

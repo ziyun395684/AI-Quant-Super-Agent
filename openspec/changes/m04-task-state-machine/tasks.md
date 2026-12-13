@@ -31,3 +31,5 @@
 - [x] 6.1 Consume M01 task Outbox events through idempotent Inbox and persist READY/RETRY_WAIT wake-up records with lease expiry/reclaim and owner-fenced acknowledgement. Implementation: `poc/scheduler/task_wakeup.py`; tests: `tests/unit/test_m04_task_wakeup.py`. CI pending. Local SQLite consumer only; Redis relay, actual worker invocation, authorization and M04-V remain open.
 
 - [x] 6.2 Persist ACKED wake-up records; exact same-owner acknowledgement retry is idempotent, acknowledged rows are not reclaimed, and pre-existing local wake-up tables receive additive acknowledgement columns. Tests: `tests/unit/test_m04_task_wakeup.py`; CI run 49089573274 PASS. Local SQLite fixture only.
+
+- [ ] 6.3 Consume all task lifecycle versions and fence acknowledgements by lease generation; test retry event sequence and same-owner stale receipt. CI pending.

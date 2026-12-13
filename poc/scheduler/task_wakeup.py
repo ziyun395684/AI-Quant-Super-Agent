@@ -30,9 +30,11 @@ class SyntheticTaskWakeups:
             raise WakeupRejected("synthetic task event required")
         payload = event.payload
         task_id, state = payload.get("task_id"), payload.get("state")
-        if not isinstance(task_id, str) or not task_id or state not in self.READY_STATES:
-            return False
+        if not isinstance(task_id, str) or not task_id or state not in {"ready", "retry_wait", "running", "paused", "succeeded", "failed", "cancelled"}:
+            raise WakeupRejected("invalid task event payload")
         def handler(conn, accepted):
+            if state not in self.READY_STATES:
+                return
             conn.exec_driver_sql("INSERT INTO m04_task_wakeups(event_id,task_id,state,available_at) VALUES(?,?,?,?)", (accepted.event_id, task_id, state, (accepted.created_at.replace(tzinfo=UTC) if accepted.created_at.tzinfo is None else accepted.created_at.astimezone(UTC)).isoformat(timespec="microseconds")))
         with self.engine.begin() as conn:
             return OutboxStore.consume_once(conn, self.consumer, event, handler)
@@ -51,15 +53,17 @@ class SyntheticTaskWakeups:
                     claimed.append({**dict(row), "lease_owner": owner, "lease_until": until, "attempts": row["attempts"] + 1})
             return tuple(claimed)
 
-    def acknowledge(self, event_id: str, owner: str, *, now: datetime) -> bool:
+    def acknowledge(self, event_id: str, owner: str, *, now: datetime, generation: int) -> bool:
         if not isinstance(now, datetime) or now.utcoffset() is None:
             raise WakeupRejected("timezone-aware acknowledgement time required")
+        if type(generation) is not int or generation < 1:
+            raise WakeupRejected("positive lease generation required")
         timestamp = now.astimezone(UTC).isoformat(timespec="microseconds")
         with self.engine.begin() as conn:
-            row = conn.exec_driver_sql("SELECT status,acknowledged_by FROM m04_task_wakeups WHERE event_id=?", (event_id,)).first()
-            if row is not None and row[0] == "ACKED" and row[1] == owner:
+            row = conn.exec_driver_sql("SELECT status,acknowledged_by,attempts FROM m04_task_wakeups WHERE event_id=?", (event_id,)).first()
+            if row is not None and row[0] == "ACKED" and row[1] == owner and row[2] == generation:
                 return False
-            result = conn.exec_driver_sql("UPDATE m04_task_wakeups SET status='ACKED',acknowledged_by=?,acknowledged_at=?,lease_owner=NULL,lease_until=NULL WHERE event_id=? AND status='READY' AND lease_owner=? AND lease_until>?", (owner, timestamp, event_id, owner, timestamp))
+            result = conn.exec_driver_sql("UPDATE m04_task_wakeups SET status='ACKED',acknowledged_by=?,acknowledged_at=?,lease_owner=NULL,lease_until=NULL WHERE event_id=? AND status='READY' AND lease_owner=? AND attempts=? AND lease_until>?", (owner, timestamp, event_id, owner, generation, timestamp))
             if result.rowcount != 1:
                 raise WakeupRejected("wake-up lease lost or expired")
             return True
