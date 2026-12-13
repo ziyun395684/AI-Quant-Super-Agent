@@ -32,5 +32,5 @@
 
 ## 6. Guarded OHLCV execution and order lifecycle G-A/G-B slice (2026-12-13)
 
-- [ ] 6.1 Remove public unguarded replay execution API; only the guarded entry requires SafetyControl and same physical transaction. Local fixture helper remains private and is not a security boundary. Tests: `tests/unit/test_m09_ohlcv_execution.py`; CI run 49086153771 PASS.
+- [x] 6.1 Remove public unguarded replay execution API; only the guarded entry requires SafetyControl and same physical transaction. Local fixture helper remains private and is not a security boundary. Tests: `tests/unit/test_m09_ohlcv_execution.py`; CI run 49086153771 PASS.
 - [ ] 6.2 Bind persisted synthetic order lifecycle to the safety authority, immutable terminal evidence and STOP/fence behavior. Implementation: `poc/replay/simulated_order_journal.py`; tests: `tests/unit/test_m02_simulated_order_authority.py`; CI run 49086153771 PASS. This is not broker execution or production safety deployment; AT06/AT11/G7-A remain open.
