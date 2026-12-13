@@ -464,3 +464,9 @@
 - CI 49086153771: Python 3.11 unit tests PASS; frontend typecheck/build PASS. It includes correction of stale test calls after removing public unguarded `advance` API.
 - Added M02 order intent lifecycle under SafetyControl: RECORDED→MATCHED/REJECTED/CANCELLED, terminal immutability, exact retry idempotency, MATCHED SHA-256 evidence binding, reason-code validation and STOP/fence enforcement. Three focused authority tests passed in full unit suite.
 - Updated OpenSpec tasks in m02-independent-control-budget and m09-synthetic-replay-clock. These are local synthetic G-A slices, not REP-10 complete order-path proof or M02-V/M09-V. Independent identity/process, all outbound side effects and formal G7-A remain open.
+
+
+## 2026-12-13 — M02/M09 guarded order lifecycle CI verified
+- CI run 49086153771: Python 3.11 unit tests PASS; frontend typecheck/production build PASS. It verified guarded-only public replay execution and RECORDED→MATCHED/REJECTED/CANCELLED lifecycle with STOP/fence checks.
+- Follow-up run 49086348725: Python 3.11 unit tests PASS; frontend typecheck/production build PASS. Added REJECTED/CANCELLED terminal-state, exact retry, noncanonical reason and unknown status tests.
+- OpenSpec M02 task 4.1 and M09 tasks 6.1/6.2 marked complete for this synthetic G-A slice only. No OpenSpec change archived. Production protected identity, all order exits, AT11/REP-10 and M02-V/M09-V remain open.
