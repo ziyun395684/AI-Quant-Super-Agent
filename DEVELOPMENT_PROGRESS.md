@@ -530,7 +530,9 @@
 
 
 ## 2026-12-13 — M04 durable event wake-up G-A verified
-- CI 49089549258 initially failed because tests used a fixed midnight timestamp earlier than task Outbox creation time; fixtures were changed to derive claim time from the event timestamp. (Initial run ID: 49089251258.)
+- CI 49089251258 initially failed because tests used a fixed midnight timestamp earlier than task Outbox creation time; fixtures were changed to derive claim time from the event timestamp. (Initial run ID: 49089251258.)
 - Added durable task wake-up consumer over M01 Outbox/Inbox: only READY/RETRY_WAIT events enqueue; duplicate event delivery is idempotent; wake-up claims use leases with expiry/reclaim and owner-fenced acknowledgements.
 - Added durable ACKED state, same-owner idempotent acknowledgement retry, no reclaim after acknowledgement, additive schema migration for existing local tables, and claim-race fencing.
 - Final CI 49089573274 PASS: Python 3.11 unit tests and frontend typecheck/production build. OpenSpec M04 tasks 6.1/6.2 checked for local synthetic G-A only. No actual Agent process, LLM call, Redis relay, protected identity or M04-V claim.
+
+- CI 49089141041 PASS: durable Agent route recovery after restart; retry claims use persisted Agent/work-type/tool binding and revalidate current role policy. OpenSpec M04 task 5.1 checked for synthetic dispatcher G-A; actual worker/model execution remains open.
