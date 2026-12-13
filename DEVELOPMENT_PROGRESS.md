@@ -486,3 +486,9 @@
 ## 2026-12-13 — M08→M10 synthetic admission pipeline
 - Added explicit orchestration from frozen M08 submission/G1–G7-A review to M10 asset promotion. Only PASS binds exact review manifest digest and promotes; INCONCLUSIVE/REJECT never promote. Three pipeline tests added; CI pending.
 - Synthetic reviewer fixture and synthetic G7-A only; no real independent reviewer, formal qualification, approved threshold or M10-V. M08/M10 formal blockers remain.
+
+
+## 2026-12-13 — M08/M10/M11 integration batch CI verified
+- CI 49086930511 PASS: asset lifecycle event payload digest verification and projection reconstruction; dossier rejects missing/tampered history. This includes M10 dossier integrity tests and M11 outbox partial-retry/private-link tests.
+- CI 49087186624 PASS: M08 synthetic review coordinator connected to M10 asset admission pipeline. Only PASS attaches exact review manifest digest and promotes; REJECT/INCONCLUSIVE preserve candidate state. Python unit tests and frontend typecheck/production build both PASS.
+- OpenSpec M10 dossier task 4.1, M10 lifecycle integrity 6.1, M11 propagation retry/scope 5.1, and M08→M10 pipeline 5.1 recorded complete for synthetic G-A slices. Formal M08 independent review, M10 research qualification, M11 production ACL/event-bus/transitive lineage and M15 E2E remain open. No OpenSpec change archived.
