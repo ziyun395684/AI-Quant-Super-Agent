@@ -606,3 +606,7 @@
 
 ## 2026-12-13 — M10/M11 invalidation recovery
 - CI 49098836469 PASS for dossier verification and M15 delivery boundary. Added serialized pending-intent link gate, competing invalidation rejection, accurate completion count and injected outage/reopen recovery tests. CI pending; local SQLite only, no production bus or formal qualification.
+
+## 2026-12-13 — 原始需求逐项对账启动
+- 基线 a80fb5c328c749451c8f3acf4ce6f71b26788f91，CI 49099064585 PASS。提取 PRD 原始编号表 211 条至 docs/PRD-REQUIREMENT-TRACE-INDEX.md，初步责任映射；尚未逐条验收，不新增业务代码。
+- 仓库无 docs/modules/，模块全文与无编号条款仍待核查。下一轮从 M02-01/M02-A 的 SEC/BUD/AT 证据核对开始，按 B2.2 独立 READY 规则推进。
