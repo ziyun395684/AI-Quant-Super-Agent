@@ -603,3 +603,6 @@
 ## 2026-12-13 — M10 dossier verification at delivery boundary
 - CI 49098683509 PASS for prior M08/M10 code binding and review-chain retry integrity.
 - Added independent dossier verification at consumer boundary: digest, canonical JSON, expected asset identity and mandatory no-blind-raw-data/no-live-trading limitations. M15 now refuses tampered or safety-weakened dossier; tests added. CI pending. Checksums do not authenticate issuer; formal signing remains open.
+
+## 2026-12-13 — M10/M11 invalidation recovery
+- CI 49098836469 PASS for dossier verification and M15 delivery boundary. Added serialized pending-intent link gate, competing invalidation rejection, accurate completion count and injected outage/reopen recovery tests. CI pending; local SQLite only, no production bus or formal qualification.

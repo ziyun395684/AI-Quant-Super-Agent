@@ -99,3 +99,36 @@ def test_bridge_rejects_link_to_another_agents_private_memory(tmp_path):
                  confidence=.7, event_id='EVENT_PRIVATE')
     with pytest.raises(MemoryRejected):
         bridge.link('SYNTH-ASSET', 'MEMORY_02', as_of=NOW)
+
+
+def test_pending_invalidation_blocks_new_links_and_conflicting_intents(tmp_path):
+    _, _, bridge = setup(tmp_path)
+    bridge.enqueue_invalidation("SYNTH-ASSET", "SOURCE_INVALIDATED",
+                                event_id="SYNTH-INVALIDATE", at=NOW)
+    with pytest.raises(PropagationRejected, match="requested"):
+        bridge.link("SYNTH-ASSET", "MEMORY_01", as_of=NOW)
+    with pytest.raises(PropagationRejected, match="already"):
+        bridge.enqueue_invalidation("SYNTH-ASSET", "DATA_REVOKED",
+                                    event_id="SYNTH-SECOND", at=NOW)
+    assert bridge.pending() == 1
+    assert bridge.drain() == 1
+
+
+def test_reopen_after_asset_commit_before_memory_effect(tmp_path, monkeypatch):
+    assets, memories, bridge = setup(tmp_path)
+    at = NOW + timedelta(days=1)
+    bridge.enqueue_invalidation("SYNTH-ASSET", "SOURCE_INVALIDATED",
+                                event_id="SYNTH-INVALIDATE", at=at)
+    def fail(*args, **kwargs):
+        raise RuntimeError("injected memory outage")
+    with monkeypatch.context() as patch:
+        patch.setattr(memories, "invalidate", fail)
+        with pytest.raises(RuntimeError, match="outage"):
+            bridge.drain()
+    assert assets.get("SYNTH-ASSET").state == AssetState.INVALIDATED
+    assert bridge.pending() == 1
+    reopened = SyntheticInvalidationBridge(tmp_path / "cross-module.sqlite", assets, memories)
+    assert reopened.drain() == 1
+    assert reopened.pending() == 0
+    with pytest.raises(MemoryRejected):
+        memories.get("MEMORY_01", actor="A02", as_of=at)

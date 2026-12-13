@@ -65,11 +65,15 @@ class SyntheticInvalidationBridge:
         memory = self._memories.get(memory_id, actor="A02", as_of=as_of.astimezone(UTC))
         if asset.state in (AssetState.INVALIDATED, AssetState.ARCHIVED):
             raise PropagationRejected("cannot link memory to an inactive asset")
-        with closing(self._connect()) as conn, conn:
+        with closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if conn.execute("SELECT 1 FROM synthetic_invalidation_outbox WHERE asset_id=?", (asset_id,)).fetchone():
+                raise PropagationRejected("asset invalidation already requested")
             conn.execute(
                 "INSERT INTO synthetic_asset_memory_links(asset_id, memory_id) VALUES(?, ?) "
                 "ON CONFLICT(asset_id, memory_id) DO NOTHING", (asset_id, memory_id)
             )
+            conn.commit()
 
     def enqueue_invalidation(
         self, asset_id: str, reason: str, *, event_id: str, at: datetime
@@ -91,6 +95,8 @@ class SyntheticInvalidationBridge:
             if prior is not None and prior != expected:
                 raise PropagationRejected("invalidation event ID conflict")
             if prior is None:
+                if conn.execute("SELECT 1 FROM synthetic_invalidation_outbox WHERE asset_id=?", (asset_id,)).fetchone():
+                    raise PropagationRejected("asset already has an invalidation event")
                 conn.execute(
                     "INSERT INTO synthetic_invalidation_outbox(event_id, asset_id, reason, at, status) "
                     "VALUES(?, ?, ?, ?, 'PENDING')", (event_id, *expected)
@@ -138,11 +144,11 @@ class SyntheticInvalidationBridge:
                 ).hexdigest()[:24].upper(),
                 )
             with closing(self._connect()) as conn, conn:
-                conn.execute(
+                result = conn.execute(
                     "UPDATE synthetic_invalidation_outbox SET status='DONE' WHERE event_id=? AND status='PENDING'",
                     (current_event,),
                 )
-            completed += 1
+            completed += result.rowcount
         return completed
 
     def pending(self) -> int:

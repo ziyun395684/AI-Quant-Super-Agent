@@ -18,4 +18,6 @@
 
 - [ ] 3.3 Reconcile committed experiment outcomes after lost completion response, without rerunning experiments or duplicating task events; reject conflicting terminal results. CI pending. M06/M15/M16 local synthetic slice only.
 
-- [ ] 3.4 Verify dossier at delivery boundary, not merely trust exporter return fields; tamper and safety-limitation regressions added. CI pending. No signed qualification or production delivery.
+- [x] 3.4 Verify dossier at delivery boundary, not merely trust exporter return fields; tamper and safety-limitation regressions added. CI pending. No signed qualification or production delivery.
+
+- [ ] 3.5 M10→M11 recovery after partial invalidation and pending-intent link gate. CI pending.
