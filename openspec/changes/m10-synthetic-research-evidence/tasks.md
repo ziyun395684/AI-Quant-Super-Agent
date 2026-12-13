@@ -15,7 +15,7 @@
 
 ## 4. Synthetic research dossier export G-A slice (2026-12-13)
 
-- [ ] 4.1 Export deterministic redacted provenance dossier binding candidate/code digests, lifecycle events and exact M08 review manifest digest. Implementation: `poc/assets/synthetic_dossier.py`; tests: `tests/unit/test_m10_synthetic_dossier.py`; report: `docs/poc-reports/M10-SYNTHETIC-RESEARCH-DOSSIER-REPORT.md`. Mark complete only after CI success; export is not a signed formal qualification artifact.
+- [x] 4.1 Export deterministic redacted provenance dossier binding candidate/code digests, lifecycle events and exact M08 review manifest digest. Implementation: `poc/assets/synthetic_dossier.py`; tests: `tests/unit/test_m10_synthetic_dossier.py`; report: `docs/poc-reports/M10-SYNTHETIC-RESEARCH-DOSSIER-REPORT.md`. Mark complete only after CI success; export is not a signed formal qualification artifact.
 
 ## 5. M10→M11 invalidation propagation G-A slice (2026-12-13)
 
