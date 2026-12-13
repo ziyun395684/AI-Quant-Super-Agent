@@ -1,0 +1,9 @@
+# Linux amd64 candidate with the verified Alpine 3.22 package fixes.
+FROM docker.io/library/redis@sha256:e4ee3e03ce8f75471f40937a7c6b2b0e500390b6812fcdf5cb32c01295ded446
+RUN apk add --no-cache \
+    zlib=1.4-r0 \
+    busybox=1.37.0-r21 \
+    busybox-binsh=1.37.0-r21 \
+    ssl_client=1.37.0-r21 \
+    libcrypto3=3.5.10-r0 \
+    libssl3=3.5.10-r0

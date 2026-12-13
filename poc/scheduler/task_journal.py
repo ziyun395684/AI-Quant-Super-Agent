@@ -1,0 +1,154 @@
+"""Local synthetic task journal; no worker execution, authorization or relay starts here."""
+
+from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
+from enum import StrEnum
+from hashlib import sha256
+from uuid import uuid4
+
+from sqlalchemy import JSON, Column, Integer, MetaData, String, Table, insert, select, update
+from sqlalchemy.engine import Connection, Engine
+
+from poc.events.store import Event, OutboxStore
+from poc.scheduler.task_state import LeaseRef, Task, TaskState, TransitionDenied
+
+metadata = MetaData()
+_tasks = Table(
+    "aqs_synthetic_task_journal",
+    metadata,
+    Column("task_key", String(64), primary_key=True),
+    Column("revision", Integer, nullable=False),
+    Column("snapshot", JSON, nullable=False),
+)
+
+
+class Action(StrEnum):
+    CLAIM = "claim"
+    HEARTBEAT = "heartbeat"
+    CHECKPOINT = "checkpoint"
+    SUCCEED = "succeed"
+    FAIL = "fail"
+    EXPIRE = "expire"
+    PAUSE = "pause"
+    RESUME = "resume"
+    CANCEL = "cancel"
+
+
+@dataclass(frozen=True)
+class Command:
+    action: Action
+    revision: int
+    now: int
+    worker_id: str | None = None
+    lease: LeaseRef | None = None
+    digest: str | None = None
+
+    def apply(self, task: Task) -> Task:
+        fields = {"revision": self.revision, "now": self.now}
+        if not isinstance(self.action, Action):
+            raise TransitionDenied("invalid task action")
+        if self.action is Action.CLAIM and self.worker_id is not None:
+            return task.claim(self.worker_id, **fields)
+        if self.lease is not None:
+            match self.action:
+                case Action.HEARTBEAT:
+                    return task.heartbeat(self.lease, **fields)
+                case Action.CHECKPOINT if self.digest is not None:
+                    return task.write_checkpoint(self.lease, self.digest, **fields)
+                case Action.SUCCEED if self.digest is not None:
+                    return task.succeed(self.lease, self.digest, **fields)
+                case Action.FAIL:
+                    return task.fail(self.lease, **fields)
+        match self.action:
+            case Action.EXPIRE:
+                return task.expire(**fields)
+            case Action.PAUSE:
+                return task.pause(**fields)
+            case Action.RESUME:
+                return task.resume(**fields)
+            case Action.CANCEL:
+                return task.cancel(**fields)
+            case _:
+                raise TransitionDenied("missing command inputs")
+
+
+def _key(task_id: str) -> str:
+    return sha256(task_id.encode("utf-8")).hexdigest()
+
+
+class SyntheticTaskJournal:
+    """A test host owns initialization and commands. Calling this does not grant execution."""
+
+    def __init__(self, engine: Engine) -> None:
+        self._engine = engine
+
+    def initialize(self) -> None:
+        metadata.create_all(self._engine)
+        OutboxStore(self._engine).initialize()
+
+    def create(
+        self, task_id: str, *, max_attempts: int, lease_duration: int, retry_delay: int, now: int
+    ) -> Task:
+        task = Task.new(
+            task_id,
+            max_attempts=max_attempts,
+            lease_duration=lease_duration,
+            retry_delay=retry_delay,
+            now=now,
+        )
+        key = _key(task_id)
+        with self._engine.begin() as conn:
+            conn.execute(insert(_tasks).values(task_key=key, revision=0, snapshot=asdict(task)))
+            self._append(conn, key, task, "created")
+        return task
+
+    def load(self, task_id: str) -> Task:
+        with self._engine.connect() as conn:
+            return self._load(conn, _key(task_id))
+
+    def transition(self, task_id: str, command: Command) -> Task:
+        key = _key(task_id)
+        with self._engine.begin() as conn:
+            current = self._load(conn, key)
+            changed = command.apply(current)
+            write = conn.execute(
+                update(_tasks)
+                .where(_tasks.c.task_key == key, _tasks.c.revision == current.revision)
+                .values(revision=changed.revision, snapshot=asdict(changed))
+            )
+            if write.rowcount != 1:
+                raise TransitionDenied("stale task revision")
+            self._append(conn, key, changed, command.action.value)
+        return changed
+
+    @staticmethod
+    def _load(conn: Connection, key: str) -> Task:
+        row = conn.execute(select(_tasks).where(_tasks.c.task_key == key)).mappings().one_or_none()
+        if row is None:
+            raise TransitionDenied("synthetic task does not exist")
+        body = dict(row["snapshot"])
+        if row["revision"] != body["revision"] or key != _key(body["task_id"]):
+            raise TransitionDenied("inconsistent synthetic task row")
+        body["state"] = TaskState(body["state"])
+        if body["lease"] is not None:
+            body["lease"] = LeaseRef(**body["lease"])
+        return Task(**body)
+
+    @staticmethod
+    def _append(conn: Connection, key: str, task: Task, action: str) -> None:
+        OutboxStore.append(
+            conn,
+            Event(
+                event_id=uuid4().hex,
+                aggregate_id=f"synthetic-task:{key}",
+                aggregate_version=task.revision + 1,
+                event_type=f"synthetic.task.{action}",
+                payload={
+                    "task_id": task.task_id,
+                    "state": task.state.value,
+                    "revision": task.revision,
+                    "schema_version": 1,
+                },
+                created_at=datetime.now(UTC),
+            ),
+        )

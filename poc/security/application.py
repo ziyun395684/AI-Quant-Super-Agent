@@ -1,0 +1,62 @@
+"""Application boundary for safety-control operations requiring trusted identity."""
+
+from __future__ import annotations
+
+from poc.security.authz import Action, AuthorizationDenied, ServerAuthorizer
+from poc.security.control import ControlSnapshot, InvalidRecovery, SafetyControl
+from poc.security.recovery import RecoveryEvidenceProvider
+
+
+class SafetyControlApplication:
+    """Expose authenticated stop/recovery operations over the low-level store.
+
+    Deployments must expose this application service, not the underlying
+    ``SafetyControl`` mutators, and inject an authenticator backed by a protected
+    identity source. This class is an application boundary, not an HTTP server.
+    """
+
+    def __init__(
+        self,
+        control: SafetyControl,
+        authorizer: ServerAuthorizer,
+        *,
+        recovery_evidence: RecoveryEvidenceProvider | None = None,
+    ) -> None:
+        self._control = control
+        self._authorizer = authorizer
+        self._recovery_evidence = recovery_evidence
+
+    def request_emergency_stop(self, credential: str | None, *, reason: str) -> ControlSnapshot:
+        """Return STOPPING on acceptance, not proof all services have stopped."""
+        principal = self._authorizer.require(credential, Action.EMERGENCY_STOP)
+        return self._control.stop(actor=principal.subject_id, reason=reason)
+
+    def recover_global_run(
+        self, credential: str | None, *, reason: str, confirmed: bool
+    ) -> ControlSnapshot:
+        principal = self._authorizer.require(credential, Action.RECOVER_GLOBAL_RUN)
+        if confirmed is not True:
+            raise InvalidRecovery("explicit human confirmation is required")
+        if self._recovery_evidence is None:
+            raise InvalidRecovery("independent recovery evidence provider is unavailable")
+        stopped = self._control.snapshot()
+        if stopped.status != "STOPPED":
+            raise InvalidRecovery("all required services must confirm stop before recovery")
+        # External evidence collection must not hold the stop/transaction lock.
+        try:
+            proof = self._recovery_evidence(stopped.fencing_token)
+        except OSError:
+            raise InvalidRecovery("independent recovery evidence provider is unavailable") from None
+        if proof is None:
+            raise InvalidRecovery("independent recovery evidence is required")
+        # Evidence can take time; re-check the same administrator and grant before writing.
+        # This narrows the collection window, not the deployment's authorization/commit race.
+        current = self._authorizer.require(credential, Action.RECOVER_GLOBAL_RUN)
+        if current != principal:
+            raise AuthorizationDenied("recovery authorization changed while collecting evidence")
+        return self._control.recover_with_evidence(
+            actor=principal.subject_id,
+            reason=reason,
+            human_confirmed=confirmed,
+            proof=proof,
+        )

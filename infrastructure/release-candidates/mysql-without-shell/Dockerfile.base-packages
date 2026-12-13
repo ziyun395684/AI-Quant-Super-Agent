@@ -1,0 +1,19 @@
+FROM docker.io/library/mysql@sha256:d749cff259216c79bc22f77d1f1cbbe8a4673cfa22d9ad810fa4119b03e183e1 AS verified-rpms
+# Oracle Linux 9 BaseOS x86_64, ELSA-2026-111466 and ELSA-2026-109348.
+ADD --checksum=sha256:a43e19eabea6162c627920573aa0356a88443ea8228c07d65a631cac4e1346ec https://yum.oracle.com/repo/OracleLinux/OL9/baseos/latest/x86_64/getPackage/openssl-3.5.10-1.0.1.el9_9.x86_64.rpm /rpms/openssl.rpm
+ADD --checksum=sha256:697a7a06d1b884a2f945645edcc749fdde017f4464fd3c14f0a5408cccaf7f17 https://yum.oracle.com/repo/OracleLinux/OL9/baseos/latest/x86_64/getPackage/openssl-libs-3.5.10-1.0.1.el9_9.x86_64.rpm /rpms/openssl-libs.rpm
+ADD --checksum=sha256:94288bd06c95526f4ab4db902c00778dea12386fd7b0b9ec92ffd34218b247bf https://yum.oracle.com/repo/OracleLinux/OL9/baseos/latest/x86_64/getPackage/libzstd-1.5.5-1.el9_9.1.x86_64.rpm /rpms/libzstd.rpm
+ADD --checksum=sha256:b03b465e102b068b95c59be1972aad94290a84d962412bce86b4cec170a655f7 https://yum.oracle.com/repo/OracleLinux/OL9/baseos/latest/x86_64/getPackage/zstd-1.5.5-1.el9_9.1.x86_64.rpm /rpms/zstd.rpm
+
+FROM docker.io/library/mysql@sha256:d749cff259216c79bc22f77d1f1cbbe8a4673cfa22d9ad810fa4119b03e183e1
+RUN --mount=type=bind,from=verified-rpms,source=/rpms,target=/rpms,ro \
+    rpm -e --test mysql-shell \
+    && rpm -e mysql-shell \
+    && rpm -Uvh --test /rpms/*.rpm \
+    && rpm -Uvh /rpms/*.rpm \
+    && rpm -q openssl openssl-libs libzstd zstd \
+    && ! command -v mysqlsh \
+    && mysqld --version \
+    && mysql --version \
+    && mysqladmin --version \
+    && mysqldump --version

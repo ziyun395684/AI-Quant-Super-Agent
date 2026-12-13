@@ -1,0 +1,3 @@
+schema: spec-driven
+created: 2026-12-12
+goal: 在不把Redis提升为权威存储的前提下验证事件最终一致与消费幂等

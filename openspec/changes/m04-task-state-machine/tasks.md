@@ -1,0 +1,11 @@
+## 1. G-A 任务领域本地能力
+
+- [x] 1.1 实现任务状态机、版本检查、租约代次与到期、持久摘要契约、暂停/恢复/取消及有限退避；使用固定时钟测试。p311 / pytest 8.3.3：12 个单元通过，见 `artifacts/m04-task-state-machine/affected.xml`（与 M03 共跑 32 条，exit 0）。
+
+- [x] 1.2 SQLite 合成任务快照与 M01 Outbox 同事务、并发旧版本 CAS、失败回滚和重开读回；3 专项通过，`artifacts/m04-task-journal/final.xml`。
+- [x] 1.3 TASK-01/02/06：MySQL 8.4.13 隔离合成 schema 实测同版本两并发认领仅一胜、Outbox 插入失败回滚任务更新、成功检查点重开可读和三版本对账。1 项通过，见 `artifacts/m04-mysql-task-journal/first.xml`。实际 Worker 等正式场景见 2.1。
+
+## 2. G-B 补验（截止 M17-V）
+
+- [ ] 2.1 AT01/11 TASK-01/02/06/07/08/09/10、POC-08/10：正式接线 NOT_RUN；SQLite 与 MySQL 合成 CAS/Outbox/检查点机制见 1.2/1.3。责任 M04+M01/M02/M06；实际 Worker、Outbox/Inbox、业务副作用与独立 STOP/授权接线后注入多 Worker、重启、重投与断连。
+- [ ] 2.2 AT09 BUD-08/AT01、POC-08/10：NOT_RUN；责任 M04+M02/M03/M14；事件唤醒、十身份及授权、循环检查点、讨论和预算边界就绪后联验；模式切换与 LangGraph 候选单独核验，不受此状态机局部测试替代。

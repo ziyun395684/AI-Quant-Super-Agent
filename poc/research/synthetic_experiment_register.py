@@ -1,0 +1,303 @@
+"""Append-only registration of synthetic experiment intent and outcomes, not an executor."""
+
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+from contextlib import closing
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from enum import StrEnum
+from hashlib import sha256
+from pathlib import Path
+
+from poc.data.synthetic_snapshot_store import SyntheticSnapshotStore
+
+
+class RegistrationConflict(ValueError):
+    """An existing identifier cannot be reused for different content."""
+
+
+def _identifier(value: str) -> None:
+    if re.fullmatch(r"SYNTH-[A-Z0-9-]{1,48}", value) is None:
+        raise ValueError("synthetic registration ID required")
+
+
+def _digest(value: str) -> None:
+    if re.fullmatch(r"[a-f0-9]{64}", value) is None:
+        raise ValueError("SHA-256 content reference required")
+
+
+def _timestamp(value: datetime) -> datetime:
+    if not isinstance(value, datetime) or value.utcoffset() is None:
+        raise ValueError("timezone-aware registration time required")
+    return value.astimezone(UTC)
+
+
+@dataclass(frozen=True, slots=True)
+class FrozenProtocol:
+    protocol_id: str
+    frozen_at: datetime
+    hypothesis_ref: str
+    evaluation_ref: str
+    strategy_ref: str
+    parameters_ref: str
+    snapshot_ids: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        _identifier(self.protocol_id)
+        object.__setattr__(self, "frozen_at", _timestamp(self.frozen_at))
+        snapshots = tuple(sorted(self.snapshot_ids))
+        if not snapshots or len(snapshots) != len(set(snapshots)):
+            raise ValueError("a nonempty set of distinct input snapshots is required")
+        for ref in (
+            self.hypothesis_ref,
+            self.evaluation_ref,
+            self.strategy_ref,
+            self.parameters_ref,
+            *snapshots,
+        ):
+            _digest(ref)
+        object.__setattr__(self, "snapshot_ids", snapshots)
+
+    def _manifest(self) -> str:
+        return json.dumps(
+            [
+                self.hypothesis_ref,
+                self.evaluation_ref,
+                self.strategy_ref,
+                self.parameters_ref,
+                self.snapshot_ids,
+            ],
+            separators=(",", ":"),
+        )
+
+
+class OutcomeKind(StrEnum):
+    COMPLETED = "COMPLETED"
+    FAILED = "FAILED"
+    CANCELLED = "CANCELLED"
+
+
+class StopReason(StrEnum):
+    FIXTURE_ERROR = "FIXTURE_ERROR"
+    INVALID_INPUT = "INVALID_INPUT"
+    RESOURCE_LIMIT = "RESOURCE_LIMIT"
+    CANCEL_REQUESTED = "CANCEL_REQUESTED"
+
+
+@dataclass(frozen=True, slots=True)
+class AttemptOutcome:
+    finished_at: datetime
+    kind: OutcomeKind
+    detail: str
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "finished_at", _timestamp(self.finished_at))
+        kind = OutcomeKind(self.kind)
+        object.__setattr__(self, "kind", kind)
+        if kind is OutcomeKind.COMPLETED:
+            _digest(self.detail)
+        else:
+            StopReason(self.detail)
+
+
+@dataclass(frozen=True, slots=True)
+class AttemptRecord:
+    attempt_id: str
+    protocol: FrozenProtocol
+    started_at: datetime
+    outcome: AttemptOutcome | None
+
+
+class SyntheticExperimentRegister:
+    """Local SQLite ledger co-located with snapshots; no trust in external artifacts implied."""
+
+    def __init__(self, path: Path) -> None:
+        self._path = path
+        self._snapshots = SyntheticSnapshotStore(path)
+        with closing(self._connect()) as conn, conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS synthetic_protocols (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    frozen_at TEXT NOT NULL,
+                    manifest TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS synthetic_attempts (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    protocol_id TEXT NOT NULL REFERENCES synthetic_protocols(id),
+                    started_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS synthetic_attempt_protocol
+                    ON synthetic_attempts (protocol_id, started_at, id);
+                CREATE TABLE IF NOT EXISTS synthetic_attempt_outcomes (
+                    attempt_id TEXT PRIMARY KEY NOT NULL REFERENCES synthetic_attempts(id),
+                    finished_at TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    detail TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS synthetic_experiment_evidence (
+                    digest TEXT PRIMARY KEY NOT NULL,
+                    payload BLOB NOT NULL
+                );
+                """
+            )
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self._path)
+        conn.execute("PRAGMA foreign_keys = ON")
+        return conn
+
+    def freeze(self, protocol: FrozenProtocol, *, parameters: bytes | None = None) -> None:
+        for snapshot_id in protocol.snapshot_ids:
+            self._snapshots.get(snapshot_id).read(decision_time=protocol.frozen_at)
+        row = (protocol.frozen_at.isoformat(timespec="microseconds"), protocol._manifest())
+        with closing(self._connect()) as conn, conn:
+            if parameters is not None:
+                self._store_evidence(conn, protocol.parameters_ref, parameters)
+            self._append(
+                conn,
+                "INSERT INTO synthetic_protocols (id, frozen_at, manifest) VALUES (?, ?, ?) "
+                "ON CONFLICT (id) DO NOTHING",
+                "SELECT frozen_at, manifest FROM synthetic_protocols WHERE id = ?",
+                protocol.protocol_id,
+                row,
+            )
+
+    def start(self, attempt_id: str, protocol_id: str, *, started_at: datetime) -> None:
+        self.claim_start(attempt_id, protocol_id, started_at=started_at)
+
+    def claim_start(self, attempt_id: str, protocol_id: str, *, started_at: datetime) -> bool:
+        """Allow execution only for the transaction that creates the attempt."""
+        _identifier(attempt_id)
+        _identifier(protocol_id)
+        started = _timestamp(started_at)
+        with closing(self._connect()) as conn, conn:
+            protocol = self._protocol(conn, protocol_id)
+            if started < protocol.frozen_at:
+                raise ValueError("attempt precedes frozen protocol")
+            return self._append(
+                conn,
+                "INSERT INTO synthetic_attempts (id, protocol_id, started_at) VALUES (?, ?, ?) "
+                "ON CONFLICT (id) DO NOTHING",
+                "SELECT protocol_id, started_at FROM synthetic_attempts WHERE id = ?",
+                attempt_id,
+                (protocol_id, started.isoformat(timespec="microseconds")),
+            )
+
+    def finish(
+        self, attempt_id: str, outcome: AttemptOutcome, *, evidence: bytes | None = None
+    ) -> None:
+        _identifier(attempt_id)
+        with closing(self._connect()) as conn, conn:
+            row = conn.execute(
+                "SELECT started_at FROM synthetic_attempts WHERE id = ?", (attempt_id,)
+            ).fetchone()
+            if row is None:
+                raise KeyError(attempt_id)
+            if outcome.finished_at < datetime.fromisoformat(row[0]):
+                raise ValueError("outcome precedes attempt start")
+            if evidence is not None:
+                if outcome.kind is not OutcomeKind.COMPLETED:
+                    raise ValueError("result evidence requires a completed outcome")
+                self._store_evidence(conn, outcome.detail, evidence)
+            self._append(
+                conn,
+                "INSERT INTO synthetic_attempt_outcomes (attempt_id, finished_at, kind, detail) "
+                "VALUES (?, ?, ?, ?) ON CONFLICT (attempt_id) DO NOTHING",
+                "SELECT finished_at, kind, detail FROM synthetic_attempt_outcomes "
+                "WHERE attempt_id = ?",
+                attempt_id,
+                (
+                    outcome.finished_at.isoformat(timespec="microseconds"),
+                    outcome.kind.value,
+                    outcome.detail,
+                ),
+            )
+
+    def evidence(self, digest: str) -> bytes:
+        _digest(digest)
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT payload FROM synthetic_experiment_evidence WHERE digest = ?", (digest,)
+            ).fetchone()
+        if row is None:
+            raise KeyError(digest)
+        self._verify_evidence(digest, row[0])
+        return row[0]
+
+    @staticmethod
+    def _verify_evidence(digest: str, payload: bytes) -> None:
+        if (
+            type(payload) is not bytes
+            or len(payload) > 2**20
+            or sha256(payload).hexdigest() != digest
+        ):
+            raise ValueError("invalid synthetic experiment evidence")
+
+    @classmethod
+    def _store_evidence(cls, conn: sqlite3.Connection, digest: str, payload: bytes) -> None:
+        cls._verify_evidence(digest, payload)
+        cls._append(
+            conn,
+            "INSERT INTO synthetic_experiment_evidence (digest, payload) VALUES (?, ?) "
+            "ON CONFLICT (digest) DO NOTHING",
+            "SELECT payload FROM synthetic_experiment_evidence WHERE digest = ?",
+            digest,
+            (payload,),
+        )
+
+    def attempts(self, protocol_id: str) -> tuple[AttemptRecord, ...]:
+        _identifier(protocol_id)
+        with closing(self._connect()) as conn:
+            protocol = self._protocol(conn, protocol_id)
+            rows = conn.execute(
+                "SELECT a.id, a.started_at, o.finished_at, o.kind, o.detail "
+                "FROM synthetic_attempts a LEFT JOIN synthetic_attempt_outcomes o "
+                "ON o.attempt_id = a.id WHERE a.protocol_id = ? ORDER BY a.started_at, a.id",
+                (protocol_id,),
+            ).fetchall()
+        return tuple(
+            AttemptRecord(
+                attempt_id,
+                protocol,
+                datetime.fromisoformat(started),
+                AttemptOutcome(datetime.fromisoformat(finished), OutcomeKind(kind), detail)
+                if finished is not None
+                else None,
+            )
+            for attempt_id, started, finished, kind, detail in rows
+        )
+
+    @staticmethod
+    def _append(
+        conn: sqlite3.Connection,
+        insert: str,
+        select: str,
+        key: str,
+        payload: tuple[str | bytes, ...],
+    ) -> bool:
+        inserted = conn.execute(insert, (key, *payload)).rowcount == 1
+        if conn.execute(select, (key,)).fetchone() != payload:
+            raise RegistrationConflict("existing registration differs")
+        return inserted
+
+    @staticmethod
+    def _protocol(conn: sqlite3.Connection, protocol_id: str) -> FrozenProtocol:
+        row = conn.execute(
+            "SELECT frozen_at, manifest FROM synthetic_protocols WHERE id = ?", (protocol_id,)
+        ).fetchone()
+        if row is None:
+            raise KeyError(protocol_id)
+        hypothesis, evaluation, strategy, parameters, snapshots = json.loads(row[1])
+        return FrozenProtocol(
+            protocol_id,
+            datetime.fromisoformat(row[0]),
+            hypothesis,
+            evaluation,
+            strategy,
+            parameters,
+            tuple(snapshots),
+        )

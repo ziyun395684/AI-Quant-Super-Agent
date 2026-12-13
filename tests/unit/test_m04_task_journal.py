@@ -1,0 +1,91 @@
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+
+import pytest
+from sqlalchemy import create_engine, event
+
+from poc.events.store import OutboxStore
+from poc.scheduler.task_journal import Action, Command, SyntheticTaskJournal
+from poc.scheduler.task_state import TaskState, TransitionDenied
+
+
+def open_journal(path):
+    engine = create_engine(f"sqlite+pysqlite:///{path}")
+    return engine, SyntheticTaskJournal(engine)
+
+
+def seed(journal):
+    journal.initialize()
+    journal.create("fixed-task", max_attempts=2, lease_duration=5, retry_delay=3, now=10)
+
+
+def test_durable_reopen_preserves_lease_checkpoint_and_event_versions(tmp_path):
+    path = tmp_path / "task.sqlite"
+    engine, journal = open_journal(path)
+    seed(journal)
+    running = journal.transition("fixed-task", Command(Action.CLAIM, 0, 10, worker_id="worker"))
+    saved = journal.transition(
+        "fixed-task", Command(Action.CHECKPOINT, 1, 11, lease=running.lease, digest="a" * 64)
+    )
+    engine.dispose()
+    engine, reopened = open_journal(path)
+    assert reopened.load("fixed-task") == saved
+    with pytest.raises(TransitionDenied, match="stale"):
+        reopened.transition(
+            "fixed-task", Command(Action.CHECKPOINT, 1, 11, lease=running.lease, digest="a" * 64)
+        )
+    expired = reopened.transition("fixed-task", Command(Action.EXPIRE, 2, 15))
+    assert (expired.state, expired.checkpoint) == (TaskState.RETRY_WAIT, "a" * 64)
+    events = OutboxStore(engine).authoritative_events()
+    assert sorted(item["aggregate_version"] for item in events) == [1, 2, 3, 4]
+    assert {tuple(sorted(item["payload"])) for item in events} == {
+        ("revision", "schema_version", "state", "task_id")
+    }
+    engine.dispose()
+
+
+def test_outbox_failure_rolls_back_task_write(tmp_path):
+    engine, journal = open_journal(tmp_path / "atomic.sqlite")
+    seed(journal)
+    prior = journal.load("fixed-task")
+
+    def fail_outbox(conn, cursor, statement, params, context, executemany):
+        if statement.startswith("INSERT INTO aqs_outbox_events "):
+            raise RuntimeError("synthetic outbox failure")
+
+    event.listen(engine, "before_cursor_execute", fail_outbox)
+    try:
+        with pytest.raises(RuntimeError, match="outbox failure"):
+            journal.transition("fixed-task", Command(Action.CLAIM, 0, 10, worker_id="worker"))
+    finally:
+        event.remove(engine, "before_cursor_execute", fail_outbox)
+    assert journal.load("fixed-task") == prior
+    assert len(OutboxStore(engine).authoritative_events()) == 1
+    engine.dispose()
+
+
+def test_two_readers_on_same_revision_cannot_both_claim(tmp_path):
+    engine, journal = open_journal(tmp_path / "race.sqlite")
+    seed(journal)
+    both_read = Barrier(2, timeout=5)
+
+    def align_reads(conn, cursor, statement, params, context, executemany):
+        if statement.startswith("SELECT aqs_synthetic_task_journal."):
+            both_read.wait()
+
+    def claim(worker):
+        try:
+            return journal.transition("fixed-task", Command(Action.CLAIM, 0, 10, worker_id=worker))
+        except TransitionDenied as exc:
+            assert str(exc) == "stale task revision"
+            return None
+
+    event.listen(engine, "after_cursor_execute", align_reads)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as threads:
+            winners = [task for task in threads.map(claim, ("worker-a", "worker-b")) if task]
+    finally:
+        event.remove(engine, "after_cursor_execute", align_reads)
+    assert len(winners) == 1 and journal.load("fixed-task") == winners[0]
+    assert len(OutboxStore(engine).authoritative_events()) == 2
+    engine.dispose()

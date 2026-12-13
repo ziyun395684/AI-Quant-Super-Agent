@@ -1,0 +1,283 @@
+# 开发进度（B2执行检查点）
+
+## M00 工程接管 — PASS（2026-12-12，Asia/Shanghai）
+- Git安全基线：根提交 `d775b34`；此前全工作区未提交文件已检查，未清理/覆盖。秘密目录 `.secrets/` 和 `.env` 均受忽略；提交前针对本地三份秘密值对暂存文本做匹配扫描，未发现泄漏。既有证据文件存在112条空白符诊断，作为未修改的基线报告保留，不阻断接管。
+- 凭证轮换：本项目MySQL root、应用及受限测试身份已原子轮换；三项新值经本地MySQL连接验证。值未输出/入Git；保留项目数据卷。无其他容器或卷被操作。
+- 环境：`conda run -n p311 python --version` → Python 3.11.17。该环境已有 SQLAlchemy 2.1.9、PyMySQL 2.2.8、pytest 8.3.3、redis-py 6.4.0；未修改共享环境。项目 `pyproject.toml`/`uv.lock` 尚未声明现存运行依赖，列为M01工程化任务。
+- OpenSpec：项目局部声明固定 `@fission-ai/openspec` 2.4.0（`.tools/openspec/package-lock.json`），没有全局安装；本次检查未发现`.tools/openspec/node_modules`，本次CLI验证改用npm临时执行固定2.4.0版本；已初始化 `spec-driven`/Chinese/Codex，保留AGENTS.md及现有规则。CLI `doctor`退出0、`schema validate spec-driven`退出0。当前无已验证能力spec，未预填。
+- 验证：`conda run -n p311 python -m pytest tests/unit tests/test_s0_environment.py -q` → 退出0，3 passed（0.04s）；`conda run -n p311 python -m pytest --collect-only -q` → 退出0，16 collected（0.43s）；`docker compose -p aqs-poc -f infrastructure/compose.poc.yaml config --quiet` → 退出0。原有MySQL S1-01报告已核对，不重复842.66秒全套测试；报告限定DB13为单记录隔离恢复，不扩大解释。
+- 提交：`d775b34` 安全初始基线；接管文档更新待独立提交。
+
+## M01 关系库与事件总线 — PASS（限定本地PoC；2026-12-12）
+- 依据：父目录`docs/S1 数据库及事件总线技术验证任务.md`第5节DB01–14、EVT01–16及`docs/modules/resources.md`；既有S1-01报告复用DB01–12/14证据，不重跑842.66秒回归。
+- DB13：`conda run -n p311 python -m pytest tests/integration/test_db13_backup_restore.py -q -s` → exit 0，1 passed。对`aqs_poc_test`全部14表做逻辑dump、恢复到随机隔离schema并核对表/列结构及逐表行数；产物元数据在忽略目录`artifacts/db13/`，不是实例级灾备。
+- 最新全回归：`conda run -n p311 python -m pytest tests/unit tests/integration/test_db13_backup_restore.py tests/integration/test_mysql_redis_events.py tests/integration/test_redis_noeviction.py -q` → exit 0，18 passed in 72.74s。真实MySQL/专属Redis集成包含回滚、1000事件全量对账及重建、pending接管、Redis停复、发布DLQ、坏envelope隔离、4消费者400事件并发、MySQL自动修复聚合版本缺口、relay进程terminate后租约接管。独立32MiB Redis容器验证noeviction；未对持久服务施压。
+- EVT01–16矩阵已按实测更新：EVT03为单次relay进程故障注入；EVT10为单聚合缺口恢复；EVT14为隔离容器压力验证；EVT16为固定1000条批次权威Outbox/Stream/Inbox/副作用100%计数对账。以上均不代表生产SLO/全业务域规模。详细范围见`docs/poc-reports/M01-REDIS-OUTBOX-REPORT.md`及`ACCEPTANCE_CRITERIA.md`。
+- 环境/配置：`docker compose -p aqs-poc -f infrastructure/compose.poc.yaml config --quiet` → exit 0；本地OpenSpec变更验证待提交前复核。数据库/Redis为本项目专属健康服务；Redis命名卷保留。未改共享p311。
+- OpenSpec change `complete-database-event-foundation`实施任务已实测完成；同步durable-event-delivery主spec并校验后归档。
+- 风险边界：B02完整SBOM/CVE/许可证审查继续OPEN，仅阻断生产使用；本地合成PoC继续。B04/B05仍OPEN，后续按READY依赖开发。无真实AI/授权市场数据/真实订单/正式资格结论。
+- 下一项：M02独立控制与预算，依赖M01已满足；实施前逐条读取安全控制完整规格及父目录原文，先做确定性控制服务/预算原子性薄切片。
+
+## 阻塞与验收边界
+- B03本项目测试密码泄露风险：RESOLVED（凭证已轮换并验证）。
+- B06 OpenSpec：RESOLVED（项目本地CLI完成初始化及校验）。
+- B01限定PoC测试库整库恢复RESOLVED；全实例/正式灾备非M01范围。B02完整CVE/许可证审查仍OPEN；B04/B05仍OPEN。无真实AI、授权市场数据、真实订单或正式资格的验收结论。
+
+
+## B2.1 Skills增强包整合 — PASS（2026-12-12，Asia/Shanghai）
+- 保护现有成果：基线`master` / `5b08784`；M00、M01状态和既有报告保留。整合前工作树已有AGENTS.md修改、12个项目Skill目录、B2.1文档、M02 OpenSpec变更和验证脚本，均未覆盖、删除、重置、清理或提交；未操作数据库、Docker容器或数据卷。
+- Skills：`.agents/skills/`中的12个B2.1项目Skills均有唯一匹配name、描述及`SKILL.md`；另外保留7个OpenSpec官方生成Skills（共19个目录）。修正验证器将B2.1清单与官方生成Skills区分，`conda run -n p311 python scripts/validate_skills.py` → exit 0，12/12项目Skills通过。
+- 规则与OpenSpec：AGENTS.md B2.1条款确认是流程约定，不赋予权限；Skills明确保留服务端/执行环境强制控制、零实盘、数据授权、费用审批、测试真实性等边界。M02计划留在`openspec/changes/`，现有M01已验证能力留在`openspec/specs/`；官方CLI 2.4.0严格验证M02 change通过。未发现与当前硬约束或OpenSpec分层规则冲突。
+- Codex技能可发现性：项目目录结构、SKILL.md frontmatter及19项唯一名称均已验证；本次任务实际遵循python-quality、test-engineering、git-workflow和openspec-workflow工作流。Codex没有提供自动触发遥测，故自动触发准确率及其余场景的端到端调用记为PARTIAL/NOT_RUN，不虚报全套触发通过。
+- 本次检查：`conda run -n p311 python -m pytest tests/unit tests/test_s0_environment.py -q` → exit 0，9 passed in 0.59s；`conda run -n p311 python -m pytest --collect-only -q` → exit 0，33 collected in 0.66s；不是M01全量集成回归。`git diff --check` → exit 0。既有M01全回归仅引用历史报告（18 passed），没有重复执行。
+- OpenSpec：固定包声明/锁文件为2.4.0；截至2026-12-12检查npm官方registry `latest` 为2.4.0。当前无项目本地node_modules，使用`npm exec --yes --package=@fission-ai/openspec@2.4.0 -- openspec validate m02-independent-control-budget --strict --no-interactive` → exit 0；`openspec --version`→2.4.0。没有全局安装。
+- 当前边界：M02预算/独立控制任务仍未实现；OpenSpec change仅计划且验证有效，不代表M02验收通过。下一会话从M02开始，按父目录安全规格及项目`security-audit`、`architecture-guard`、`test-engineering`技能实施薄切片；不重复已完成M00/M01，除非必要回归。
+- 详细整合和逐项验证见`docs/B2.1-INTEGRATION-REPORT.md`。
+
+
+## M02 独立控制与预算 — 进行中检查点（2026-12-12）
+- 已确认权威需求：`docs/DECISIONS.md` D01–D10；`docs/modules/resources.md` V1.1 第2节、13–14节；`docs/modules/safety.md` 第2–3节。将预算层级冲突修正为全局月度、全局日度、项目、任务；Agent费用统计/调用限额是辅助控制，不能替代四级预算。OpenSpec严格校验通过。
+- 已交付窄切片：`poc/security/control.py`新增fail-closed持久化控制状态、STOP/显式人工确认恢复、单调fencing token、actor/reason审计记录；危险副作用的fence检查要求在调用者同一活动事务中进行。新安装默认为STOPPED。实现不提供身份认证/授权、真正独立进程/本地接管通路或防篡改审计，也不证明MySQL并发锁语义；这些仍未验收。
+- 单测证据：`conda run --no-capture-output -n p311 python -m pytest tests/unit/test_safety_control.py -q` → exit 0，4 passed（SQLite；文件重开模拟进程重启）。回归：`conda run --no-capture-output -n p311 python -m pytest tests/unit tests/test_s0_environment.py -q` → exit 0，13 passed。收集：`conda run --no-capture-output -n p311 python -m pytest --collect-only -q` → exit 0，37 collected；收集不连接MySQL。`npm exec --yes --package=@fission-ai/openspec@2.4.0 -- openspec validate m02-independent-control-budget --strict --no-interactive` → exit 0。`git diff --check` → exit 0。
+- 测试过程透明记录：最初回归中新增重启测试遇到默认pytest临时目录访问拒绝，故改用项目`.pytest_cache`内唯一随机SQLite文件并在测试finally仅删除该测试文件；期间捕获到未初始化表的SQLAlchemy错误，已修复为fail-closed `SafetyControlUnavailable`，最终上述回归全通过。并行启动conda命令曾导致conda临时文件占用；改为顺序执行。Ruff未安装于共享p311（`python -m ruff`退出1），未安装/改动共享依赖，静态格式检查NOT_RUN。
+- MySQL证据边界：只读检查显示 `aqs-poc-mysql` 与 `aqs-poc-redis` 当前running/healthy；MySQL运行时映射为`127.0.0.1:13306`。该状态不证明凭证认证、测试fixture DDL/清理范围或可用性。本轮未测试连接、未运行任何MySQL/Redis集成测试，未启动/重启/修改容器、网络、凭证、数据库或卷；M02的MySQL原子性及停止/副作用并发序列化仍为NOT_RUN。须先单独审阅精确测试fixture及其隔离/回滚边界，再执行对应集成验收；不将环境探测失败登记为产品阻塞。
+- M02其余未完成：四级预算服务/未知费用保护；MySQL预算并发、控制fencing竞态；安全服务独立部署、权限/审批绑定、沙箱和AT09/11/12完整验收。不得因此标记M02-V通过或归档变更。当前OpenSpec任务2.1仅指SQLite确定性实现及单测已完成；2.2仍需MySQL证据。下一项优先实现SQLite可验证的预算账本切片，沿用四级正确层级；随后在充分审阅fixture清理边界后补MySQL集成证据。
+
+
+### M02 预算账本SQLite切片 — 进行中（2026-12-12）
+- 新增`poc/budget/ledger.py`：全局月度、全局日度、项目、任务显式账户；账户未配置或额度不足拒绝；规范请求摘要幂等；四级统一事务预留/结算；UNKNOWN保留原预留；整数最小货币单位；每级台账写入。未设置默认额度，不调用模型/供应商，不处理真实费用。
+- 测试：`conda run --no-capture-output -n p311 python -m pytest tests/unit/test_budget_ledger.py -q` → exit 0，4 passed（SQLite）；与安全切片合跑`...pytest tests/unit/test_budget_ledger.py tests/unit/test_safety_control.py -q` → exit 0，8 passed。尚未执行MySQL多线程并发、唯一键竞态、deadlock/fault injection，也未验证MySQL事务语义，故OpenSpec 1.2保持未完成。
+- OpenSpec任务1.1/2.1/3.1标记为已完成的仅是各自定义的本地薄切片/文档检查；任务1.2/2.2未完成。M02-V仍未通过。
+
+
+### M02复核续跑检查点（2026-12-12）
+- 复查当前Git工作树：保留AGENTS/进度/主任务文档修改、12个Skills及B2.1材料、M02 OpenSpec和本地实现；未暂存、提交、删除或覆盖任何已有修改。
+- 本轮补强预算UNKNOWN/结算幂等审计断言：重复标记UNKNOWN不重复写台账，重复同额结算不重复写SETTLE记录；四个层级各恰好一条对应台账记录。
+- 实测：`conda run --no-capture-output -n p311 python -m pytest tests/unit/test_budget_ledger.py tests/unit/test_safety_control.py -q` → exit 0，8 passed；`conda run --no-capture-output -n p311 python -m pytest tests/unit tests/test_s0_environment.py -q` → exit 0，17 passed；当前收集`conda run --no-capture-output -n p311 python -m pytest --collect-only -q` → exit 0，41 collected；`python scripts/validate_skills.py` → exit 0，项目Skills 12/12；OpenSpec 2.4.0严格验证、Compose config及`git diff --check` → exit 0。报告此前13 passed/37 collected为旧快照，以上为本轮复核后的结果。
+- fixture边界复核确认现有MySQL integration fixture会持久创建/写入`aqs_poc_test`及用户/表，teardown不删除这些对象；未连接、未运行集成测试或更改任何数据库/容器/卷。MySQL原子预算、UNKNOWN恢复、控制fencing串行化仍为NOT_RUN，M02-V仍未验收，OpenSpec不归档。
+- 下一步：在不触及MySQL前继续审查M02安全需求与本地实现缺口；任何真实MySQL验收必须先获得明确、可证明的隔离/清理边界，保持现有卷和数据完整。
+
+
+#### M02账本原子故障注入复核（2026-12-12，更新状态）
+- 新增SQLite单测，在写入UNKNOWN台账时注入一次失败，验证交易回滚后四级余额及RESERVE日志完整保留，再重试能成功进入UNKNOWN；这是本地事务机制证据，不替代MySQL原子性验收。
+- 最新测试：M02专项`conda run --no-capture-output -n p311 python -m pytest tests/unit/test_budget_ledger.py tests/unit/test_safety_control.py -q` exit 0，9 passed；回归`conda run --no-capture-output -n p311 python -m pytest tests/unit tests/test_s0_environment.py -q` exit 0，18 passed；收集exit 0，42 collected。OpenSpec严格验证、Compose静态配置、Skills验证12/12和`git diff --check`均exit 0。此处结果覆盖同日稍早的8/17/41快照。
+- 仍未运行MySQL/Redis测试；其fixture数据持久化边界未改变，因此未连接任何服务、不触及数据库/卷。M02-V未通过。
+
+
+### M02四级预算账本MySQL验收切片（2026-12-12）
+- 新增`tests/integration/test_mysql_budget_ledger.py`，直接针对`poc.budget.ledger.BudgetLedger`，没有复用旧测试辅助账本。预算测试仅向既有独立PoC库`aqs_poc_test`增加新表及UUID前缀合成行，不DROP/清空数据库、表或卷；现有通用fixture会幂等创建schema/表并执行项目测试用户GRANT，teardown只释放连接。数次失败尝试也留下各自唯一测试记录，未清理。无凭证输出。
+- 实际服务证据：`aqs-poc-mysql`/Redis此前只读状态running/healthy，端口仅MySQL `127.0.0.1:13306`；主机可用内存检查约1.20GiB，MySQL容器45.41%（1.172GiB/1.2GiB限制），Redis 2.16%（256MiB限制）。未启停/重建容器。受限并发4 workers，无压力测试。
+- 实测MySQL `8.4.13`，隔离级别`REPEATABLE-READ`，`innodb_lock_wait_timeout=50s`；SQLAlchemy `2.1.9`、PyMySQL `1.2.4`、pytest `8.3.3`（p311）。命令`conda run --no-capture-output -n p311 python -m pytest tests/integration/test_mysql_budget_ledger.py -q` → exit 0，2 passed / 45.57s：10轮×100请求、每轮9900分限额精确产生99笔×100分预留、1笔拒绝，四级无超支；同键幂等/内容冲突；UNKNOWN状态额度保留；确认结算；在同一事务已写入一条UNKNOWN台账后注入客户端异常，验证事务回滚、余额和台账无部分提交后重试成功。
+- 开发中曾有两次负面测试结果：首轮事件注入条件未匹配，未触发故障；调整为SQLAlchemy结构化`before_execute`后又发现导入模块/表命名混淆；修正后专项测试单独通过及全文件再次通过。另一次版本探测因`tests`非Python package而失败，改为向`sys.path`加入`tests/integration`加载受保护fixture后成功；无密码打印。
+- SQLite专项9 passed；单元/环境回归18 passed；完整收集44项；OpenSpec严格验证、Compose静态配置及`git diff --check`均exit 0。OpenSpec任务1.2标记完成，仅代表预算账本MySQL切片验收。
+- 尚未测MySQL STOP/fencing与副作用竞态，也没有模型供应商UNKNOWN对账集成或安全权限/审批、沙箱、独立部署负面验收。M02-V仍未通过，不归档。
+
+
+### M02安全fencing MySQL竞态验收切片（2026-12-12）
+- 新增`tests/integration/test_mysql_safety_control.py`，通过MySQL 8.4.13真实行锁检验STOP与危险副作用事务串行化：运行中事务先拿fence锁，STOP并发等待；事务完成后STOP提交；STOP返回后旧token的副作用操作抛`OperationBlocked`且无记录。命令`conda run --no-capture-output -n p311 python -m pytest tests/integration/test_mysql_safety_control.py -q` → exit 0，1 passed（1.20s）。
+- 使用单独新增的`aqs_safety_effects`合成测试表与随机ID；控制状态/审计及测试行保留，无DROP/清理。此测试验证同一MySQL控制表上的事务锁语义，不验证独立控制进程、本地人工接管界面、身份认证授权、审批绑定、防篡改审计或主机/沙箱隔离。
+- OpenSpec任务2.2现标记完成（受限范围说明见任务）；与1.2预算MySQL测试一同完成模块切片。M02-01的其余安全需求及M02-V AT09/11/12总体验收仍未完成，未归档变更。
+
+
+### M02安全审计链续跑检查点（2026-12-12）
+- 按`python-quality`与`test-engineering`工作流检查新增安全控制。Ruff 0.17.7此前发现5个目标文件中18项诊断（15项自动修复，余项包含循环闭包变量未绑定及嵌套with）；已修复并绑定并发请求轮次/预算scope。命令对5个目标文件执行`ruff check`及`ruff format --check`均exit 0；`git diff --check` exit 0。
+- 审查发现MySQL默认`DATETIME`秒精度可能使微秒级审计哈希在写入回读后不一致。控制审计写入现在先规范为UTC无时区秒精度再计算哈希和写入。另修复初始化时链表被整体清空后可能错误地按“首次迁移”静默重建的问题：仅当审计链表首次创建时允许回填旧审计；既有链表为空但历史审计存在则拒绝初始化。SQLite负向回归验证该拒绝，同时证明链损坏时紧急STOP仍可记录。该本地代码改动尚无MySQL验收，未宣称防数据库管理员篡改。
+- 实测`conda run --no-capture-output -n p311 python -m pytest tests/unit/test_safety_control.py tests/unit/test_budget_ledger.py -q` → exit 0，12 passed；全单元/环境回归最新实际`conda run --no-capture-output -n p311 python -m pytest tests/unit tests/test_s0_environment.py -q` → exit 0，21 passed；收集命令`conda run --no-capture-output -n p311 python -m pytest --collect-only -q` → exit 0，48 collected（含27项集成测试，收集不连接服务）。新增单测验证首次审计链迁移保留既有审计精度、规范新记录时间精度。Skills脚本实际`python scripts/validate_skills.py` → exit 0，12/12。OpenSpec CLI实际版本2.4.0，`list`显示本变更在新增待验收任务前为Complete；`validate m02-independent-control-budget --strict --no-interactive` exit 0。任务2.3现列为未完成，避免把新代码标成已验收。
+- 本轮资源检查主机可用内存初始1.42GiB，之后回归测试时降至0.64GiB，均低于AGENTS规定的2GiB重任务门槛；MySQL容器最新约553.4MiB/1.172GiB（46.11%），Redis约5.09MiB/256MiB（1.99%），二者保持running/healthy。为遵守资源约束，本轮未重复运行MySQL集成，也未启停容器、清理数据库/卷；MySQL审计哈希链兼容测试状态为NOT_RUN（原因：资源门槛），待可用内存达到2GiB再执行`tests/integration/test_mysql_safety_control.py`验证审计链MySQL时间精度；预算账本MySQL切片此前已通过，本轮不重复。测试库中先前生成的数据/表全部保留。
+- 当前M02仍有独立控制进程/本地人工接管入口、可信身份与授权、审批证据绑定、高风险身份复核、沙箱/盲测隔离、外部费用对账及AT09/11/12系统验收未交付；未归档OpenSpec，不宣称M02-V或V1.0通过。下一安全任务是在满足资源门槛后验证MySQL审计链读回/回填，再基于权威SAFE规格设计服务端身份与紧停接管切片。
+
+### M02身份授权薄切片检查点（2026-12-12）
+- 按`security-audit`、`architecture-guard`、`test-engineering`和`python-quality`流程，根据父目录SAFE规格第9节创建OpenSpec变更`m02-control-plane-identity`（proposal/design/spec/tasks）。CLI固定版本`@fission-ai/openspec@2.4.0`实际验证严格通过；任务1.1/1.2机制实现及1.4报告任务已记录（当时状态）；后续应用服务机制任务1.3已完成，但HTTP API及真实身份源仍未接入；变更未归档。
+- 新增`poc/security/authz.py`、`tests/unit/test_authz.py`。身份仅来自宿主注入的可信认证器；不接收请求自报角色/操作者。策略默认拒绝，并按SAFE第9.1矩阵收紧专业Agent到申请类权限；因尚无资源级授权不授予任务暂停。明确真实订单、盲测原始数据、删除审计证据、解除审计否决对所有层级均拒绝。
+- 最新命令`conda run --no-capture-output -n p311 python -m pytest tests/unit -q` → exit 0，24 passed。Ruff 0.17.7通过`poc/security/authz.py`及`tests/unit/test_authz.py`的check/format；OpenSpec CLI 2.4.0 `validate m02-control-plane-identity --strict --no-interactive` exit 0。证据报告：`docs/poc-reports/M02-IDENTITY-AUTHZ-REPORT.md`。专项测试为合成认证映射机制证明，不证明真实身份源安全。
+- 主机余量此前1.34GiB，低于≥2GiB门槛；未运行MySQL集成/压力测试，未操作容器、数据库、数据卷。M02审计链MySQL兼容验证继续NOT_RUN；M02身份API接线、生命周期/强认证方案、审批绑定、独立控制及沙箱/盲测验收未完成。M02-V、V1.0均未通过。
+- 下一执行项：待资源允许重跑既有`tests/integration/test_mysql_safety_control.py`最新审计链精度验收；并行推进M02受保护身份源/API接线需求，不宣称本轮纯策略切片已形成认证边界。
+
+### M02安全控制应用服务身份接线续跑（2026-12-12）
+- 在可信角色策略之上新增`poc/security/application.py`，对外应用服务只接受opaque credential；紧停、恢复均先认证/授权；STOP审计actor由已认证主体派生，调用方actor/role不能覆盖。总指挥只允许保护性STOP，不允许恢复；恢复要求人工管理员及显式确认。低层`SafetyControl`仍为内部基础设施接口，HTTP路由/部署隔离需后续接入确保不直连。
+- 新增`tests/unit/test_safety_control_authz.py`并扩展OpenSpec `server-authz`场景，任务1.3标记完成（限应用服务机制范围）。最终`conda run --no-capture-output -n p311 python -m pytest tests/unit -q` → exit 0，27 passed；Ruff 0.17.7四个目标文件check/format通过；OpenSpec 2.4.0 strict validate exit 0；`git diff --check` exit 0。详见M02身份授权报告。
+- 主机可用内存降至约1.13GiB，MySQL审计链回归仍不运行；没有容器或数据库操作。OpenSpec change未归档；真实身份源、MFA/轮换/撤销、HTTP控制面、本地接管、部署强制入口、独立安全服务及完整AT验收仍未完成。
+
+### M02审批内容绑定与执行状态分离续跑检查点（2026-12-12）
+- 已读取SAFE规范审批绑定相关条款并按`openspec-workflow`、`architecture-guard`、`security-audit`、`python-quality`、`test-engineering`流程新增`m02-bound-approval-execution` proposal/design/spec/tasks。OpenSpec固定CLI `@fission-ai/openspec@2.4.0`严格验证exit 0；任务1.1–1.4标记完成（机制切片范围），未归档。
+- 新增`poc/security/approval.py`、`tests/unit/test_bound_approval.py`，扩展`poc/security/authz.py`申请动作权限。覆盖精确绑定与变更拒绝、审批证据、server-side decision auth、到期拒绝并持久标记、可信宿主执行开始/结果证明、重复或不匹配执行状态拒绝。此为SQLite持久化机制，非HTTP入口、身份源、执行器或防篡改审计边界；报告`docs/poc-reports/M02-BOUND-APPROVAL-REPORT.md`。
+- 最终验证：`conda run --no-capture-output -n p311 python -m pytest tests/unit -q` exit 0，31 passed；本地Ruff 0.17.7对三个目标文件`check`/`format --check`通过；`git diff --check` exit 0；`conda run --no-capture-output -n p311 python scripts/validate_skills.py` exit 0，12/12；OpenSpec strict validate exit 0。修复过程中的初始测试/lint失败已纠正并由最终绿测覆盖。
+- 最新主机FreePhysicalMemory约0.95GiB，低于重型MySQL任务门槛。M02审计链MySQL读回精度及新审批账本MySQL schema/并发集成均NOT_RUN；没有运行集成/压力测试，没有操作Docker、数据库或数据卷。V1.0与M02-V均未通过。
+- 下一执行点：主机可用内存达到2GiB后，先运行既有`tests/integration/test_mysql_safety_control.py`完成已实现审计链MySQL精度检查；随后为审批账本增加专属隔离MySQL集成测试。资源限制期间可继续处理不依赖该集成前置的M02独立接管/安全契约工作，但身份源与高风险复核方案未定项必须登记为阻塞，不可虚构认证能力。
+
+### M02安全控制与审批账本MySQL实测续跑（2026-12-12；更新此前NOT_RUN状态）
+- 内存恢复至2GiB以上后，读取`docker-operations` Skill、核对专属`aqs-poc-mysql`/`aqs-poc-redis`资源及测试代码的数据写入范围；MySQL为8.4.13、内存使用约46%，仅对既有PoC测试schema写入随机合成记录，未删除/清空数据库或卷，也未操作其他项目容器。
+- `conda run --no-capture-output -n p311 python -m pytest tests/integration/test_mysql_safety_control.py -q` exit 0，1 passed。覆盖MySQL审计链写入回读验证与STOP/fencing事务竞态。此前审计链相关MySQL状态由NOT_RUN更新为该范围PASS；清空审计链后初始化拒绝场景仍NOT_RUN，因不可在共享既有测试schema删除链数据。OpenSpec 2.3保持未完成。
+- 新增`tests/integration/test_mysql_bound_approval.py`，`conda run --no-capture-output -n p311 python -m pytest tests/integration/test_mysql_bound_approval.py -q` exit 0，1 passed；MySQL 8.4.13实际验证绑定偏差拒绝、并发执行启动单赢家、可信执行证据及审批/执行状态分离。测试插入记录为合成和随机唯一，无清理操作。细节已更新至`docs/poc-reports/M02-BOUND-APPROVAL-REPORT.md`及OpenSpec任务。
+- 运行中主机可用内存曾达2.63GiB，单测/集成完成后不追加压力任务；之后重新遵守实时资源阈值。以上集成不证明独立进程/服务部署、真实身份源、执行器真实性、统一防篡改审计或M02-V。M02-V和V1.0保持未通过。
+- 下一任务：继续M02独立人工接管及全模块安全控制契约的薄切片；任何涉及高风险二次身份复核仍以B07未决身份政策为依赖，不绕过。MySQL审计链清空重建拒绝需先设计隔离且保留现有数据的测试方案。
+
+### M02审计链MySQL fail-closed初始化续跑检查点（2026-12-12）
+- 按`test-engineering`、`docker-operations`流程先复核Git状态及资源：工作树已有修改/未跟踪Skills、报告、OpenSpec和实现全部保留；可用内存约2.12GiB，未进行重负载，也未操作其他项目资源。
+- 实际运行`conda run --no-capture-output -n p311 python -m pytest tests/integration/test_mysql_audit_chain_initialization.py -q -s` → exit 0，1 passed in 0.65s，MySQL 8.4.13。隔离schema `aqs_audit_integrity_42bf7417b734` 中保留一条合成审计记录、空审计链，实测初始化拒绝且原记录不变。schema及数据有意保留；没有DROP、清理、容器/卷操作。
+- 据此更新`openspec/changes/m02-independent-control-budget/tasks.md` 2.3的限定子场景为完成，并在`docs/poc-reports/M02-SAFETY-SLICE-REPORT.md`补充准确命令、结果、环境、范围及证据。该PASS仅涵盖链丢失时fail-closed机制，非数据库管理员防篡改或系统级安全验收；M02-V/V1.0仍未通过。
+- 下一步：检查剩余M02 READY且不依赖真实身份源/B07政策的安全机制任务；继续小切片实现和真实测试。身份源、MFA、高风险复核等未决项不得假定解决。文档更新后待复跑OpenSpec三项strict validate、目标Ruff及`git diff --check`。
+- 后续复核完成：`conda run --no-capture-output -n p311 python -m pytest tests/unit -q` → exit 0，31 passed；隔离MySQL审计链初始化集成重跑 → exit 0，1 passed。Ruff 0.17.7使用项目`.tools/uv/cache`中已存在的本地可执行文件（未安装/修改p311）对4个目标文件执行`check`及`format --check`均通过；`openspec validate` 2.4.0对`m02-independent-control-budget`、`m02-control-plane-identity`、`m02-bound-approval-execution`均`--strict`有效；`git diff --check` exit 0（仅提示既有CRLF转换警告）。
+
+### M02逐服务紧停确认检查点（2026-12-12）
+- `m02-stop-confirmation` 限定切片：新库/显式旧库迁移进STOPPING；紧停立即关闭新副作用，MySQL锁定当前读防止旧快照绕过；清单及本轮回执必须完整精确匹配，只有全部确认才STOPPED。缺清单/回执、旧轮次、连接失效、AUTOCOMMIT均不放行；数据与Docker卷保留。
+- `tests/unit` 与两份MySQL专项最终回归51 passed（47单元、4实际MySQL 8.4.13），exit 0；失败复现、修复和最终证据见`docs/poc-reports/M02-STOP-CONFIRMATION-REPORT.md`。已核对B2.1适用工作流，未重做M00/M01。
+- M02-V / V1.0仍未通过。SAFE-UI-52下一步：验证独立恢复检查与当前停止轮次、有效期、人工确认分离；真实检查提供方与受保护身份仍不得用合成测试替代。独立服务/沙箱和完整安全验收保持待办。
+
+### M02独立恢复证据门禁检查点（2026-12-12）
+- `m02-recovery-evidence`：应用层人工恢复默认拒绝无独立证据；从受信宿主端口读取SAFE-UI-52八项，验证完整、通过、时间和当前停止围栏，在权威事务复核并与恢复原子写审计摘要。读取期间新STOP、证据错误及审计写失败皆不开放。
+- 最终回归70 passed（65单元、5真实MySQL 8.4.13），exit 0；证据、复现命令和边界见`docs/poc-reports/M02-RECOVERY-EVIDENCE-REPORT.md`。合成提供方不是真实检查来源；独立部署、B07、恢复分阶段、沙箱、AT09/11/12完整验收均未通过。
+- 下一执行点：验证独立的沙箱隔离/资源限制候选，不使用本地Bridge降低隔离要求；后续在身份和真实检查源前置具备后验证逐步恢复及模拟订单保护。M02-V保持未通过；不跨过依赖宣布M03/V1.0完成。
+
+### M02 / POC-22 容器沙箱首个实机探针（2026-12-12）
+- `infrastructure/sandbox-probe/run.ps1`：通过具有固定基线的实际Docker运行与错误tmpfs限值负对照（基线exit 0、对照预期exit 1，外层exit 0）。实测隔离网络、非root/caps/seccomp、只读根和tmpfs，以及cgroup限值下发；不运行未知代码、不挂载项目和密钥、不删除容器/卷。证据 `docs/poc-reports/M02-SANDBOX-PROBE-REPORT.md`。
+- 后续：为执行器设计授权输入/输出及停机接口；在资源门槛允许运行有硬上限的CPU/内存/PID/墙钟负向矩阵，验证数据库与秘密不可达。SAFETY/POC-22与AT12均保持PARTIAL；B07继续OPEN。
+- 最新B2.1 `conda run --no-capture-output -n p311 python scripts/validate_skills.py` exit 0，12/12，另发现7个OpenSpec Skills。开发证据已更新，不重做M00/M01。独立证据校验器及单测本地提交 `a5096d5`；探针及报告本地提交 `7a88338`。停机/恢复应用接线和整体验收文档仍保留于混合工作树，未一并提交或推送。
+
+### M02 / POC-22 资源限制实机矩阵（2026-12-12）
+- `infrastructure/sandbox-probe/resources/run.ps1` 最终 exit 0、5/5：CPU 限流计数 +4、32 MiB OOM 退出137、第7个进程创建拒绝、宿主在2,260 ms发出终止且2,587 ms确认退出、正常对照466 ms未被误杀。前一次因可用内存跌破2 GiB按规程中止，未放宽门槛。
+- `docs/poc-reports/M02-SANDBOX-RESOURCE-ENFORCEMENT-REPORT.md` 汇总实机版本、命令、容器证据、失败和修正。OpenSpec `m02-sandbox-resource-enforcement` 只覆盖固定合成验收工具；SEC-06–09局部通过不替代AT12或M02-V。无数据库、卷或既有业务改动。
+- 下一执行点：实现任务授权绑定的只读输入／独立输出白名单及停机契约，先合成验证；正式沙箱入口、数据库/秘密可达专门对照、独立恢复来源与B07仍未验收。
+
+### M02 / POC-22 任务工件边界检查点（2026-12-12）
+- 资源矩阵、证据报告和独立 OpenSpec 本地提交 `d0fafcd`，不含既有用户修改，未推送。
+- 继续实现 `poc/security/sandbox_artifacts.py`：只校验可信清单中的任务/执行/围栏、逻辑输入输出槽、输入长度与摘要及输出配额。23专项、88全单元（均 exit 0），Ruff及OpenSpec严格校验通过，证据 `docs/poc-reports/M02-SANDBOX-ARTIFACT-BOUNDARY-REPORT.md`。
+- `m02-sandbox-artifact-boundary` 首项已实测，真实暂存/挂载和独立停机/写出口封锁未测试。下一执行点是固定夹具宿主暂存，验证限量读、拒绝非普通文件、只读输入和独立输出；不开放候选代码入口，不将传入围栏匹配视为独立授权。
+- 工件契约、单测、证据报告和对应OpenSpec独立本地提交 `aeb4b8c`（未推送）；M02进度与验收矩阵保留在原有混合工作树。
+
+### M02 / 固定夹具及独立控制续跑（2026-12-12）
+- 完成固定合成输入/输出的实机宿主暂存、退出后限量读取与类型/链接拒绝；新增仅固定镜像/脚本的 Docker 探针。容器只读输入及隔离输出尚未实跑：两次门禁分别 467,072/1,471,856 KiB，低于 2 GiB，退出码 2，未启动容器。
+- 本地独立控制进程实际强制终止固定 worker、确认退出后回执；在 SQLite 权威事务内对已完成的合成工件检查围栏再发布，实测失联默认拒绝、并发顺序及恢复后旧围栏拒绝。最终回归 105 passed，exit 0，证据见 `docs/poc-reports/M02-FIXED-FIXTURE-CONTROL-REPORT.md`。本轮未操作现有数据库或 Docker 卷。
+- OpenSpec `m02-sandbox-artifact-boundary` 2.1a/2.2a 已过限定实测，2.1b/2.2b 保持未完成。内存恢复后先跑固定挂载实测，再联验同一容器的强制停止/写出口封锁以及独立安全服务。M02-V / V1.0 未通过；保持不可信代码入口关闭，不重做 M00/M01。
+- 宿主适配器、固定 Docker 探针及宿主测试作为独立提交 `02670c8` 保存（未推送）。依赖现有未跟踪 `poc/security/control.py` 的跨进程验收、OpenSpec 更新及混合进度文件保留在工作树，未并入该提交。Ruff、B2.1 Skills 12/12 与 OpenSpec strict 校验通过。
+- 后续实际进展：内存恢复，修复 Docker `local` 日志压缩与单文件上限冲突后，固定只读挂载实跑 exit 0（Docker 29.6.2，仅读取获授权输入，两种写入内核拒绝，实际输出校验和兄弟哨兵均通过）。OpenSpec 2.1b 通过。没有将之前两轮预检作为实际运行结果。
+- 已继续实现 `scripts/m02_sandbox_fixture_stop_probe.py` 将固定 Docker `hold` 夹具与专属 SQLite 权威围栏联测；前置资源随后波动，两次退出 2（2,083,944/1,816,048 KiB），未启动 STOP 夹具。2.2b 保持未完成；下次先验证容器强制停止/写出口封锁，再验证受保护部署。无入口开放、数据库清理或卷删除。
+
+### M02 / STOP 回执加固与同容器实机续跑（2026-12-12）
+- 强制停机证据绑定 Docker 容器 ID、SIGKILL/`wait` 和退出状态；探针不把 OOM、错容器或超时当停妥。故障回归使用真实 SQLite 读回 STOPPING/PENDING 与零发布行（Docker 回复模拟），最终 135 条单元测试通过。只读核对真实保留的 SIGKILL/OOM 容器状态：退出码同为 137，只有前者通过回执谓词，不重做资源 PoC。
+- 联验实机已创建固定容器并核对挂载，但临启动前内存跌至 2,014,156 KiB（门槛 2,097,152 KiB），exit 2，未启动，未验收 STOP/写出口。证据见 `docs/poc-reports/M02-FIXED-FIXTURE-CONTROL-REPORT.md`；独立回执谓词和单测提交 `0f526b2`，探针接线/流程测试依赖混合工作树，未将其及既有改动一并提交。
+- 下一执行点：内存稳定满足门槛后运行固定 STOP 探针，继续受保护的控制服务/发布端验收；不以单元、历史容器状态或 Created 容器替代。M02-V、V1.0 未通过，继续关闭不可信代码入口。
+
+### M02 固定容器 STOP 实机及模拟订单台账（2026-12-12）
+- 受信宿主注入的 SQLite 合成意图台账校验同事务围栏、精确幂等和默认拒绝；实际持久读回 STOPPING/STOPPED、恢复旧围栏与订单/STOP 串行。14 项专项、149 项全单元均 exit 0，`docs/poc-reports/M02-SIMULATED-ORDER-BOUNDARY-REPORT.md`。独立代码/输入单测/证据提交 `eb596b3`；与既有未跟踪控制实现联测的测试保留在工作树。OpenSpec 本地 2/3；受保护正式回放未验收。
+- 内存回升后实机运行同一固定夹具，最后启动前 2,735,972 KiB，Docker 29.6.2。STOPPING 等待当前容器、SIGKILL 后 578 ms 同 ID 确认 137 非 OOM、有效输出三条停机/旧围栏路径 SQLite 零发布，exit 0。证据 `artifacts/m02-sandbox-fixture/docker-stop-resume-20261212-183556.log` 及固定夹具报告。OpenSpec 2.2b 已通过；2.2c 受保护部署失联/并发仍未验；B08 本次固定联验解除，不取消后续启动门槛。
+- 下一 M02 验收点：B07 受保护控制身份/恢复边界确认后，验证独立部署中失联时写出口默认拒绝，以及真实人工恢复和全部正式回放订单路径。继续关闭不可信执行入口；M02-V / V1.0 不勾选。
+
+### M12 只读控制台（2026-12-12）
+- 依据 M12 只依赖 M00，交付独立 React/TS/Vite 壳和候选同源 HTTP/WS 接线；未接入中心显示未接入，无合成数字冒充业务。锁文件重装、生产构建、Edge 9 项真实浏览器合成 E2E 和 OpenSpec strict exit 0，覆盖多分辨率、状态、重连补拉去重与撤销清除；见 `docs/poc-reports/M12-READONLY-CONSOLE-REPORT.md`。局部本地提交 `952b1e4`，未推送。
+- M12-02 已实现；M12-01/M12-V 部分完成。下一执行点为真实受授权的只读快照/事件接线及复验，不把固定夹具当业务服务。M13 的业务验收与其他依赖不能跳过。
+
+### M02 精确资源授权（2026-12-12）
+- `SyntheticProgressReader` 可信宿主只读适配器：角色门控后只读取对当前匹配主体、凭证引用、项目有效的进度。实测跨项目、过期、读前撤销、凭证引用变化、服务/SQLite 不可用均无披露；17 专项 / 166 全单元 exit 0，OpenSpec strict 与 Ruff 通过。证据 `docs/poc-reports/M02-SCOPED-PROGRESS-ACCESS-REPORT.md`，局部提交 `d850165`；角色联测使用现有混合工作树，未暂存既有身份代码。
+- `m02-scoped-progress-access` 本地 2/3。B07 仍 OPEN，不部署权限/资源接口，不开放不可信执行入口。下一步在受保护部署验证真实身份生命周期、授权审计和独立控制失联／并发写出口；现有固定夹具不重复运行。
+
+### M12 重连补读／撤权回归（2026-12-12）
+- 区分 WebSocket 握手和成功同步：补读未完成保留过期提示，权限撤销立即清空指标并忽略挂起的响应。`npm run build`、Edge 11 项 E2E、OpenSpec strict 均 exit 0，证据 `artifacts/m12-refresh-guard/`，本地提交 `ab73850`。仍缺真实授权快照/事件服务，不勾 M12-01/M12-V、AT10。
+
+### M02 离线费用差异复核（2026-12-12）
+- 新增合成账单 SQLite 只读复核 CLI；18 专项、184 全单元，以及现有账本烟测通过。UNKNOWN 预留对照 0 分合成账单仍需复核，四级各保留 200 分且账本文件未变。证据见 `docs/poc-reports/M02-OFFLINE-COST-REVIEW-REPORT.md`，OpenSpec `m02-offline-cost-review` 2/3。
+- AT09 仍 PARTIAL，真实账单来源与成本归因未验。受保护部署仍依赖 B07；测得空闲物理内存 1,656,280 KiB，未为下一沙箱对照启动容器。先检查仅依赖 M00 的 M12 可独立交付项；保持不可信执行入口关闭，M02-V / V1.0 未通过。
+
+### M12 临时快照错误有限补读（2026-12-12）
+- 已连接通道的 502/503/504 最多额外补读两次；永久故障不保留旧指标、403 拒绝后不再请求。生产构建、14 项真实 Edge + 回环合成 HTTP/WS 通过，证据见 `docs/poc-reports/M12-READONLY-CONSOLE-REPORT.md`；M12 本地 4/5，正式快照/事件授权仍未验。
+- 下次可执行点：到达内存门槛时优先继续固定沙箱的数据库／秘密不可达对照（仅合成、只读，不复跑已通过的 STOP/I/O）；受保护部署 2.2c、真实人工恢复和完整正式订单路径须等 B07。M03 等依赖 M02 的里程碑不提前启动。
+- 收尾复核：OpenSpec `validate --all --strict` 12/12、项目 Skills 验证器 12/12，均 exit 0。M12 后空闲物理内存回升（2,190,884–2,383,700 KiB），项目 MySQL／Redis 分别为 47.03%／1.98%；仅检查未启动新容器，执行下一固定对照前仍需重过门槛。
+
+### M02 固定合成资源隔离与 M12 独立进展（2026-12-12）
+- M02 新增固定探针。排除 Docker 29 挂载参数、日志配置和 Redis 就绪差异后，资源回升时正负对照最终 exit 0：双哨兵正侧可读、负侧缺失且无 Docker socket，正侧 PONG、负侧精确 `Network unreachable`、末尾 PONG、宿主文件不变；三个完整 ID 均退出、非 OOM。日志 `artifacts/m02-sandbox-canary-isolation/run-exact-refusal-20261212-200441.log`，详见合成隔离报告。18 专项、202 全单元、Ruff、OpenSpec strict 13/13 均通过；保留独立容器、网络和卷数据。
+- M12 新增在同一连接有界追平落后通知修订号的投影。两个 Edge 场景在修复前均复现，修复后生产构建及完整 E2E 16/16（回环合成 HTTP/WS）通过。持续落后不显示旧数据；已有回退/撤权保护通过回归。证据 `artifacts/m12-revision-catchup/`，M12-V 未验。
+- 下一安全执行点：B07 身份与凭证生命周期及人工强认证边界确认后做受保护部署 2.2c 的失联/并发写出口、真实人工恢复、正式模拟订单路径及真实盲测/密钥隔离验证。M12 的真实快照/事件接入也不得绕过服务端授权；M03 等依赖 M02 的正式工作仍不开启。AT09/11/12 保持 PARTIAL，M02-V 和 V1.0 未通过，不可信执行入口继续关闭。
+
+
+## 2026-12-12 M02-V / V1.0 专项诊断检查点
+
+- 已复核 AT09/11/12、POC-20/21/22、REP-10 及 M17-V 全部 AT；已通过的固定夹具、资源限制、独立本地控制与订单意图均引用原始证据，不重跑。M02-V/M17-V 不勾选；不可信执行保持关闭。
+- 发现并修复实际缺口：预算预留收到 MySQL 1213 时原先直接失败。现在只在已退出原事务、连接未失效时用同请求最多重试两次，不自动重试 1205 或连接失效。新专项修前 exit 1（1 failed），最终 exit 0（5 passed）；只证明注入/四级无残留机制，真实 InnoDB 争用 NOT_RUN。证据 `artifacts/m02-acceptance-diagnosis/`，见 `docs/poc-reports/M02-ACCEPTANCE-DIAGNOSIS.md`。
+- 下一条独立验收：新建合成 schema，针对真实 1213 做一次有界事务死锁与四级对账专项；内存门槛不满足时不启动重任务，转向无外部依赖的循环暂停/检查点。正式 2.2c、分阶段人工恢复和 REP-10 仍待 B07 与实际业务接线；不降低验收条件。
+
+## B2.2 接管及独立开发检查点（2026-12-12，Asia/Shanghai）
+- 此检查点覆盖历史条目中“等待 M02-V 后启动后续开发”的调度表述；旧证据与正式运行限制不变。M02、AT09/11/12 仍 PARTIAL；逐项补验见 `BLOCKERS.md` 的 B2.2 索引及相应 OpenSpec，最终截止 M17-V。
+- M03-01 G-A 局部交付：固定进程内模型网关、L0–L4 限定路由、权限范围、默认零预算、价格版本与四项合成计量、有界缓存、未知不回退/不结算。`openspec/changes/m03-offline-model-gateway/` 1.1/1.2 完成，四级持久认领/真实账单/外发、Mock 服务与 LiteLLM 候选未验。无供应商 SDK 或传输入口。
+- M02 SAFE-UI-52 窗口缺陷：授权凭证在等待独立恢复证明期间若被撤销、降权或换主体，历史实现仍会恢复。新增负测修前 3 failed（exit 1），修后受影响的授权/恢复 29 passed（exit 0）；没有恢复审计或状态变动。第二次校验仍不代表正式身份与事务提交原子化。现有未跟踪应用/测试承载修复，保留为工作树变更，不把既有用户代码混入新提交。
+- M04-01 G-A 局部交付：纯任务状态机，修订/代次栅栏、检查点、恰在到期时拒绝、暂停/恢复/取消和有限退避。实际 MySQL、Outbox、执行器及安全权威未接；`openspec/changes/m04-task-state-machine/` 持续开放。
+- 复查证据（既有 p311 Python 3.11.17 / pytest 8.3.3 / SQLAlchemy 2.1.9）：`python -m pytest -q tests/unit/test_m03_offline_gateway.py tests/unit/test_m04_task_state.py --junitxml=artifacts/m04-task-state-machine/affected.xml` exit 0（32：M03 20、M04 12）。M02 `python -m pytest -q tests/unit/test_safety_control_authz.py tests/unit/test_authz.py tests/unit/test_recovery_evidence.py --junitxml=artifacts/m02-recovery-reauth/affected.xml` exit 0（29）；修前 `-k rechecks_same` 的 JUnit/日志同目录 `before.*`。只运行新增或受影响测试。
+- 下一 READY：M04 任务状态持久化事务 CAS 与合成 Outbox 接线，或 M05 合成 PIT/快照；M02 真实 InnoDB 1213 专项等待资源门槛再次满足。真实 API、真实费用、敏感数据、正式订单和未验收危险权限保持关闭。
+
+### 同轮补验：M02 真实 InnoDB 预算死锁
+- `python -m pytest -q -s --tb=short tests/integration/test_m02_mysql_real_deadlock.py -o junit_family=xunit1 --junitxml=artifacts/m02-mysql-real-deadlock/verified-final.xml` exit 0，1 passed。MySQL 8.4.13、PyMySQL 1.2.4；首次 ledger 已写一笔后与另一事务发生真正的死锁（原生 1213 一次），同键重试四级总共持久四笔、仅一个预留，每级 125 分预留/0 已花，重复请求返回同一记录。专属合成 schema `aqs_control_dda6d4a5515c` 保留；未改容器配置及卷。
+- 初次夹具主键自增与 0 冲突（1062/exit 1，`run.*`），随后复核捕获底层及包装异常重复（exit 1，`final.*`）；固定主键和仅收录原生 DBAPI 结果后通过，最后去除断言的 SQLAlchemy 弃用用法并做受影响回归。临运行 2,523,496 KiB 可用；没有重跑历史压力批次。正式取消、进程崩溃、结算和 M02-V 不关闭。
+
+### 同轮续跑：M04 合成事务日志与本地提交
+- 第一版纯规则与 M03 离线网关分别本地提交 `fc99599` / `e0525ef`，未推送。随后实际实现 SQLite 合成任务快照与 M01 Outbox 的同事务 CAS；两连接同修订抢占只能一胜，注入 Outbox 故障快照回滚，关闭重开读回租约和检查点，未启动 relay 或执行器。
+- `python -m pytest -q --tb=short tests/unit/test_m04_task_journal.py --basetemp=artifacts/m04-task-journal/pytest-8b3f2f93cd80453082feb065bc41d509 --junitxml=artifacts/m04-task-journal/final.xml` exit 0，3 passed。默认宿主 pytest 临时目录不可访问，第一次 3 setup errors/exit 1（`targeted.*`），改独立项目证据目录，不改共享权限。
+- 下一 READY：M04 隔离 MySQL 任务 CAS/Outbox 定向联验（资源达标），或 M05 合成 PIT/快照。正式任务执行者、独立 STOP、消息重投副作用和 M04-V 尚未验，M17-V 保持未通过。
+
+### 续跑：M05 合成时点数据（2026-12-12，Asia/Shanghai）
+- M04 MySQL 任务专项 NOT_RUN：可用物理内存复查 1,094,684 / 1,531,216 KiB，未达 2 GiB；未增容器负载。恢复条件不变。
+- 本地提交 `3e6744e`：M05-01 局部 G-A，合成精确键 PIT（迟发、修订与隔离）及 SQLite 内容寻址快照；专项 11 passed，Ruff 与 OpenSpec 校验通过。证据 `docs/poc-reports/M05-SYNTHETIC-PIT-REPORT.md`，正式 AT03/M05-V 开放项见对应 OpenSpec；无真实源或交易。
+- 下一 READY：M06 固定合成预注册/实验台账，验证冻结输入、失败保留及 M05 快照引用，不接执行器。
+
+### 续跑：M06 预注册和实验台账
+- 本地提交 `45ff817`：M06-01 局部 G-A，接入本地 M05 快照验证，登记冻结协议、逐次尝试和不可变终态；专项 6 passed，Ruff/OpenSpec 通过。证据 `docs/poc-reports/M06-SYNTHETIC-REGISTER-REPORT.md`，正式 AT02/AT12/M06-V 补验见变更 tasks。
+- 下一 READY：M07 固定合成逐步 PIT、金标准现金/费用/权益对账；双引擎及正式规则不由本地切片替代。
+
+### 续跑检查点：M07 本地会计基准、M02 恢复证据修复
+- 本地提交 `5a663b6`：M07-01/02 局部 G-A。逐步读取 M05 独立时点快照，禁止迟到信号倒填；固定合成下一收盘代理的现金、费用与权益手算对账。专项 7 passed、Ruff/OpenSpec 通过，证据 `docs/poc-reports/M07-SYNTHETIC-ACCOUNTING-REPORT.md`。不是正式撮合或双引擎，AT04/M07-V 开放。
+- 本地提交 `91658a6`：M02 SAFE-UI-52 UTC 边界错误。p311 Python 3.11.17 / pytest 8.3.3：`python -m pytest -q --tb=short tests/unit/test_recovery_evidence.py -k unrepresentable_utc --junitxml=artifacts/m02-recovery-timestamp/before.xml` 修前 exit 1（2 failed，UTC 转换溢出）。修后 `python -m pytest -q --tb=short tests/unit/test_recovery_evidence.py tests/unit/test_safety_control_authz.py --junitxml=artifacts/m02-recovery-timestamp/affected.xml` exit 0（26 passed）。Ruff 0.17.7 最终 `ruff check`/`ruff format --check` 同两项文件 exit 0，OpenSpec 2.4.0 校验 `m02-recovery-evidence` exit 0。仅拒绝无效证据，不改变授权/有效期；M02 保持 PARTIAL，分阶段恢复和部署联验仍开。
+- M05 最终 JUnit 对应 `--basetemp=artifacts/m05-synthetic-pit-snapshots/pytest-b9115d7b-07be-4543-b773-925087c8875e`。
+- 下一 READY：实现 M05→M06→M07 固定合成业务接线（冻结快照清单/参数、计算前登记、成功或失败证据持久化），不执行用户或 Agent 代码。M04 MySQL 专项须复查物理可用内存（本轮最后 1,654,968 KiB，低于 2 GiB）；满足既有门槛再补跑。不开放真实模型、费用、真实数据、盲测或订单权限；M17-V 尚未通过。
+
+## B2.2 启用后续跑检查点（2026-12-12，Asia/Shanghai）
+
+- M03 局部 G-A，提交 `5d439ac`。独立固定 Mock 子进程实测响应、发出前取消、发出后取消和到期回收，24 项受影响测试通过。运行边界选择无监听端口的标准输出，合成预算替身记录预留。LiteLLM 1.113.3 已核对公开元数据，隔离运行对照仍待验，见 `docs/poc-reports/M03-PROCESS-FIXTURE-REPORT.md` 和 OpenSpec 2.1b/2.2/2.3。
+- M02 保持 PARTIAL。AT11/12 内部审计读回现核对当前停止状态要求的链尾，修复同时缺失 `STOP_COMPLETE` 与链项时仍通过的问题。p311 Python 3.11.17 / pytest 8.3.3：`python -m pytest -q --tb=short tests/unit/test_safety_control.py -k valid_prefix --junitxml=artifacts/m02-audit-tail/before.xml` 退出 1，1 failed。修后 `python -m pytest -q --tb=short tests/unit/test_safety_control.py tests/unit/test_safety_control_authz.py tests/unit/test_recovery_evidence.py --junitxml=artifacts/m02-audit-tail/affected-final.xml` 退出 0，50 passed。Ruff 0.17.7 检查与格式、OpenSpec 2.4.0 严格验证通过。修复位于原有未跟踪控制实现和测试中，保留在工作树，未将用户既有内容混入提交。MySQL 受影响定向验收与正式独立部署仍开放。
+- M05→M06→M07 合成研究闭环，提交 `a704e52`。计算前持久化有序快照、参数和唯一认领，终态证据同事务写入。实测重开金标准权益、PIT 拒绝留档、并发重投唯一认领及写入故障回滚。p311 执行 `python -m pytest -q --tb=short tests/unit/test_m06_m07_close_experiment.py tests/unit/test_m06_synthetic_experiment_register.py tests/unit/test_m07_synthetic_close_accounting.py --basetemp=artifacts/m06-m07-close-experiment/pytest-b3bb3313 --junitxml=artifacts/m06-m07-close-experiment/final.xml`，退出 0，17 passed。首次试跑的 basetemp 父目录缺失，退出 1（17 个 setup errors，`affected.xml`）；改为已存在的本地证据父目录。Ruff/OpenSpec strict 通过，正式 AT02/04/12 继续由 OpenSpec 追踪。
+- M04 TASK-01/02/06：`python -m pytest --collect-only -q tests/integration/test_mysql_task_journal.py` 收集 1 项，退出 0。两次可用物理内存分别为 2,050,812 / 2,017,488 KiB，均低于 2 GiB，未执行 MySQL，未改容器或卷。OpenSpec 1.3 登记为 NOT_RUN，恢复条件与正式接线按任务追踪。
+- M08 AUD-06 / AUD-UI-029 局部 G-A，提交 `c41476f`。合成台账覆盖同谱系的区间重叠、相接边界、重开与异载荷竞争。`python -m pytest -q --tb=short tests/unit/test_m08_synthetic_blind_exposure.py --basetemp=artifacts/m08-synthetic-blind-exposure/pytest-310db12e --junitxml=artifacts/m08-synthetic-blind-exposure/targeted.xml`，退出 0，4 passed。Ruff/OpenSpec strict 通过，正式补验和触发见 `m08-synthetic-blind-exposure` 2.1/2.2。
+- 下一 READY：M08 固定合成冻结提交摘要与版本不符拒绝（POC-18 AUD-04），随后 M09 虚拟时钟与合成重投去重（REP-01/02），或在内存满足且专属 MySQL 健康时补验 M04 1.3 和 M02 审计尾部受影响用例。M17-V 尚未通过。B05、B07 仍开放，真实模型、真实费用、敏感数据、盲测执行与危险权限保持关闭。
+
+## B2.2 续跑：MySQL 合成复验、冻结提交和回放时钟（2026-12-12，Asia/Shanghai）
+
+- M04 1.3 G-A，提交 `1e06e7a`。项目 MySQL 健康、仅监听 `127.0.0.1:13306`、容器内存占用 47.14%，运行前主机可用物理内存 2,174,748 KiB。p311 / pytest 8.3.3 `python -m pytest -q -s --tb=short tests/integration/test_mysql_task_journal.py --junitxml=artifacts/m04-mysql-task-journal/first.xml`，退出 0，MySQL 8.4.13 实测 1 passed，保留独立合成 schema。两个并发认领仅一个提交、Outbox 故障回滚、重开读回和版本对账通过，正式 Worker/独立 STOP/业务效果仍见 2.1。
+- M02 SAFE-UI-52 与 AT11/12。MySQL 初次链尾回归 1 passed，但关联恢复因 `DATETIME` 秒级舍入误拒同秒有效证据，合计退出 1（`artifacts/m02-audit-tail/mysql.xml`）。在 `STOP_COMPLETE` 哈希链项绑定微秒 UTC，旧 MySQL 记录按可能停机时点上界校验，无 schema 改动。`python -m pytest -q -s --tb=short tests/integration/test_mysql_recovery_evidence.py --junitxml=artifacts/m02-audit-tail/mysql-final.xml`，退出 0，MySQL 8.4.13 的 2 项通过，实测截尾拒绝、停机前 1 微秒拒绝、同秒有效证据及审计事务回滚。`python -m pytest -q --tb=short tests/unit/test_safety_control.py tests/unit/test_safety_control_authz.py tests/unit/test_recovery_evidence.py --junitxml=artifacts/m02-audit-tail/precision-sqlite.xml`，退出 0，50 passed。M02 继续 PARTIAL，修复和测试保存在原有未跟踪文件中。
+- M08 AUD-04 局部 G-A，提交 `e8674eb`。SQLite 按提交号和候选版本冻结代码、参数、依赖、协议的摘要。重开及精确重投通过，任一工件不符、未知提交与同号竞争均按契约处理。`python -m pytest -q --tb=short tests/unit/test_m08_synthetic_audit_submission.py --basetemp=artifacts/m08-synthetic-audit-submission/pytest-22bfaa31 --junitxml=artifacts/m08-synthetic-audit-submission/targeted.xml`，退出 0，7 passed。正式冻结工件与独立执行器联动仍见 2.2。
+- M09 REP-01/02 局部 G-A，提交 `65477b2`。冻结 M05 合成快照顺序，持久化虚拟时钟，复开后精确重投不推进，竞争只允许一次推进。`python -m pytest -q --tb=short tests/unit/test_m09_synthetic_replay_clock.py --basetemp=artifacts/m09-synthetic-replay-clock/pytest-edfda07e --junitxml=artifacts/m09-synthetic-replay-clock/targeted.xml`，退出 0，4 passed。时钟游标进入账本的原子接线、撮合与正式 AT06 在 OpenSpec 继续追踪。
+- 本轮各变更 Ruff 0.17.7 检查及格式最终通过，OpenSpec 2.4.0 strict 验证通过。下一 READY：按 M10-01 建立同一候选冻结版本的证据准入核对，明确否决/缺证/失效拒绝，再推进 M11 知识失效与回退。真实模型、真实费用、敏感数据、盲测执行及危险运行权限仍关闭，M17-V 尚未通过。
+
+## B2.2 续跑：研究证据与知识失效（2026-12-12，Asia/Shanghai）
+
+- M10 D03 / AT07 局部 G-A，提交 `dc13d20`。按同一冻结版本核对 G1–G6、G7-A 与独立 R，任何否决、缺证、重复、时点错误或证据替换均拒绝。R 绑定有时间和工件引用的规范摘要，预检不生成资格。p311 / pytest 8.3.3：`python -m pytest -q --tb=short tests/unit/test_m10_synthetic_admission.py --junitxml=artifacts/m10-synthetic-research-evidence/targeted.xml`，退出 0，18 passed。
+- M11 MEM-UI-26/27 / AT08 局部 G-A，提交 `1ca5648`。SQLite 冻结已存在且当时可用的依赖；单查询沿全部上游复核失效，列出可见的下游影响并保留历史。`python -m pytest -q --tb=short tests/unit/test_m11_synthetic_knowledge_lineage.py --basetemp=artifacts/m11-synthetic-knowledge-lineage/pytest-20db4838 --junitxml=artifacts/m11-synthetic-knowledge-lineage/targeted.xml`，退出 0，4 passed，涵盖传递失效、缺失/未来依赖、重投与并发重绑。
+- 两组 Ruff 0.17.7 检查/格式及 OpenSpec 2.4.0 strict 通过。正式独立 R、证据包、受保护检索与业务失效传播仍分别由两个变更的任务 2 跟踪。下一 READY：M11-02 受信合成变更分类及逐版本回退机制，从 L3 不得自动激活开始，随后推进 M14 固定命令的主线接线。M02 仍 PARTIAL，正式 M17-V 未通过，敏感数据、真实模型、真实费用和危险操作入口保持关闭。
+
+## B2.2 续跑：能力版本切换与群聊指令草稿（2026-12-12，Asia/Shanghai）
+
+- M11-02 POC-23 / AT08 局部 G-A，提交 `b088cdf`。从合成冻结清单差异分级，核心或权限变化优先归 L3 且本地拒绝。L2 需要独立测试引用，预检绑定候选与当前修订；SQLite 串行切换并追加已激活版本的回退历史。p311 / pytest 8.3.3：`python -m pytest -q --tb=short tests/unit/test_m11_synthetic_evolution.py --basetemp=artifacts/m11-synthetic-evolution/pytest-e6558bec --junitxml=artifacts/m11-synthetic-evolution/targeted.xml`，退出 0，5 passed。真实工件提取、审核身份、部署及回退待正式接线。
+- M14 CHAT-UI-18/19 / AT10 局部 G-A，提交 `4f7847a`。固定中文单目标暂停命令在宿主范围检查后读取 SQLite M04 当前任务并复核可暂停状态。草稿携带当前修订，M04 快照和 Outbox 均无写入。`python -m pytest -q --tb=short tests/unit/test_m14_synthetic_control_preview.py --basetemp=artifacts/m14-synthetic-control-preview/pytest-c4dc141a --junitxml=artifacts/m14-synthetic-control-preview/targeted.xml`，退出 0，8 passed。正式复合命令、权限确认、独立执行和回执待验。
+- 两组 Ruff 0.17.7 检查/格式和 OpenSpec 2.4.0 strict 通过。下一 READY：M15-02 将既有 M04、M05–M07、M08–M10 合成机制贯通到可追溯的固定测试主线，覆盖失败、否决及零资产。正式 M15-V、M17-V 仍须真实输入、受保护权限和全验收；M02 继续 PARTIAL，危险入口保持关闭。
+
+## B2.2 续跑：M15 固定合成研究交接（2026-12-12，Asia/Shanghai）
+
+- M15-02 / POC-24 局部 G-A，提交 `6af7549`。M04 单次任务从 M06/M07 持久终态交接，重开后可用原租约及修订写回，陈旧重投不增加 Outbox。成功实验、审计冻结候选、同序 M05 回放计划与 G3/G7-A/R 精确对照。资金限制触发的实验失败留档；否决、无 R、证据或快照损坏、引用或顺序不符均阻断预检。合成门禁材料由测试宿主提供，预检无资格写入。
+- p311 Python 3.11.17 / pytest 8.3.3：`python -m pytest -q --tb=short tests/unit/test_m15_synthetic_research_handoff.py tests/unit/test_m09_synthetic_replay_clock.py --basetemp=artifacts/m15-synthetic-research-handoff/pytest-8cb453da --junitxml=artifacts/m15-synthetic-research-handoff/final.xml` 退出 0，8 passed。Ruff 0.17.7 检查及格式、OpenSpec 2.4.0 对 M15/M09 严格验证均退出 0。未启动外部模型或使用真实市场数据。
+- 下一 READY：M16-01/B02 检查现有发布锁和已固定的本地镜像，从可复现 SBOM/许可与漏洞扫描证据开始。M15-V、M17-V 仍未通过，正式 G-B 缺项见该变更任务 2，M02 保持 PARTIAL。
+
+## B2.2 续跑：M16 供应链与合成恢复（2026-12-13，Asia/Shanghai）
+
+- M16-01 局部 G-A，本地提交 `5269d09` 和 `ceda848`。五份候选清单生成并对账。OSV 查 58 个公开版本化依赖无匹配。随后 Grype 0.122.1 使用有效 v6.1.10 离线漏洞库，并按 Alpine 3.22、Oracle Linux 9 重扫固定 Redis/MySQL SBOM，退出 0，分别匹配 1 条与 119 条。原始报告、工具和范围见 `docs/poc-reports/M16-SUPPLY-CHAIN-REPORT.md`。B02 仍 OPEN，待适用性审查、修补候选复扫、许可及正式产物审阅。
+- M16-01/AT12 合成恢复专项：在线备份到独立文件，再恢复到第三份 SQLite 文件，完整性与外键检查通过。恢复后读得先前持久实验结果、任务租约及原 Outbox，交接后与原库按版本和载荷对账，陈旧重投拒绝。p311 / pytest 8.3.3 `python -m pytest -q --tb=short tests/unit/test_m15_synthetic_research_handoff.py -k m16_restore --basetemp=artifacts/m16-synthetic-restore/pytest-bffd235a --junitxml=artifacts/m16-synthetic-restore/targeted.xml` 退出 0（1 passed）。Ruff 0.17.7 和相关 OpenSpec 2.4.0 strict 退出 0。正式灾备、RPO/RTO 及完整系统恢复仍按 M16-V 跟踪。
+- 下一 READY：从上游公开候选和实际链接组件入手核对 B02 高严重度适用性，对选定的固定修补候选离线复扫，保留当前运行环境和卷。正式发布、M16-V、M17-V 尚未通过，M02 保持 PARTIAL。
+
+## B2.2 续跑：M16 镜像修补候选（2026-12-13，Asia/Shanghai）
+
+- 本地提交 `e0e1899`。官方同版 Alpine 与 MySQL 标签解析到原固定平台对象。Redis Bookworm 固定候选直扫 263 条，未采用。基于原 Alpine 构建固定 zlib 和扩展六包候选；Grype 0.122.1 同库同方式，原 37 条，逐步降至 36 和 5 条，扩展版 0 Critical/High。两个候选分别以无网络、临时数据目录实际运行 `smoke.sh`，均退出 0，认证、AOF 重启、Stream 接管及 `noeviction` 通过。扩展版首次内存预检 1,753,360 KiB 退出 2，未启动；回升后二次构建、扫描和测试通过。完整命令、摘要、证据见 `docs/poc-reports/M16-SUPPLY-CHAIN-REPORT.md`。
+- 原 MySQL 镜像直接扫描 53 条，其中两条 Critical 均位于 `mysqlsh` 自带 Python 包；还发现独立 RPM 匹配。直接和 SPDX 扫描编目不同，保留两份证据。项目 Compose 和访问数据库的现有工具保持原状。B02 尚需余项处置、实际发布物审查及许可审核。
+- 本地提交 `a7a23dc`。独立 MySQL 镜像构建用 `rpm -e --test mysql-shell` 后移除该可选包，保留启动、SQL、健康及备份 CLI。直扫 53→28，Critical 2→0，9 条 High RPM 尚存。首次脱网启动因夹具的客户端认证环境影响临时服务退出 1；修正限定变量和最终服务就绪检查后，内存复查 1,579,540 KiB，退出 2，未重跑容器。命令、版本、退出码和证据见供应链报告。OpenSpec strict 通过，运行/备份恢复仍待补验。
+- 下一 READY：内存达到 2 GiB 后补 MySQL 候选的断网启动及合成逻辑恢复，核验 RPM 的发行版修补及复扫；并继续不依赖该环境的发布证据工作。M02 PARTIAL，B02 仍 OPEN，M16-V、M17-V 未通过。
+
+
+## B2.2 续跑：M03 LiteLLM 候选对照（2026-12-13，Asia/Shanghai）
+
+- 核对 M03 已提交的固定离线网关/进程夹具代码及历史证据；本轮专项重验 `python -m pytest tests/unit/test_m03_offline_gateway.py -q --junitxml=artifacts/m03-offline-model-gateway/current-recheck.xml`，当前 Windows Python 3.12，exit 0，20 passed。无代码改动，不重复扩跑 M04 历史批次。OpenSpec CLI 固定调用 `@fission-ai/openspec@2.4.1`；`openspec validate --all --report findings --no-interactive` exit 0，26/26。
+- M03-02 1.113.3 Windows wheel 同哈希校验；61 项隔离哈希锁及 OSV 快照无匹配，临时 Python 3.12 环境仅二进制哈希安装。固定本地 Mock 同语义成功，合成用量与 ProcessFixture 对齐；HTTP 500 下唯一尝试且无重试，loopback guard 观察到 0 外部连接。Ruff 0.17.7 检查/格式、py_compile 均通过。证据、失败修复和边界见 `docs/poc-reports/M03-PROCESS-FIXTURE-REPORT.md`。
+- M03-01 G-A 与 M03-02 POC 候选局部任务完成；不据此关闭 M03-V。生产授权、M02预算原子接线、正式审计/账单、真实数据授权均未验，见 OpenSpec 2.2–2.3。LiteLLM 不加入生产依赖，wheel 许可范围未作法律确认；本轮不触碰 M02 未提交改动。下一 READY：从 M05 G-A 未完成子任务继续（检查当前任务状态及合成 PIT 快照）；M02-A/B/V 与 M17-V 状态不变。
