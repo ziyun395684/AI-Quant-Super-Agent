@@ -22,6 +22,13 @@ _tasks = Table(
 )
 
 
+_assignments = Table(
+    "aqs_synthetic_task_assignment", metadata,
+    Column("task_key", String(64), primary_key=True),
+    Column("binding", JSON, nullable=False),
+)
+
+
 class Action(StrEnum):
     CLAIM = "claim"
     HEARTBEAT = "heartbeat"
@@ -106,10 +113,18 @@ class SyntheticTaskJournal:
         with self._engine.connect() as conn:
             return self._load(conn, _key(task_id))
 
-    def transition(self, task_id: str, command: Command) -> Task:
+    def transition(self, task_id: str, command: Command, *, assignment: dict | None = None) -> Task:
         key = _key(task_id)
         with self._engine.begin() as conn:
             current = self._load(conn, key)
+            binding = conn.execute(select(_assignments.c.binding).where(_assignments.c.task_key == key)).scalar_one_or_none()
+            if binding is not None and command.action is Action.CLAIM and assignment != binding:
+                raise TransitionDenied("immutable task assignment mismatch")
+            if assignment is not None:
+                if command.action is not Action.CLAIM or assignment.get("agent_id") != command.worker_id:
+                    raise TransitionDenied("invalid assignment binding")
+                if binding is None:
+                    conn.execute(insert(_assignments).values(task_key=key, binding=assignment))
             changed = command.apply(current)
             write = conn.execute(
                 update(_tasks)

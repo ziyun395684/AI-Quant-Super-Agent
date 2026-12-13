@@ -78,3 +78,22 @@ def test_dispatch_receipt_cannot_be_used_for_another_task(tmp_path):
     with pytest.raises(DispatchRejected):
         dispatcher.succeed(forged, RESULT, now=11)
     engine.dispose()
+
+
+def test_assignment_survives_restart_and_cannot_be_rerouted(tmp_path):
+    from poc.scheduler.task_journal import Action, Command
+    path = tmp_path / "binding.sqlite"
+    engine, journal, dispatcher = setup(path)
+    journal.create("task-1", max_attempts=2, lease_duration=5, retry_delay=2, now=10)
+    dispatcher.claim("task-1", WorkType.BACKTEST, revision=0, now=10)
+    journal.transition("task-1", Command(Action.EXPIRE, 1, 15))
+    engine.dispose()
+    engine, journal, dispatcher = setup(path)
+    current = journal.load("task-1")
+    with pytest.raises(TransitionDenied, match="assignment mismatch"):
+        dispatcher.claim("task-1", WorkType.HYPOTHESIS, revision=current.revision, now=20)
+    with pytest.raises(TransitionDenied, match="assignment mismatch"):
+        journal.transition("task-1", Command(Action.CLAIM, current.revision, 20, worker_id="A05"))
+    receipt = dispatcher.claim("task-1", WorkType.BACKTEST, revision=current.revision, now=20)
+    assert receipt.lease.worker_id == "A05"
+    engine.dispose()

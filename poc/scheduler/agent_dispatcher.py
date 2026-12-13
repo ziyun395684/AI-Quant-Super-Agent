@@ -42,6 +42,8 @@ class SyntheticAgentDispatcher:
         changed = self._journal.transition(
             task_id,
             Command(Action.CLAIM, revision, now, worker_id=assignment.agent_id.value),
+            assignment={"agent_id": assignment.agent_id.value, "work_type": work_type.value,
+                        "required_tools": sorted(required_tools)},
         )
         if changed.lease is None or changed.lease.worker_id != assignment.agent_id.value:
             raise DispatchRejected("durable task lease does not match routed agent")
