@@ -396,3 +396,8 @@
 ## 2026-12-13 — M04-01 dependency gating (AT01/AT11)
 - Prior receipt-policy CI 49082565088 succeeded. Added immutable creation-time dependencies in task journal; only existing parents allowed, bounded fan-in 64, no self or duplicate edges, claim requires all parents SUCCEEDED in the task transaction. Restart and failed-parent regression tests added.
 - CI pending. This is a synthetic dependency gate, not event-driven wakeup or automatic downstream cancellation. M04-V remains open; next READY M09 integration and bounded discussion.
+
+
+## 2026-12-13 — M09-01 replay account and order binding
+- M04 dependency CI 49082665631 succeeded. M09 runtime now binds account and fill-run namespace on first use, rejects account switching, future fills and repeated order effects across ticks. Binding and effects share cursor transaction. Existing consumed legacy runs fail closed on new ticks until explicit migration. Added three negative tests; CI pending.
+- AT06/AT11 remain open: caller-supplied fill is not proof of matching against frozen OHLC, independent safety and legacy migration not implemented. Next READY: authoritative matching input and safety gate.

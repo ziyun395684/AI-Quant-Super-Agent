@@ -97,3 +97,38 @@ def test_reopen_resumes_clock_and_account_consistently(tmp_path):
     assert reopened.ledger.snapshot(ACCOUNT).cash == Decimal("79.98000000")
     assert reopened.advance_tick("SYNTH-RUN", 1, ids[0], account_id=ACCOUNT, fill=fill) is False
     assert reopened.advance_tick("SYNTH-RUN", 2, ids[1], account_id=ACCOUNT) is True
+
+
+def test_duplicate_order_on_later_tick_rejected(tmp_path):
+    database, ids = make_database(tmp_path)
+    runtime = SyntheticReplayRuntime(database)
+    runtime.ledger.create_account(ACCOUNT, "100")
+    runtime.clock.freeze("SYNTH-RUN", ids)
+    fill = make_fill()
+    runtime.advance_tick("SYNTH-RUN", 1, ids[0], account_id=ACCOUNT, fill=fill)
+    with pytest.raises(ReplayRuntimeConflict, match="already filled"):
+        runtime.advance_tick("SYNTH-RUN", 2, ids[1], account_id=ACCOUNT, fill=fill)
+    assert runtime.clock.cursor("SYNTH-RUN").sequence == 1
+
+
+def test_account_switch_rejected(tmp_path):
+    database, ids = make_database(tmp_path)
+    runtime = SyntheticReplayRuntime(database)
+    runtime.ledger.create_account(ACCOUNT, "100")
+    runtime.ledger.create_account("SYNTH-OTHER", "100")
+    runtime.clock.freeze("SYNTH-RUN", ids)
+    runtime.advance_tick("SYNTH-RUN", 1, ids[0], account_id=ACCOUNT)
+    with pytest.raises(ReplayRuntimeConflict, match="account binding"):
+        runtime.advance_tick("SYNTH-RUN", 2, ids[1], account_id="SYNTH-OTHER")
+
+
+def test_future_fill_rejected(tmp_path):
+    from dataclasses import replace
+    database, ids = make_database(tmp_path)
+    runtime = SyntheticReplayRuntime(database)
+    runtime.ledger.create_account(ACCOUNT, "100")
+    runtime.clock.freeze("SYNTH-RUN", ids)
+    fill = replace(make_fill(), event_time=BASE + timedelta(minutes=3))
+    with pytest.raises(ReplayRuntimeConflict, match="fill time"):
+        runtime.advance_tick("SYNTH-RUN", 1, ids[0], account_id=ACCOUNT, fill=fill)
+    assert runtime.clock.cursor("SYNTH-RUN").sequence == 0

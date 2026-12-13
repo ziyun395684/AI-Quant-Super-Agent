@@ -36,6 +36,16 @@ class SyntheticReplayRuntime:
                 "payload_digest TEXT NOT NULL, PRIMARY KEY(run_id, sequence))"
             )
 
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS synthetic_replay_account_binding ("
+                "run_id TEXT PRIMARY KEY, account_id TEXT NOT NULL UNIQUE, fill_run_id TEXT UNIQUE)"
+            )
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS synthetic_replay_order_effects ("
+                "run_id TEXT NOT NULL, ordinal INTEGER NOT NULL, fill_id TEXT NOT NULL UNIQUE, "
+                "PRIMARY KEY(run_id, ordinal))"
+            )
+
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self._database, timeout=10, isolation_level=None)
         conn.execute("PRAGMA foreign_keys=ON")
@@ -92,8 +102,35 @@ class SyntheticReplayRuntime:
                 or snapshot.as_of.isoformat(timespec="microseconds") != plan[sequence - 1][1]
             ):
                 raise ReplayRuntimeConflict("snapshot metadata differs from frozen replay plan")
+            account = conn.execute("SELECT 1 FROM synthetic_accounts WHERE account_id=?", (account_id,)).fetchone()
+            if account is None:
+                raise LedgerRejected("account does not exist")
+            binding = conn.execute(
+                "SELECT account_id, fill_run_id FROM synthetic_replay_account_binding WHERE run_id=?", (run_id,)
+            ).fetchone()
+            if binding is None:
+                if consumed:
+                    raise ReplayRuntimeConflict("legacy replay requires explicit binding migration")
+                if conn.execute("SELECT 1 FROM synthetic_replay_account_binding WHERE account_id=?", (account_id,)).fetchone():
+                    raise ReplayRuntimeConflict("account already bound to another replay")
+                conn.execute("INSERT INTO synthetic_replay_account_binding(run_id, account_id) VALUES(?, ?)", (run_id, account_id))
+                binding = (account_id, None)
+            if binding[0] != account_id:
+                raise ReplayRuntimeConflict("replay account binding mismatch")
             if fill is not None:
+                if fill.event_time.utcoffset() is None or fill.event_time > snapshot.as_of:
+                    raise ReplayRuntimeConflict("fill time exceeds replay snapshot")
+                if binding[1] is not None and binding[1] != fill.run_id:
+                    raise ReplayRuntimeConflict("fill run binding mismatch")
+                if binding[1] is None:
+                    if conn.execute("SELECT 1 FROM synthetic_replay_account_binding WHERE fill_run_id=?", (fill.run_id,)).fetchone():
+                        raise ReplayRuntimeConflict("fill run already bound to another replay")
+                    conn.execute("UPDATE synthetic_replay_account_binding SET fill_run_id=? WHERE run_id=?", (fill.run_id, run_id))
+                if conn.execute("SELECT 1 FROM synthetic_replay_order_effects WHERE (run_id=? AND ordinal=?) OR fill_id=?",
+                                (run_id, fill.ordinal, fill.fill_id)).fetchone():
+                    raise ReplayRuntimeConflict("order already filled in replay")
                 self._apply_fill(conn, account_id, fill)
+                conn.execute("INSERT INTO synthetic_replay_order_effects VALUES(?, ?, ?)", (run_id, fill.ordinal, fill.fill_id))
             conn.execute(
                 "INSERT INTO synthetic_replay_effects(run_id, sequence, snapshot_id, payload_digest) "
                 "VALUES(?, ?, ?, ?)", (run_id, sequence, snapshot_id, payload_digest)
