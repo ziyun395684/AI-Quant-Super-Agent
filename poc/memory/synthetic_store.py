@@ -188,10 +188,16 @@ class SyntheticMemoryStore:
                 if prior[0] != digest:
                     raise MemoryRejected("memory event ID conflict")
                 conn.rollback()
-                owner = conn.execute(
-                    "SELECT owner_agent FROM synthetic_memories WHERE memory_id=?", (memory_id,)
-                ).fetchone()[0]
-                return self.get(memory_id, actor=owner, as_of=timestamp)
+                stored = conn.execute(
+                    "SELECT memory_id, memory_type, owner_agent, visibility, content, source_digest, "
+                    "experiment_digest, created_at, confidence, status FROM synthetic_memories "
+                    "WHERE memory_id=?", (memory_id,)
+                ).fetchone()
+                return MemoryRecord(
+                    stored[0], MemoryType(stored[1]), stored[2], MemoryVisibility(stored[3]),
+                    stored[4], stored[5], stored[6], datetime.fromisoformat(stored[7]),
+                    stored[8], MemoryStatus(stored[9]),
+                )
             conn.execute(
                 "UPDATE synthetic_memories SET status=?, verified_at=?, revision=revision+1 WHERE memory_id=?",
                 (status.value, timestamp.isoformat(timespec="microseconds"), memory_id),
@@ -203,10 +209,16 @@ class SyntheticMemoryStore:
             )
             conn.commit()
         with closing(self._connect()) as conn:
-            owner = conn.execute(
-                "SELECT owner_agent FROM synthetic_memories WHERE memory_id=?", (memory_id,)
-            ).fetchone()[0]
-        return self.get(memory_id, actor=owner, as_of=timestamp)
+            stored = conn.execute(
+                "SELECT memory_id, memory_type, owner_agent, visibility, content, source_digest, "
+                "experiment_digest, created_at, confidence, status FROM synthetic_memories "
+                "WHERE memory_id=?", (memory_id,)
+            ).fetchone()
+        return MemoryRecord(
+            stored[0], MemoryType(stored[1]), stored[2], MemoryVisibility(stored[3]),
+            stored[4], stored[5], stored[6], datetime.fromisoformat(stored[7]),
+            stored[8], MemoryStatus(stored[9]),
+        )
 
     def invalidate(self, memory_id: str, *, reason_digest: str, at: datetime, event_id: str) -> None:
         _id(memory_id, "memory ID"); _id(event_id, "event ID"); _digest(reason_digest)
