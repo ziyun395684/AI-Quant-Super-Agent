@@ -10,14 +10,20 @@
 
 ## 3. Synthetic limit matching G-A slice (2026-12-13)
 
-- [ ] 3.1 Add deterministic synthetic-only OHLC limit matching, tick/fee/volume rules and event/availability-time guards. Implementation: `poc/replay/synthetic_matching.py`; tests: `tests/unit/test_m09_synthetic_matching.py`; report: `docs/poc-reports/M09-SYNTHETIC-MATCHING-REPORT.md`. Mark complete only after GitHub Actions reports the focused tests and full unit suite passing. This does not satisfy formal matching/account integration or M09-V.
+- [x] 3.1 Add deterministic synthetic-only OHLC limit matching, tick/fee/volume rules and event/availability-time guards. Implementation: `poc/replay/synthetic_matching.py`; tests: `tests/unit/test_m09_synthetic_matching.py`; report: `docs/poc-reports/M09-SYNTHETIC-MATCHING-REPORT.md`. Mark complete only after GitHub Actions reports the focused tests and full unit suite passing. This does not satisfy formal matching/account integration or M09-V.
 
 
 ## 4. Synthetic account ledger G-A slice (2026-12-13)
 
-- [ ] 4.1 Add synthetic-only persistent cash/position ledger with atomic fill accounting, idempotency, conflict rejection and recovery tests. Implementation: `poc/replay/synthetic_ledger.py`; tests: `tests/unit/test_m09_synthetic_ledger.py`; report: `docs/poc-reports/M09-SYNTHETIC-LEDGER-REPORT.md`. Mark complete only after CI success. Replay-cursor/account atomic integration and formal M09-V remain outstanding.
+- [x] 4.1 Add synthetic-only persistent cash/position ledger with atomic fill accounting, idempotency, conflict rejection and recovery tests. Implementation: `poc/replay/synthetic_ledger.py`; tests: `tests/unit/test_m09_synthetic_ledger.py`; report: `docs/poc-reports/M09-SYNTHETIC-LEDGER-REPORT.md`. Mark complete only after CI success. Replay-cursor/account atomic integration and formal M09-V remain outstanding.
 
 
 ## 5. Atomic synthetic replay runtime G-A slice (2026-12-13)
 
 - [ ] 5.1 Coordinate frozen replay cursor, tick effect receipt and synthetic account fill/ledger in one SQLite transaction. Exact retry must be a no-op; conflicting retry and insufficient-cash effects must not advance cursor. Implementation: `poc/replay/synthetic_runtime.py`; tests: `tests/unit/test_m09_synthetic_runtime.py`; report: `docs/poc-reports/M09-ATOMIC-REPLAY-RUNTIME-REPORT.md`. Mark complete only after CI success. This does not establish MySQL/distributed atomicity, independent safety fencing or M09-V.
+
+
+### G-A evidence update
+
+- 3.1 and 4.1 focused implementation tests are included in GitHub Actions run [49074988292](https://github.com/ziyun395684/AI-Quant-Super-Agent/actions/runs/49074988292): Python 3.11 unit tests PASS; frontend production build PASS. The prior ledger run 49074716285 failed due to fee fixture expectation mismatch; the fixture was corrected and the subsequent run passed.
+- 5.1 remains unchecked until the atomic runtime tests pass in CI.
