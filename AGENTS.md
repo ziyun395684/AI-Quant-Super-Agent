@@ -39,3 +39,6 @@ Skills是可复用工作流指令，不是安全边界或授权机制。所有�
 
 ## 原始需求逐项追踪
 每批开发前明确原始 PRD/模块需求编号、MASTER_TODO 项及 OpenSpec 验收场景；以 docs/PRD-REQUIREMENT-TRACE-INDEX.md 导航，不以新增局部功能替代原始任务。先核对现有证据，未通过不勾选；缺失规格记录阻塞，不自行补造。
+
+## 当前接管入口
+新开发智能体先读 `docs/DEVELOPER-HANDOFF.md`。当前下一批 M02 分阶段安全恢复；此前关键路径记录为历史，不替代原始需求逐项追踪及 B2.2 READY 规则。
