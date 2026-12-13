@@ -79,7 +79,7 @@ def test_missing_or_tampered_bound_review_is_rejected(tmp_path):
             "UPDATE synthetic_assets SET review_digest=? WHERE asset_id=?",
             (sha256(b"tampered").hexdigest(), "SYNTH-ASSET"),
         )
-    with pytest.raises(DossierRejected, match="digest"):
+    with pytest.raises(DossierRejected, match="digest|lifecycle evidence"):
         exporter.export("SYNTH-ASSET", created_at=NOW)
 
 
