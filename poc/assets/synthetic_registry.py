@@ -223,6 +223,56 @@ class SyntheticAssetRegistry:
             datetime.fromisoformat(row[6]),
         )
 
+    def verify_events(self, asset_id: str) -> tuple[tuple[str, str, str], ...]:
+        """Verify stored lifecycle event digests and their projection to current state."""
+        _id(asset_id)
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT event_id,event_type,payload,event_digest FROM synthetic_asset_events "
+                "WHERE asset_id=? ORDER BY sequence", (asset_id,)
+            ).fetchall()
+            asset = conn.execute(
+                "SELECT candidate_digest,code_digest,state,review_id,review_digest,"
+                "invalidation_reason FROM synthetic_assets WHERE asset_id=?", (asset_id,)
+            ).fetchone()
+        if asset is None or not rows:
+            raise AssetRejected("asset lifecycle evidence is missing")
+        projection = [None, None, AssetState.CANDIDATE, None, None, None]
+        result = []
+        for event_id, event_type, raw, digest in rows:
+            if type(raw) is not bytes or sha256(raw).hexdigest() != digest:
+                raise AssetConflict("asset lifecycle event digest mismatch")
+            try:
+                payload = json.loads(raw)
+            except (TypeError, ValueError) as exc:
+                raise AssetConflict("asset lifecycle payload is invalid") from exc
+            if event_type == "REGISTERED":
+                if projection[0] is not None or set(payload) != {"candidate_digest", "code_digest"}:
+                    raise AssetConflict("invalid asset registration history")
+                projection[0], projection[1] = payload["candidate_digest"], payload["code_digest"]
+            elif event_type == "SYNTHETIC_REVIEWED":
+                if projection[0] is None or projection[2] in (AssetState.INVALIDATED, AssetState.ARCHIVED):
+                    raise AssetConflict("invalid review event ordering")
+                if set(payload) != {"review_id", "review_digest"}:
+                    raise AssetConflict("invalid review event payload")
+                if projection[3] is not None and (projection[3], projection[4]) != (payload["review_id"], payload["review_digest"]):
+                    raise AssetConflict("review binding changed in event history")
+                projection[2], projection[3], projection[4] = AssetState.REVIEWED, payload["review_id"], payload["review_digest"]
+            elif event_type == "INVALIDATED":
+                if projection[0] is None or projection[2] == AssetState.INVALIDATED or set(payload) != {"reason"}:
+                    raise AssetConflict("invalid invalidation event ordering")
+                projection[2], projection[5] = AssetState.INVALIDATED, payload["reason"]
+            elif event_type == "ARCHIVED":
+                if projection[0] is None or projection[2] in (AssetState.INVALIDATED, AssetState.ARCHIVED) or payload:
+                    raise AssetConflict("invalid archive event ordering")
+                projection[2] = AssetState.ARCHIVED
+            else:
+                raise AssetConflict("unknown asset lifecycle event")
+            result.append((event_id, event_type, digest))
+        if tuple(projection) != tuple(asset):
+            raise AssetConflict("asset state differs from lifecycle evidence")
+        return tuple(result)
+
     def events(self, asset_id: str) -> tuple[tuple[str, str, str], ...]:
         _id(asset_id)
         with closing(self._connect()) as conn:
