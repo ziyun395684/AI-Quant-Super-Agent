@@ -139,6 +139,10 @@ class SyntheticExperimentRegister:
                     kind TEXT NOT NULL,
                     detail TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS synthetic_failure_diagnostics (
+                    attempt_id TEXT PRIMARY KEY NOT NULL REFERENCES synthetic_attempt_outcomes(attempt_id),
+                    digest TEXT NOT NULL REFERENCES synthetic_experiment_evidence(digest)
+                );
                 CREATE TABLE IF NOT EXISTS synthetic_experiment_evidence (
                     digest TEXT PRIMARY KEY NOT NULL,
                     payload BLOB NOT NULL
@@ -189,7 +193,8 @@ class SyntheticExperimentRegister:
             )
 
     def finish(
-        self, attempt_id: str, outcome: AttemptOutcome, *, evidence: bytes | None = None
+        self, attempt_id: str, outcome: AttemptOutcome, *, evidence: bytes | None = None,
+        diagnostic: bytes | None = None
     ) -> None:
         _identifier(attempt_id)
         with closing(self._connect()) as conn, conn:
@@ -200,6 +205,8 @@ class SyntheticExperimentRegister:
                 raise KeyError(attempt_id)
             if outcome.finished_at < datetime.fromisoformat(row[0]):
                 raise ValueError("outcome precedes attempt start")
+            if diagnostic is not None and (outcome.kind is not OutcomeKind.FAILED or outcome.detail != StopReason.RECONCILIATION_MISMATCH):
+                raise ValueError("diagnostic requires reconciliation failure")
             if evidence is not None:
                 if outcome.kind is not OutcomeKind.COMPLETED:
                     raise ValueError("result evidence requires a completed outcome")
@@ -217,6 +224,31 @@ class SyntheticExperimentRegister:
                     outcome.detail,
                 ),
             )
+
+            if diagnostic is not None:
+                digest = sha256(diagnostic).hexdigest()
+                self._store_evidence(conn, digest, diagnostic)
+                self._append(
+                    conn,
+                    "INSERT INTO synthetic_failure_diagnostics (attempt_id, digest) VALUES (?, ?) "
+                    "ON CONFLICT (attempt_id) DO NOTHING",
+                    "SELECT digest FROM synthetic_failure_diagnostics WHERE attempt_id = ?",
+                    attempt_id,
+                    (digest,),
+                )
+
+    def failure_diagnostic(self, attempt_id: str) -> bytes:
+        _identifier(attempt_id)
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT d.digest FROM synthetic_failure_diagnostics d "
+                "JOIN synthetic_attempt_outcomes o ON o.attempt_id = d.attempt_id "
+                "WHERE d.attempt_id = ? AND o.kind = ? AND o.detail = ?",
+                (attempt_id, OutcomeKind.FAILED, StopReason.RECONCILIATION_MISMATCH),
+            ).fetchone()
+        if row is None:
+            raise KeyError(attempt_id)
+        return self.evidence(row[0])
 
     def evidence(self, digest: str) -> bytes:
         _digest(digest)
