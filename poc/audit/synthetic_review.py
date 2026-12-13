@@ -74,6 +74,8 @@ class ReviewRecord:
             raise ReviewRejected("a passing review cannot contain hard failures")
         if self.decision is ReviewDecision.REJECT and not failures:
             raise ReviewRejected("rejection requires at least one hard failure")
+        if self.decision is ReviewDecision.INCONCLUSIVE and failures:
+            raise ReviewRejected("inconclusive review cannot contain hard failures")
         if not isinstance(self.reason_code, str) or re.fullmatch(r"[A-Z][A-Z0-9_]{1,63}", self.reason_code) is None:
             raise ReviewRejected("canonical review reason code required")
         object.__setattr__(self, "hard_failures", tuple(sorted(failures)))
