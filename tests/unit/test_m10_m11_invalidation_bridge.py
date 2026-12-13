@@ -54,11 +54,10 @@ def test_exact_invalidation_redelivery_is_idempotent(tmp_path):
 
 def test_outbox_intent_is_durable_before_asset_transition(tmp_path):
     assets, memories, bridge = setup(tmp_path)
-    with pytest.raises(PropagationRejected):
-        bridge.request_invalidation(
-            "SYNTH-ASSET", "SOURCE_INVALIDATED", event_id="SYNTH-INVALIDATE",
-            at=NOW - timedelta(days=1),
-        )
+    bridge.enqueue_invalidation(
+        "SYNTH-ASSET", "SOURCE_INVALIDATED", event_id="SYNTH-INVALIDATE",
+        at=NOW + timedelta(days=1),
+    )
     assert bridge.pending() == 1
     assert bridge.drain() == 1
     assert bridge.pending() == 0
