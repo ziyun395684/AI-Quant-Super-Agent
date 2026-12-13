@@ -337,3 +337,6 @@
 - Supports SHARED, PRIVATE (owner-only), RESTRICTED (A06 fixture-only) visibility. New memories are PENDING; accepted review moves to VALID; unaccepted review remains REVIEW; invalidation blocks future retrieval. Point-in-time reads exclude not-yet-created memories.
 - Added `tests/unit/test_m11_synthetic_store.py` (8 cases) and `docs/poc-reports/M11-SYNTHETIC-MEMORY-STORE-REPORT.md`.
 - Boundary: local SQLite fixture; agent IDs/reviewer are not authenticated identities; no vector search or full transitive lineage integration. M11-V / AT08 remain open. CI pending.
+
+
+- M11 CI follow-up: an earlier run against an intermediate commit failed because the initial memory-store implementation did not yet preserve historical validity and the reviewer-return path used the reviewer's ACL rather than the owner context. Corrected the current implementation: additive `invalidated_at` migration, point-in-time reads before invalidation, and owner-scoped internal return after review. Added explicit historical-read and legacy-schema migration tests. The intermediate failure remains recorded; the corrected tree requires a fresh CI result before G-A is marked complete.
