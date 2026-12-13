@@ -10,4 +10,4 @@
 
 ## 3. Synthetic strategy asset registry G-A slice (2026-12-13)
 
-- [ ] 3.1 Add immutable candidate/code digest registry and lifecycle transitions CANDIDATE → SYNTHETIC_REVIEWED / ARCHIVED / INVALIDATED. Promotion requires persisted M08 synthetic PASS and binds review digest; rejected/inconclusive review and invalidated assets cannot promote. Implementation: `poc/assets/synthetic_registry.py`; tests: `tests/unit/test_m10_synthetic_registry.py`; report: `docs/poc-reports/M10-SYNTHETIC-ASSET-REGISTRY-REPORT.md`. Mark complete only after CI success. Does not satisfy formal R or M10-V.
+- [x] 3.1 Add immutable candidate/code digest registry and lifecycle transitions CANDIDATE → SYNTHETIC_REVIEWED / ARCHIVED / INVALIDATED. Promotion requires persisted M08 synthetic PASS and binds review digest; rejected/inconclusive review and invalidated assets cannot promote. Implementation: `poc/assets/synthetic_registry.py`; tests: `tests/unit/test_m10_synthetic_registry.py`; report: `docs/poc-reports/M10-SYNTHETIC-ASSET-REGISTRY-REPORT.md`. Mark complete only after CI success. Does not satisfy formal R or M10-V.
