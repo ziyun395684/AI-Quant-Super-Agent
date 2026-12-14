@@ -750,3 +750,7 @@
 - 测试 `tests/unit/test_m02_paid_call_mode.py` 6 项；全量 `pytest tests/unit`（p311，`--basetemp %TEMP%\aqs-pytest-full14`）→ 589 passed / exit 0 / 49.71s；ruff 通过。
 - 边界：只覆盖付费调用预留这一效果；真实订单、L3 升级与运行中任务检查点迁移仍需受保护身份与 M04 任务权威（`m02-global-operation-mode` 2.1、M04 9.2）。
 
+## 2026-12-14 — M05 本地日线数据接入（本地开发）
+- `poc/data/local_daily.py`：`read_daily_csv`/`freeze_local_daily` 把用户提供的本地日线 CSV 冻结为 `FrozenOHLCV` PIT 快照；日线在自身交易日 15:00（Asia/Shanghai）收盘后才可用，价格须在最小变动价位上，OHLC/代码/成交量非法整份拒绝。
+- 测试 `tests/unit/test_m05_local_daily_ingestion.py` 5 项：合成 CSV 的冻结/可见性/价位/字段校验，以及对 `D:\操盘\_bt\data\600000.csv` 的真实文件端到端冒烟（1,199 根，文件缺失时 skip）。
+- 边界：数据来源、许可、正式交易日历与 DATA-01–09 验收仍属 B05；本项只证明本地 CSV → PIT 快照的机制。

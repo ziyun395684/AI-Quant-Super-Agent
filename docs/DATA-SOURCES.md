@@ -27,6 +27,22 @@
 - 需要时用写入侧相同版本的 pandas，或改读根级 CSV、或让用户重新导出为 parquet/CSV；不为了读这份数据去改动共享 p311 环境。
 - CSV 是 UTF-8 带中文表头，`pandas.read_csv` 默认即可；日期列为字符串，需显式解析。
 
+## 代码内读取
+
+```python
+from datetime import datetime
+from zoneinfo import ZoneInfo
+from poc.data.local_daily import freeze_local_daily
+
+snapshots = freeze_local_daily(
+    Path(r"D:\操盘\_bt\data\600000.csv"),
+    as_of=datetime(2026, 12, 14, 18, 0, tzinfo=ZoneInfo("Asia/Shanghai")),
+)
+```
+
+`freeze_local_daily` 把每根日线冻结成 `FrozenOHLCV` PIT 快照（标的记为 `SYN_<代码>`，日线在本交易日 15:00 收盘后才可用）；
+`read_daily_csv` 只做解析与校验。实现见 `poc/data/local_daily.py`，测试见 `tests/unit/test_m05_local_daily_ingestion.py`。
+
 ## 使用边界
 
 - 授权范围：用户口令授权本项目**本地开发与合成验证**使用；真实研究准入、向外部发布或再分发仍需走 B05 正式数据授权（来源、许可、版本、PIT 口径），不得据此声称 B05 已解除。

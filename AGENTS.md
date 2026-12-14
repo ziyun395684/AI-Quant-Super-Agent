@@ -41,7 +41,7 @@ Skills是可复用工作流指令，不是安全边界或授权机制。所有�
 每批开发前明确原始 PRD/模块需求编号、MASTER_TODO 项及 OpenSpec 验收场景；以 docs/PRD-REQUIREMENT-TRACE-INDEX.md 导航，不以新增局部功能替代原始任务。先核对现有证据，未通过不勾选；缺失规格记录阻塞，不自行补造。
 
 ## 当前接管入口
-新开发智能体先读 `docs/DEVELOPER-HANDOFF.md`。M02 分阶段安全恢复、M04 有界研究讨论、M04 七级优先级与幂等去重、M09 回放完成摘要接入 G7-A 证据与 M15 交接绑定运行时摘要已于 2026-12-14 完成机制实现与本地验证（见进度文件、`m02-recovery-evidence` 任务 3.5、`m04-task-state-machine` 任务 7.1/9.1、`m09-synthetic-replay-clock` 任务 7.1、`m15-synthetic-research-handoff` 任务 3.6、`m08-synthetic-blind-exposure` 任务 6.1、`m09-synthetic-replay-clock` 任务 8.1、`m15-synthetic-research-handoff` 任务 4.1、`m02-global-operation-mode` 任务 1.1/2.2、`m02-independent-control-budget` 任务 5.1/5.2/5.3）；当前下一批为 M09→M08→M10→M15 合成业务接线及 M04 回归闭合中的独立 READY 薄切片，AUT-013 三种模式（任务 9.2）待 M02 模式权威就绪。此前关键路径记录为历史，不替代原始需求逐项追踪及 B2.2 READY 规则。
+新开发智能体先读 `docs/DEVELOPER-HANDOFF.md`。M02 分阶段安全恢复、M04 有界研究讨论、M04 七级优先级与幂等去重、M09 回放完成摘要接入 G7-A 证据与 M15 交接绑定运行时摘要已于 2026-12-14 完成机制实现与本地验证（见进度文件、`m02-recovery-evidence` 任务 3.5、`m04-task-state-machine` 任务 7.1/9.1、`m09-synthetic-replay-clock` 任务 7.1、`m15-synthetic-research-handoff` 任务 3.6、`m08-synthetic-blind-exposure` 任务 6.1、`m09-synthetic-replay-clock` 任务 8.1、`m15-synthetic-research-handoff` 任务 4.1、`m02-global-operation-mode` 任务 1.1/2.2、`m05-synthetic-pit-snapshots` 任务 2.0、`m02-independent-control-budget` 任务 5.1/5.2/5.3）；当前下一批为 M09→M08→M10→M15 合成业务接线及 M04 回归闭合中的独立 READY 薄切片，AUT-013 三种模式（任务 9.2）待 M02 模式权威就绪。此前关键路径记录为历史，不替代原始需求逐项追踪及 B2.2 READY 规则。
 
 ## 仓库布局澄清
 当前 GitHub develop 根目录即工程根；历史父目录/aqs-poc 路径仅指原导入环境，不新建重复工程。统一入口 README.md、docs/README.md、docs/DEVELOPER-HANDOFF.md。辅助队列不得覆盖 MASTER_TODO/OpenSpec 或真实证据。

@@ -81,6 +81,12 @@ M04-01/CHAT-UI-11/26/AGT-008 的机制部分已实现并本地验证：`poc/sche
 - OpenSpec `m02-global-operation-mode` 任务 2.2 勾选，新增「审批模式拦截付费调用」Requirement（3 Scenario）；strict 校验通过。
 - 证据：`tests/unit/test_m02_paid_call_mode.py` 6 项；全量 `pytest tests/unit` 589 passed / 49.71s。真实订单/L3 升级拦截与任务迁移仍在 2.1。
 
+## 已完成批次：M05 本地日线数据接入（2026-12-14）
+
+- 用户提供 `D:\操盘\_bt\data` 日线数据（见 `docs/DATA-SOURCES.md`）；新增 `poc/data/local_daily.py` 把导出的日线 CSV 冻结为 PIT 快照，日线在当日 15:00 收盘后才可用。
+- OpenSpec `m05-synthetic-pit-snapshots` 任务 2.0 勾选并新增「本地日线导出接入为 PIT 快照」Requirement（3 Scenario）；strict 校验通过。
+- 证据：`tests/unit/test_m05_local_daily_ingestion.py` 5 项（含真实文件冒烟）。正式 DATA-01–09 授权/日历验收仍在 2.1/2.2（B05）。
+
 ## 下一批（未实施）
 
 按 B2.2 独立 READY 规则继续：优先 M09→M08→M10→M15 合成业务接线与 M04 回归闭合中可独立交付的薄切片，逐项核对 `MASTER_TODO`、`docs/PRD-REQUIREMENT-TRACE-INDEX.md` 与对应 OpenSpec tasks；不重复已通过的 551 单元/35 集成测试，除非受影响回归。AUT-013 三种自主运行模式（`m04-task-state-machine` 任务 9.2）与 M04-01 余额项依赖 M02 全局模式权威与受保护身份，保持开放。B02/B04/B05/B07 仍阻断正式发布与受保护身份部署，不阻断独立合成开发。
