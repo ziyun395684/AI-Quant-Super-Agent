@@ -854,3 +854,10 @@
 - 新增 `tests/unit/test_prd_evidence_audit.py` 4 项：对账覆盖 PRD 全部编号且状态合法；非未实现/非待决策/非阻塞行引用路径存在；TBD 均为待决策；追踪索引状态与对账一致。`pytest tests/unit/test_prd_evidence_audit.py -q --basetemp %TEMP%\aqs-pytest-audit -p no:cacheprovider` → 4 passed（0.13s，p311）。
 - 全量回归：`pytest tests/unit -q --basetemp %TEMP%\aqs-pytest-full32 -p no:cacheprovider` → 651 passed / 53.07s（p311）；`.tools/uv/bin/uvx.exe ruff check` 与 `ruff format --check` 通过（修正 `re.M`→`re.MULTILINE` 与格式后重跑该测试 4 passed / 0.09s）。
 - 边界：对账仅表示本地代码/测试证据现状，不代表正式验收（G-A/G-B/M17-V）通过；未逐条重读父目录全部原始模块正文，状态依据现有代码、测试与 OpenSpec 盘点判定。
+## 2026-12-14 — 凭证/全历史、配置与供应链安全扫描（MASTER_TODO 行20）
+- 新增 `scripts/validate_security_scan.py`、`tests/unit/test_security_scan_rules.py`（3 项）与报告 `docs/SECURITY-SCAN-REPORT.md`；更新 `MASTER_TODO.md` 行20、`BLOCKERS.md` B03/B09 说明。
+- 凭证/全历史：离线扫描 544 个跟踪文件与 234 个提交全部新增行（11 类模式）→ `PASS tracked=544 history_commits=234 patterns=11 placeholder_allow=3 rotated_history_allow=1 warnings=7`（退出 0）。当前树无凭证字面量；唯一历史字面量为本地归档分支 `archive/local-master` 的 `d775b34` 中 `docs/poc-reports/S1-01-evidence/mysql-connectivity-check.py`，按 M00/B03 已轮换且不在 develop HEAD，不改写历史。
+- 配置：compose 镜像 digest 固定、凭证经 `_FILE`/secrets 文件注入、端口仅回环、资源与日志限制齐备；各 Dockerfile 基础镜像 digest 固定或 scratch，RPM 以 sha256 checksum 下载；工作流 `contents: read`；残余警告 7 处（GitHub Actions 按 tag 固定而非 SHA）。
+- 供应链：`.tools/openspec` 固定 CLI 2.4.0 + `tar` override 8.1.8，`npm audit --json --prefix .tools\openspec` 0 漏洞（high 0）；`frontend` `npm audit --json --prefix frontend` 0 漏洞；`uv lock --check` 退出 0（Resolved 6 packages）。B09 维持 RESOLVED（本地工具树范围）；B02 正式 SBOM/CVE/许可审查仍 OPEN（M16 1.3e/2.1 开放）。
+- 验证：`pytest tests/unit/test_security_scan_rules.py -q --basetemp %TEMP%\aqs-pytest-secscan -p no:cacheprovider` → 3 passed / 10.54s；全量 `pytest tests/unit -q --basetemp %TEMP%\aqs-pytest-full33 -p no:cacheprovider` → 654 passed / 66.93s（p311）；`.tools/uv/bin/uvx.exe ruff check` 与 `ruff format --check` 通过（新脚本与测试）。
+- 边界：静态扫描与配置核查，不等于 B02/M16 正式供应链验收；不审计宿主/Docker daemon 及 `.secrets/` 内容。

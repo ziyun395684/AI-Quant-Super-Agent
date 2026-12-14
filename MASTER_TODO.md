@@ -17,7 +17,7 @@ B2自主开发已完成M00工程接管及M01关系库/事件总线的限定本�
 - [x] Python 3.11 p311 单元测试 525 passed；前端类型检查/生产构建通过；12/12项目Skills验证通过。
 - [x] 修正三项 OpenSpec tasks 编号结构问题；固定 2.4.0 严格全量结构校验 26/26 通过。不代表业务验收。
 - [x] 恢复缺失原始模块规格；逐项核对需求—OpenSpec—代码—证据（2026-12-14：11 份模块规格已恢复并核验哈希，见 `docs/modules/README.md`；PRD 196 项逐项对账见 `docs/PRD-REQUIREMENT-EVIDENCE-AUDIT.md`，`docs/PRD-REQUIREMENT-TRACE-INDEX.md` 状态同步，一致性测试 `tests/unit/test_prd_evidence_audit.py` 4 项通过。S1-01 的15条证据已提交至本地 develop `eabd809`；B10 保持 OPEN，剩余范围为 21 条 OpenSpec 已勾选任务的忽略产物工件边界审核）。
-- [ ] 完成凭证/全历史、配置与供应链安全扫描；处置 OpenSpec 工具依赖审计的3项 high 告警（B09）。
+- [x] 完成凭证/全历史、配置与供应链安全扫描；处置 OpenSpec 工具依赖审计的3项 high 告警（B09）（2026-12-14：见 `docs/SECURITY-SCAN-REPORT.md`；离线扫描 `scripts/validate_security_scan.py` 覆盖 544 个跟踪文件、234 个提交历史，当前树无凭证泄漏，唯一历史字面量在归档分支 `d775b34` 且按 B03 已轮换；`.tools/openspec` `npm audit` 0 漏洞（tar 8.1.8 override 生效），前端 `npm audit` 0 漏洞，`uv lock --check` 通过；规则测试 `tests/unit/test_security_scan_rules.py` 3 项通过。残余：GitHub Actions 仍按 tag 固定、B02 正式 SBOM/CVE/许可审查仍 OPEN）。
 - [ ] 完成 M02–M17 正式集成、可靠性、安全和发布验收；M17-V 仍未通过。
 
 ## 横切工程规范

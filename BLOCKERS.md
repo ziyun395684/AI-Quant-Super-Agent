@@ -3,13 +3,13 @@
 |---|---|---|---|
 | B01 | RESOLVED（PoC DB13范围） | PoC测试库整库逻辑恢复 | 2026-12-12：aqs_poc_test全部14表恢复到独立schema；表/列结构、逐表行数一致。非实例级/正式灾备，证据见M01报告与忽略目录artifacts/db13/ |
 | B02 | OPEN | 发布物漏洞处置和许可审核 | 已完成固定镜像 SBOM 与扫描；直接同源复扫：Redis 扩展候选 37→5、0 Critical/High 且隔离回归通过；MySQL 无 Shell 候选 53→28、0 Critical/9 High，启动/恢复仍待补测。剩余发现、许可证及实际发布物仍待审核。见 `docs/poc-reports/M16-SUPPLY-CHAIN-REPORT.md`，M16-V/M17-V 前关闭。 |
-| B03 | RESOLVED | 上传含测试密码 | 2026-12-12 M00：仅轮换本项目三身份；新认证验证通过；秘密未输出或跟踪；数据卷保留 |
+| B03 | RESOLVED | 上传含测试密码 | 2026-12-12 M00：仅轮换本项目三身份；新认证验证通过；秘密未输出或跟踪；数据卷保留。2026-12-14 全历史扫描（`docs/SECURITY-SCAN-REPORT.md`）仅发现一处已轮换旧测试凭证字面量，位于本地归档分支 `archive/local-master` 的 `d775b34` 中 `docs/poc-reports/S1-01-evidence/mysql-connectivity-check.py`，不在当前 develop HEAD；不改写历史，旧值保持失效。 |
 | B04 | OPEN | 研发工作台 V1.0 原始全文、完整版本/附件清单缺失；11份模块规格已从本地原始资料恢复并核验哈希（见 `docs/modules/README.md`） | M06 仅按现有权威 PRD/SAD 实施并标注来源；取得原文后核对未编号条款及版本差异，不伪称已恢复全文 |
 | B05 | OPEN（本地日线数据已获口头授权，正式授权未定） | 模型/数据授权、评价阈值未确认 | 免费合成机制先行；真实验证/准入不得虚报。2026-12-14 用户告知 `D:\操盘\_bt\data` 的 A 股日线可用于本地开发，见 `docs/DATA-SOURCES.md`；来源/许可/版本/PIT 口径与再分发仍未确认，不据此解除 B05 |
 | B06 | RESOLVED | OpenSpec安装及兼容性 | 项目本地固定 @fission-ai/openspec 2.4.0；Codex初始化、doctor及schema验证通过 |
 | B07 | OPEN | 受保护身份源/凭证生命周期及人工强认证方案未定 | 当前仅交付可信宿主认证器接口和权限策略；API接入前确认凭证签发、撤销、轮换、强认证、审计和本地接管方式，见M02身份授权报告 |
 | B08 | RESOLVED（本地固定 STOP 联验范围） | 既有轮次 Docker STOP/发布受 2 GiB 主机内存门槛限制 | 历史三次 exit 2（2,083,944 / 1,816,048 / 2,014,156 KiB），均未启动；2026-12-12 续跑临启动 2,735,972 KiB、exit 0，同容器 SIGKILL 与 SQLite 零发布实机通过。后续启动仍重查资源；受保护独立部署另由 B07 及 OpenSpec 2.2c 跟踪。 |
-| B09 | RESOLVED（项目本地工具依赖树范围；仍需随上游更新复核） | 固定 OpenSpec CLI 依赖安全告警 | 2026-12-13：在 `.tools/openspec/package.json` 固定 CLI `@fission-ai/openspec@2.4.0`，并以 npm overrides 精确固定传递依赖 `tar@8.1.8`，锁文件提交候选已重建。`npm ls` 确认覆盖生效；`npm audit --json` 为0漏洞；CLI `--version` 仍为2.4.0；项目严格验证26/26通过。此为本地工具链依赖树缓解，不等于CLI上游声明已修复，也不替代完整发布物/B02供应链审核；后续升级 CLI 时重新审查 override 与兼容性。|
+| B09 | RESOLVED（项目本地工具依赖树范围；仍需随上游更新复核） | 固定 OpenSpec CLI 依赖安全告警 | 2026-12-13：在 `.tools/openspec/package.json` 固定 CLI `@fission-ai/openspec@2.4.0`，并以 npm overrides 精确固定传递依赖 `tar@8.1.8`，锁文件提交候选已重建。`npm ls` 确认覆盖生效；`npm audit --json` 为0漏洞；CLI `--version` 仍为2.4.0；项目严格验证26/26通过。此为本地工具链依赖树缓解，不等于CLI上游声明已修复，也不替代完整发布物/B02供应链审核；后续升级 CLI 时重新审查 override 与兼容性。2026-12-14 复核：`package-lock.json` 中 `node_modules/tar` 为 8.1.8，`npm audit --json --prefix .tools\openspec` 为 0 漏洞（high 0），B09 维持 RESOLVED（本地工具依赖树范围）。|
 | B10 | OPEN（本地 S1-01 证据已提交核验；其余工件边界待审） | develop 中 S1-01 的15个证据文件与 OpenSpec 中21条已勾选任务的忽略产物引用不可移植 | 2026-12-13：在独立本地 develop worktree 从原 master 工作区逐个恢复报告引用的15个文件；常见凭证模式扫描未命中、15/15 SHA-256 与源文件一致，报告本地链接扫描由15处缺失降为0；另发现26个OpenSpec变更中21条已勾选任务引用的 `artifacts/` 文件/目录不在 develop 跟踪快照（已勾选任务不能因此自动视为正式验收）。该批本地工件位于原 master 工作区的忽略目录；尚未逐份完成敏感信息与许可复核，故不复制、不解除忽略、不提交。原 master 工作区未修改。此次均仅本地未提交，远端仍未修复；仓库维护/M01及对应变更负责人。提交前需工件边界审核、决定必要且安全的可追踪证据形式，并在干净快照复核；不得将历史 PoC 证据表述为当前重跑或正式验收。 2026-12-14：远端仓库已由用户删除，上述15个 S1-01 证据文件已提交至本地 develop abd809；剩余范围仅为 21 条已勾选任务引用的忽略产物工件边界审核，提交前仍需逐份敏感信息与许可复核，B10 保持 OPEN。|
 历史网络阻塞已由报告第14节解决，不再重开。新增记录含影响任务、尝试、证据、替代方案、恢复条件。
 
