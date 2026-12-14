@@ -22,3 +22,8 @@
 ## 5. M08→M10 synthetic review-to-admission integration (2026-12-13)
 
 - [x] 5.1 Only a PASS decision from the frozen synthetic review coordinator may attach the exact review manifest digest and promote the asset; REJECT/INCONCLUSIVE leave candidate state unchanged. Implementation: `poc/assets/synthetic_admission_pipeline.py`; tests: `tests/unit/test_m08_m10_admission_pipeline.py`; CI run 49087186624 PASS. Synthetic G-A only; no independent reviewer identity or formal qualification.
+
+## 6. Runtime-bound replay evidence slice (2026-12-14)
+
+- [x] 6.1 审计协调器可在构造时绑定 M09 回放运行时与账户（须成对）；绑定后 G7-A 必须由运行时完成摘要派生，调用方自带的计划摘要与运行时不一致时拒绝，回放未完成或未登记时拒绝协调。测试 `tests/unit/test_m08_audit_runtime_g7a.py` 7 项；本地全量 `pytest tests/unit`（p311）560 passed。仍为合成证据，不含独立审计身份、盲测隔离或正式资格。
+

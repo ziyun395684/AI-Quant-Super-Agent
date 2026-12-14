@@ -40,6 +40,12 @@ M04-01/CHAT-UI-11/26/AGT-008 的机制部分已实现并本地验证：`poc/sche
 - `poc/research/synthetic_research_handoff.py`：`SyntheticResearchHandoff` 新增成对参数 `runtime`/`replay_account`；配置后 G7-A 工件必须等于回放运行完成摘要（绑定计划、回执与账户账本），仅时钟计划摘要被拒；未配置时保持旧契约。
 - 证据：`tests/unit/test_m15_synthetic_research_handoff.py` 8 项；全量 `pytest tests/unit` 551 passed（p311，35.77s）；ruff 通过；OpenSpec `m15-synthetic-research-handoff` 任务 3.6、严格校验通过。默认接线仍接受计划摘要，正式统一留待 M15-V。
 
+## 已完成批次：M08 审计绑定回放运行时 + M09 缺行情阻断（2026-12-14）
+
+- M08：`poc/audit/synthetic_review_service.py` 的协调器可成对绑定 `runtime`/`replay_account`；`review(..., replay_run_id=...)` 时 G7-A 由运行时完成摘要派生，调用方摘要不符/回放未完成/未登记一律拒绝。测试 `tests/unit/test_m08_audit_runtime_g7a.py`。
+- M09：`poc/replay/synthetic_runtime.py` 的 `advance_tick` 在携带成交时要求冻结快照含该标的行情点，缺失即阻断并整体回滚。测试 `tests/unit/test_m09_replay_missing_market_data.py`。
+- 证据：全量 `pytest tests/unit` 560 passed（p311，72.75s）；ruff 通过；OpenSpec `m08-synthetic-blind-exposure` 6.1、`m09-synthetic-replay-clock` 8.1，strict 校验通过。
+
 ## 下一批（未实施）
 
 按 B2.2 独立 READY 规则继续：优先 M09→M08→M10→M15 合成业务接线与 M04 回归闭合中可独立交付的薄切片，逐项核对 `MASTER_TODO`、`docs/PRD-REQUIREMENT-TRACE-INDEX.md` 与对应 OpenSpec tasks；不重复已通过的 551 单元/35 集成测试，除非受影响回归。AUT-013 三种自主运行模式（`m04-task-state-machine` 任务 9.2）与 M04-01 余额项依赖 M02 全局模式权威与受保护身份，保持开放。B02/B04/B05/B07 仍阻断正式发布与受保护身份部署，不阻断独立合成开发。

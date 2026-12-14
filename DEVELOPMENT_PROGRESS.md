@@ -712,3 +712,10 @@
 - 测试：`tests/unit/test_m15_synthetic_research_handoff.py` 新增 1 项（运行时摘要作为 G7-A 通过、计划摘要被拒、成对参数校验），文件 8 项通过；全量 `pytest tests/unit`（p311，`--basetemp %TEMP%\aqs-pytest-full6 -p no:cacheprovider`）→ 551 passed / exit 0 / 35.77s。Ruff（`.tools/uv` 的 `uvx ruff format/check --unsafe-fixes`）变更文件通过，并顺带修正该测试文件既有的 C408/RUF059 提示。
 - OpenSpec `m15-synthetic-research-handoff`：spec 新增「回放证据绑定运行时账本」Scenario；tasks 新增 3.6（已勾选，附证据）。`openspec validate m15-synthetic-research-handoff --strict` → valid。
 - 边界：仍为本地合成证据绑定，未接真实撮合、独立证据源或正式 G7-A 判定；默认接线（未传 runtime）仍接受计划摘要，正式启用需在 M15-V 联调时统一。
+
+## 2026-12-14 — M08/M09 运行时绑定与缺行情阻断（本地开发）
+- M08：`SyntheticAuditCoordinator` 新增成对参数 `runtime`/`replay_account` 与 `review(..., replay_run_id=...)`；绑定后 G7-A 必须由 `SyntheticReplayRuntime.completion_digest` 派生，调用方摘要不符、回放未完成或未登记均抛 `AuditCoordinationRejected`；未绑定保持旧契约。测试 `tests/unit/test_m08_audit_runtime_g7a.py` 7 项。
+- M09：`SyntheticReplayRuntime.advance_tick` 在携带成交时校验冻结快照含该标的行情点（`SYNTH-…` → `SYN_…` 与既有关口映射一致），缺失即抛 `ReplayRuntimeConflict("frozen snapshot lacks market data for the filled instrument")` 并随事务整体回滚。测试 `tests/unit/test_m09_replay_missing_market_data.py` 2 项。
+- 验证：全量 `pytest tests/unit`（p311，`--basetemp %TEMP%\aqs-pytest-full7 -p no:cacheprovider`）→ 560 passed / exit 0 / 72.75s；ruff check/format 变更文件通过。OpenSpec `m08-synthetic-blind-exposure` 6.1、`m09-synthetic-replay-clock` 8.1 已勾选并附证据，两变更 strict 校验通过。
+- 边界：均为本地合成证据绑定与行情完整性阻断，不含真实授权行情、独立审计身份、盲测隔离或正式 G7-A/G-A 结论。
+

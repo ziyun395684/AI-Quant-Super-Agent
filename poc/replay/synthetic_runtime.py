@@ -143,6 +143,14 @@ class SyntheticReplayRuntime:
             if fill is not None:
                 if fill.event_time.utcoffset() is None or fill.event_time > snapshot.as_of:
                     raise ReplayRuntimeConflict("fill time exceeds replay snapshot")
+                visible = {
+                    point.row.key.symbol.replace("SYNTH-", "SYN_", 1)
+                    for point in snapshot.read(decision_time=snapshot.as_of)
+                }
+                if fill.instrument not in visible:
+                    raise ReplayRuntimeConflict(
+                        "frozen snapshot lacks market data for the filled instrument"
+                    )
                 if binding[1] is not None and binding[1] != fill.run_id:
                     raise ReplayRuntimeConflict("fill run binding mismatch")
                 if binding[1] is None:
