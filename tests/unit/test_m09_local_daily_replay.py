@@ -32,6 +32,65 @@ def _csv(tmp_path: Path) -> Path:
     return path
 
 
+LIMIT_CSV = """日期,股票代码,开盘,收盘,最高,最低,成交量,成交额
+2025-01-02,600000,10.00,10.00,10.00,10.00,1000,10000
+2025-01-03,600000,11.00,11.00,11.00,11.00,1000,11000
+2025-01-06,600000,10.80,10.80,10.80,10.80,1000,10800
+"""
+
+SUSPENDED_CSV = """日期,股票代码,开盘,收盘,最高,最低,成交量,成交额
+2025-01-02,600000,10.00,10.00,10.00,10.00,1000,10000
+2025-01-03,600000,10.50,10.50,10.50,10.50,0,0
+2025-01-06,600000,10.40,10.40,10.40,10.40,1000,10400
+"""
+
+
+def _write(tmp_path: Path, name: str, rows: str) -> Path:
+    path = tmp_path / name
+    path.write_text(rows, encoding="utf-8")
+    return path
+
+
+def test_limit_up_day_does_not_fill_a_buy(tmp_path: Path) -> None:
+    source = _write(tmp_path, "limit.csv", LIMIT_CSV)
+
+    def run(name: str, threshold: int, enforce: bool) -> str:
+        return run_local_replay(
+            source,
+            database=tmp_path / f"{name}.sqlite",
+            run_id=RUN,
+            account_id=ACCOUNT,
+            threshold_ticks=threshold,
+            enforce_constraints=enforce,
+        )
+
+    enforced = run("enforced", 1100, True)
+    without_signal = run("no-signal", 100_000, True)
+    unconstrained = run("unconstrained", 1100, False)
+    assert enforced == without_signal
+    assert unconstrained != enforced
+
+
+def test_suspended_day_never_fills_a_buy(tmp_path: Path) -> None:
+    source = _write(tmp_path, "suspended.csv", SUSPENDED_CSV)
+
+    def run(name: str, threshold: int, enforce: bool) -> str:
+        return run_local_replay(
+            source,
+            database=tmp_path / f"{name}.sqlite",
+            run_id=RUN,
+            account_id=ACCOUNT,
+            threshold_ticks=threshold,
+            enforce_constraints=enforce,
+        )
+
+    enforced = run("enforced", 1050, True)
+    without_signal = run("no-signal", 100_000, True)
+    unconstrained = run("unconstrained", 1050, False)
+    # The matcher also refuses zero-volume bars, so both paths leave the ledger empty.
+    assert enforced == without_signal == unconstrained
+
+
 def test_local_bars_complete_a_replay_run(tmp_path: Path) -> None:
     database = tmp_path / "replay.sqlite"
     digest = run_local_replay(_csv(tmp_path), database=database, run_id=RUN, account_id=ACCOUNT)

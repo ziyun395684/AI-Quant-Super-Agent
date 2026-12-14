@@ -790,3 +790,8 @@
 - 新增 `poc/backtest/local_daily_constraints.py`：`limit_band`/`limit_prices`（主板10%、创业板/科创板20%、北交所30%、ST 5%，按分 `ROUND_HALF_UP`）、`classify_day`/`classify_local_daily`（停牌/涨停/跌停/正常与可买可卖判断，首日无前收盘不限）、`TPlusOneInventory`（当日买入次日才可卖，FIFO 扣减）、`ConstraintRejected`。
 - 测试 `tests/unit/test_m07_local_daily_constraints.py` 6 项（含真实 `D:\操盘\_bt\data\600000.csv` 1199 个交易日全部分类，均为正常）；全量 `pytest tests/unit -q --basetemp %TEMP%\aqs-pytest-full18 -p no:cacheprovider` → 624 passed / 57.16s（p311）；ruff check/format 通过；`openspec validate m07-synthetic-pit-accounting --strict` → valid。
 - 边界：仅约束分类与 T+1 库存库，尚未接入撮合/回测循环；历史制度变更、ST 标记、新股无涨跌幅期与期货保证金/换月仍属 M07-02/AT04 正式验收。
+
+## 2026-12-14 — 本地回放接入 A 股买入约束（M09 本地机制）
+- `poc/replay/local_daily_replay.py`：`run_local_replay` 增加 `enforce_constraints: bool = True`，逐日按前一收盘计算状态，涨停或停牌日不提交买入；停牌日另有撮合器零成交量拒绝兜底。正常日与既有测试行为不变。
+- 测试 `tests/unit/test_m09_local_daily_replay.py` 新增 2 项（涨停日不成交且账本与无信号一致；停牌日各路径均不成交）；全量 `pytest tests/unit -q --basetemp %TEMP%\aqs-pytest-full19 -p no:cacheprovider` → 626 passed / 134.58s（p311）；ruff 通过；OpenSpec `m09-synthetic-replay-clock` 任务 7.3 + 新 Requirement。
+- 边界：M07 固定收盘夹具未接入约束；T+1 在单向买入回放中无效果；正式 M09-V 仍未通过。

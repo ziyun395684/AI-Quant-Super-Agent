@@ -11,6 +11,7 @@ from hashlib import sha256
 from pathlib import Path
 
 from poc.backtest.local_daily_close import build_close_version, close_ticks
+from poc.backtest.local_daily_constraints import Tradability, classify_day
 from poc.data.local_daily import read_daily_csv
 from poc.data.synthetic_snapshot_store import SyntheticSnapshotStore
 from poc.replay.synthetic_matching import SyntheticBar, SyntheticLimitOrder, match_limit_order
@@ -31,10 +32,13 @@ def run_local_replay(
     threshold_ticks: int = 700,
     start: datetime | None = None,
     end: datetime | None = None,
+    enforce_constraints: bool = True,
 ) -> str:
     """Tick every selected trading day once and return the completion digest.
 
-    A fill is simulated on any day whose close is at or above ``threshold_ticks``.
+    A fill is simulated on any day whose close is at or above ``threshold_ticks``
+    and, when ``enforce_constraints`` is set, that is buyable under A-share daily
+    rules: suspended (zero volume) and limit-up days do not fill.
     """
     version, schedule = build_close_version(csv_path)
     selected = [
@@ -44,7 +48,15 @@ def run_local_replay(
     ]
     if len(selected) < 2:
         raise LocalReplayRejected("at least two trading days are required")
-    bars = {bar.available_at: bar for bar in read_daily_csv(csv_path)}
+    parsed = read_daily_csv(csv_path)
+    bars = {bar.available_at: bar for bar in parsed}
+    tradability: dict[datetime, Tradability] = {}
+    previous_close: int | None = None
+    for bar in parsed:
+        code = bar.instrument.removeprefix("SYN_")
+        close = close_ticks(bar.close)
+        tradability[bar.available_at] = classify_day(code, previous_close, close, bar.volume_lots)
+        previous_close = close
     store = SyntheticSnapshotStore(database)
     snapshots = tuple(store.save(version.freeze((key,), as_of=moment)) for key, moment in selected)
     runtime = SyntheticReplayRuntime(database)
@@ -55,7 +67,12 @@ def run_local_replay(
     for ordinal, (snapshot_id, (_, moment)) in enumerate(zip(snapshots, selected, strict=True), 1):
         fill = None
         bar = bars.get(moment)
-        if bar is not None and previous is not None and close_ticks(bar.close) >= threshold_ticks:
+        if (
+            bar is not None
+            and previous is not None
+            and close_ticks(bar.close) >= threshold_ticks
+            and (not enforce_constraints or tradability[bar.available_at].buyable)
+        ):
             order = SyntheticLimitOrder(
                 run_id=order_run,
                 ordinal=ordinal,
