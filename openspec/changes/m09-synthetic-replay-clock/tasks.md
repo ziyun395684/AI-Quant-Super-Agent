@@ -38,3 +38,7 @@
 - [x] 6.3 Verify complete contiguous runtime receipt coverage against frozen plan before replay continuation or redelivery; reject missing receipt, wrong snapshot and malformed digest without advancing cursor. 本地合成回归验证通过：本地验证 2026-12-14（pytest tests/unit，525 passed，p311）。摘要格式检查 is not cryptographic proof of historical payload integrity.
 
 - CI 49098314422 reported 517 passed and two M04 migration failures; no M09 failures reported. Full batch remains unaccepted until green CI.
+
+## 7. 回放完成摘要作为 G7-A 证据（2026-12-14，本地）
+
+- [x] 7.1 让 M09 回放运行摘要进入准入证据链：`SyntheticReplayRuntime.completion_digest(run_id, *, account_id)` 仅在全部冻结时点已消费、回执连续且账户绑定一致时返回摘要，摘要绑定计划摘要、回执与账户现金/持仓/账本条目；新增测试把该摘要作为 `Gate.G7_A` 工件提交 M10 结构校验。本地验证 2026-12-14（`pytest tests/unit`，p311，550 passed）。不含真实撮合、独立审计或正式 G7-A 判定。

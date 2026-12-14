@@ -698,3 +698,10 @@
 - 测试：新增 `tests/unit/test_m04_task_priority.py` 6 项；M04 相关 48 项通过；全量 `pytest tests/unit`（p311，`--basetemp %TEMP%\aqs-pytest-full4 -p no:cacheprovider`）→ 546 passed / exit 0 / 32.72s。Ruff（`.tools/uv` 的 `uvx ruff format/check --fix`）三个变更文件通过。
 - OpenSpec `m04-task-state-machine`：spec 新增「七级优先级与幂等创建」Requirement 与 3 个 Scenario；tasks 新增 9.1（已勾选，含实现与测试证据）与 9.2（AUT-013 三种自主运行模式，待 M02 全局模式权威与受保护身份）。`docs/PRD-REQUIREMENT-TRACE-INDEX.md` 的 AUT-008 更新为本地机制已验证。
 - 边界：纯本地 SQLite 合成机制，无真实 Worker、预算联动、跨模块调度公平性或健康度加权；AUT-013 三种模式未实现。未推送，按本地节奏提交一次。
+
+## 2026-12-14 — M09 回放完成摘要接入 G7-A 证据（本地开发）
+- 动机：M15 交接与 M10 准入测试里的 G7-A 工件此前直接取自回放时钟的冻结计划摘要，M09 实际撮合/账户账本运行结果没有进入证据链，回放跑完且账本一致无法被证据引用。
+- 实现：`poc/replay/synthetic_runtime.py` 新增 `completion_digest(run_id, *, account_id)`，在只读连接内复验冻结计划摘要，要求全部时点已消费、回执序号 1..N 连续且账户绑定一致，再把计划摘要、版本、回执与账户现金/已实现盈亏/持仓/账本条目数规范化后取 SHA-256；未完成的运行、账户不符或回执缺口一律拒绝。
+- 测试：新增 `tests/unit/test_m09_m10_replay_admission.py` 4 项（未完成拒绝、账户绑定与可复现、账本状态不同则摘要不同、摘要作为 `Gate.G7_A` 工件通过 M10 结构校验）。全量 `pytest tests/unit`（p311，`--basetemp %TEMP%\aqs-pytest-full5 -p no:cacheprovider`）→ 550 passed / exit 0 / 39.72s。Ruff（`.tools/uv` 的 `uvx ruff format/check`）变更文件通过。
+- OpenSpec `m09-synthetic-replay-clock`：spec 新增「回放运行完成摘要可作为 G7-A 证据引用」Requirement 与 3 个 Scenario；tasks 新增 7.1（已勾选，附实现与测试证据）。`openspec validate m09-synthetic-replay-clock --strict` → valid。
+- 边界：仍是本地合成回放与结构校验，未接真实撮合、独立证据源或正式 G7-A 判定；M15 交接的 `replay_digest` 仍来自回放时钟，切换到完成摘要需后续批次显式改装。
