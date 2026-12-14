@@ -23,10 +23,11 @@
 - 仅 `archive/local-master` 才有的内容：`docs/poc-reports/S1-01-evidence/` 中 15 个被引用的证据文件已补入 `develop`（eabd809），其余未引用证据随 `archive/local-master` 保留。
 - `git fsck` 无不可达提交；`.gitignore` 的凭证排除规则（`/.env`、`/.secrets/`、`*.pem`、`*.key`、`*.p12`、`*.pfx`）保持有效。
 
-## 删除 GitHub 仓库后
+## GitHub 仓库已删除（2026-12-14）
+
+`ziyun395684/AI-Quant-Super-Agent` 已由仓库所有者删除，`gh api` 返回 404；本地已执行 `git remote remove origin`，当前无任何远端。全部内容保留在 `develop`、`archive/*` 与 `../aqs-git-archive-20261214.bundle`。
 
 ```powershell
-git remote remove origin        # 远端引用随之消失，内容已在 archive/* 与 bundle 中
 git remote add origin <新地址>  # 需要重新托管时执行，默认只推 develop
 ```
 
