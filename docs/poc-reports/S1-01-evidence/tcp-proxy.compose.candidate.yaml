@@ -1,0 +1,37 @@
+services:
+  mysql:
+    ports: !reset []
+  tcp-proxy:
+    image: docker.io/library/haproxy:3.4.9-alpine3.25@sha256:adf4835176024452290aa3da19651f056fa9ac81957269b2b267e04d2fc4cf2e
+    container_name: aqs-poc-tcp-proxy
+    restart: "no"
+    user: "99:99"
+    command: ["-W", "-db", "-f", "/usr/local/etc/haproxy/haproxy.cfg"]
+    ports:
+      - "127.0.0.1:13306:3306"
+    volumes:
+      - ./docs/poc-reports/S1-01-evidence/tcp-proxy.haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 128m
+    cpus: 0.25
+    pids_limit: 64
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"
+    depends_on:
+      mysql:
+        condition: service_healthy
+    networks:
+      - aqs-poc-network
+      - aqs-poc-access
+networks:
+  aqs-poc-access:
+    name: aqs-poc-access
+    internal: true
+

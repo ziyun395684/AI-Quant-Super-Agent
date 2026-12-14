@@ -1,0 +1,25 @@
+{
+  "tag": "3.4.9-alpine3.25",
+  "digest": "sha256:adf4835176024452290aa3da19651f056fa9ac81957269b2b267e04d2fc4cf2e",
+  "os": "linux",
+  "architecture": "amd64",
+  "layer_sizes_bytes": [
+    3870084,
+    787825,
+    970,
+    15925958,
+    446,
+    32
+  ],
+  "compressed_total_bytes": 20585315.0,
+  "manifest_annotations": {
+    "com.docker.official-images.bashbrew.arch": "amd64",
+    "org.opencontainers.image.base.digest": "sha256:9a02d613f3a6d99870f9a9dd74a8cd2fe7cd1e61ff8d0b44381464e26b8b8d0d",
+    "org.opencontainers.image.base.name": "alpine:3.25",
+    "org.opencontainers.image.created": "2026-12-08T01:18:37Z",
+    "org.opencontainers.image.revision": "83d9010d84ce2a3e35f741449f7722ea83a7f4a3",
+    "org.opencontainers.image.source": "https://github.com/docker-library/haproxy.git#83d9010d84ce2a3e35f741449f7722ea83a7f4a3:3.4/alpine",
+    "org.opencontainers.image.url": "https://hub.docker.com/_/haproxy",
+    "org.opencontainers.image.version": "3.4.9-alpine"
+  }
+}

@@ -1,0 +1,4 @@
+# Command: docker compose -p aqs-poc -f infrastructure/compose.poc.yaml -f docs/poc-reports/S1-01-evidence/tcp-proxy.compose.candidate.yaml config --format json
+ExitCode: 0
+Output handling: parsed locally; only non-secret service/network/port/security/volume fields recorded in tcp-proxy-compose-effective-summary.json.
+Confirmed: MySQL has no host port mapping in the candidate effective configuration; MySQL remains on aqs-poc-network and mysql_data:/var/lib/mysql; proxy alone publishes 127.0.0.1:13306 -> 3306/tcp; both networks are internal=true.

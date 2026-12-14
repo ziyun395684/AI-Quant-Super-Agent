@@ -1,0 +1,16 @@
+# Candidate image preflight evidence
+Date: 2026-12-12 Asia/Shanghai
+Remote read-only command: docker manifest inspect --verbose docker.io/library/haproxy:3.4.9-alpine3.25
+ExitCode: 0
+Source: Docker Official Image docker.io/library/haproxy; source revision 83d9010d84ce2a3e35f741449f7722ea83a7f4a3; Alpine 3.25.
+Tag: 3.4.9-alpine3.25
+Platform: linux/amd64
+Manifest digest: sha256:adf4835176024452290aa3da19651f056fa9ac81957269b2b267e04d2fc4cf2e
+Compressed layer sizes (bytes): 3,870,084 + 787,825 + 970 + 15,925,958 + 446 + 32 = 20,585,315 bytes (~19.63 MiB); excludes manifest/config and transfer overhead. This is an estimate of compressed layer transfer, not final on-disk Docker storage.
+Official Dockerfile (fetched read-only from source revision): HTTP 200; confirms addgroup gid 99, adduser uid 99 and USER haproxy.
+HAProxy upstream LICENSE read-only check returned HTTP 200: core is GPL version 2; exportable include files are LGPL. This does not establish the full Alpine/image component license inventory, which remains pending.
+Command: docker image inspect docker.io/library/haproxy:3.4.9-alpine3.25
+ExitCode: 1
+Result: candidate tag is absent locally; command did not pull it
+No image layers were pulled. No full SBOM review or CVE scan was performed.
+

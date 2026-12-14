@@ -1,0 +1,14 @@
+{
+  "requestedReference": "docker.io/library/mysql:8.4.13.1@sha256:d749cff259216c79bc22f77d1f1cbbe8a4673cfa22d9ad810fa4119b03e183e1",
+  "imageId": "sha256:1e675fcd2f5817c01d4f8ec4546d34b4508fe7462e333a93ee9a79ef252e9280",
+  "os": "linux",
+  "architecture": "amd64",
+  "sizeBytes": 802531703,
+  "repoDigests": [
+    "mysql@sha256:d749cff259216c79bc22f77d1f1cbbe8a4673cfa22d9ad810fa4119b03e183e1"
+  ],
+  "inspectLabelsPresent": false,
+  "pulledUtc": "2026-12-12T02:16:12.4537138Z",
+  "actualContainerVersionVerified": false,
+  "note": "Image metadata only; no container started, so runtime SQL version was not queried."
+}

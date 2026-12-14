@@ -1,0 +1,2 @@
+# Command: docker compose -p aqs-poc -f infrastructure/compose.poc.yaml -f docs/poc-reports/S1-01-evidence/tcp-proxy.compose.candidate.yaml config --quiet
+# ExitCode: 0

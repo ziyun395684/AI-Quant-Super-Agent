@@ -1,0 +1,4 @@
+Date: 2026-12-12 Asia/Shanghai
+GET https://raw.githubusercontent.com/docker-library/haproxy/83d9010d84ce2a3e35f741449f7722ea83a7f4a3/3.4/alpine/Dockerfile -> HTTP 200
+Relevant source lines (read-only): addgroup --gid 99 --system haproxy; adduser ...; USER haproxy
+No source/image build was performed.

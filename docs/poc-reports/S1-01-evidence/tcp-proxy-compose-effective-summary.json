@@ -1,0 +1,42 @@
+{
+  "mysql_ports": "none",
+  "mysql_networks": [
+    "aqs-poc-network"
+  ],
+  "mysql_volume_mounts": [
+    "mysql_data:/var/lib/mysql"
+  ],
+  "proxy_image": "docker.io/library/haproxy:3.4.9-alpine3.25@sha256:adf4835176024452290aa3da19651f056fa9ac81957269b2b267e04d2fc4cf2e",
+  "proxy_ports": [
+    {
+      "host_ip": "127.0.0.1",
+      "published": "13306",
+      "target": 3306,
+      "protocol": "tcp"
+    }
+  ],
+  "proxy_user": "99:99",
+  "proxy_read_only": true,
+  "proxy_cap_drop": [
+    "ALL"
+  ],
+  "proxy_security_opt": [
+    "no-new-privileges:true"
+  ],
+  "proxy_cpu": 0.25,
+  "proxy_mem_limit": "134217728",
+  "proxy_networks": [
+    "aqs-poc-access",
+    "aqs-poc-network"
+  ],
+  "networks": [
+    {
+      "name": "aqs-poc-access",
+      "internal": true
+    },
+    {
+      "name": "aqs-poc-network",
+      "internal": true
+    }
+  ]
+}

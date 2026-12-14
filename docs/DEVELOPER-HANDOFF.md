@@ -5,14 +5,14 @@
 ## 接管顺序
 - clone/checkout develop（不要从 main 初始化重做），检查 git status、实际目录和 HEAD。保留历史及用户本地修改。
 - 读取 AGENTS.md、MASTER_TODO.md、DEVELOPMENT_PROGRESS.md、BLOCKERS.md、ACCEPTANCE_CRITERIA.md、docs/DECISIONS.md、docs/PRD.md、docs/SAD.md、docs/DEVELOPMENT_PLAN.md、docs/ACCEPTANCE.md、docs/POC_PLAN.md、docs/DEVELOPMENT_POLICY.md、docs/PRD-REQUIREMENT-TRACE-INDEX.md、对应 OpenSpec 与项目 Skills。
-- 原始编号索引与 PRD 中 196 个唯一编号一致（含16项TBD），但仅为初步映射，非验收清单完成证明。docs/modules/ 缺失，原始详细规格及未编号条款待补；不凭空补造。原型 prototypes/aqs-high-fidelity-v2.0.html 已归档，视觉参考，不是真实业务数据。
+- 原始编号索引与 PRD 中 196 个唯一编号一致（含16项TBD），但仅为初步映射，非验收清单完成证明。Git 基线缺少 docs/modules/，但已从本地原始资料目录恢复11份模块文件并核对SHA-256；研发工作台V1.0原始全文、附件与未编号条款仍待核实；不凭空补造。原型 prototypes/aqs-high-fidelity-v2.0.html 已归档，视觉参考，不是真实业务数据。
 
 ## 实际状态
 M00/M01 限定 PoC 验收通过；M02–M16 仍有未完成项；M17-V 未通过。最近 M04 迁移修复、M09 回执覆盖、M08/M10 代码摘要绑定与审计链、M10/M15 证据包校验、M10/M11 失效恢复均已有 CI 通过的合成切片。完整候选身份绑定、独立审计部署、正式业务接线仍未验。旧进度中的 CI pending 以实际运行结果为准。队列 .github/aqs-queue.json 已确认包含与较新合成代码切片重叠的旧排队任务，仅为非权威规划器，不作为验收依据。
 
 ## 本次仓库核查与恢复边界
-- 2026-12-13 GitHub 读取：develop 整理前 HEAD 94801d825dfd70d3fd6a672c42409b034ba73521；默认 main，另有 source-import；main/develop 已分叉，禁止自动合并。递归树共469个被跟踪文件，OpenSpec 25个开放变更、2个已归档；开放变更具有 proposal/design/tasks/specs 基本文件，但未逐个执行CLI验收。
-- 原始 `docs/modules/` 在 develop、main 和 source-import 分支树中均未找到；此前引用的 `resources.md`、`safety.md`、研发工作台 V1.0 原文至少应列入原始来源恢复清单。不能编造正式规格。
+- 2026-12-13 GitHub 读取：develop 整理前 HEAD 94801d825dfd70d3fd6a672c42409b034ba73521；默认 main，另有 source-import；main/develop 已分叉，禁止自动合并。递归树共469个被跟踪文件，OpenSpec 25个开放变更、1个已归档；开放变更具有 proposal/design/tasks/specs 基本文件，但当时未逐个执行CLI验收。当前固定CLI全量结构验证结果见下方续跑记录。
+- 原始 `docs/modules/` 在 develop、main 和 source-import 分支树中均未找到；`resources.md`、`safety.md`、研发工作台 V1.0 全文及未知附件的恢复范围见 [`SPECIFICATION-GAPS.md`](SPECIFICATION-GAPS.md)。不能编造正式规格。
 - 唯一 PRD 编号静态对账：`docs/PRD.md` 196个，索引196个，集合完全一致，包含16项TBD；并不证明未编号条款、SAD、缺失模块全文及原始验收均已映射。
 - 本次工具限制：GitHub connector 可读写私有仓库，但独立终端 `git ls-remote https://github.com/...` 失败（`Could not resolve host: github.com`），故未建立可运行的完整工作树；Python/Node/CLI/OpenSpec严格校验、全量链接与凭证扫描、`git status` 均 NOT_RUN。最后业务 CI 49099064585 只针对 a80fb5c。
 - 目录与命令：当前仓库根目录即工程根；Python 3.11，`python -m pytest tests/unit -q`；`cd frontend && npm ci && npm run build`（TypeScript检查+Vite构建）；`python scripts/validate_skills.py`；OpenSpec通过 `.tools/openspec` 的固定2.4.0 CLI按 change 严格校验；Docker前仅在审查服务/数据隔离后执行 `docker compose -p aqs-poc -f infrastructure/compose.poc.yaml config --quiet`。真实MySQL集成测试需先检查隔离夹具，不触碰生产或现有重要数据。
@@ -29,7 +29,7 @@ D01–D10 优先：十 Agent、十大中心、唯一公共群聊、六类动态�
 
 ### 基线与边界
 - 从远端重新核对 `develop`：`3f44d3328900d55f4eeadc063192fa4e087b8e82`；远端回读仍为同一 SHA。使用独立干净 worktree `C:\Users\hbq\.codex\worktrees\repo-cleanup\aqs-poc`。原工作区位于 `master` 且有未提交改动，未触碰、清理、复制或提交；本轮不合并分支。
-- 远端 `develop/main/source-import` 树及本地可见的 Git 历史均没有 `docs/modules/`。原始模块规格仍缺失，不能从 PRD/SAD摘要反推正式规格；来源恢复继续 OPEN。
+- 远端 `develop/main/source-import` 树及本地可见 Git 历史均没有 `docs/modules/`；已从同一工作区原始资料目录恢复11份副本并逐文件SHA-256核对（见 `docs/modules/README.md`）。研发工作台V1.0原文、完整目录版本历史及未知附件仍未恢复；不能从PRD/SAD摘要反推缺失内容。
 - 本地 OpenSpec 锁定包实际版本 2.4.0；CLI `list --all --json` 在本分支解析到 **25 个开放变更和1个归档变更**（不是此前文档记载的2个归档）。归档目录中的唯一变更任务全完成；其余不因结构整理而归档。
 
 ### 本轮整理与验证证据
@@ -48,7 +48,53 @@ D01–D10 优先：十 Agent、十大中心、唯一公共群聊、六类动态�
 
 ### 下一步
 1. 逐项审查 MASTER_TODO 与 25 个 OpenSpec 开放变更的需求编号、代码、真实测试/证据和状态，不把 `tasks.md` 勾选等同验收；先处理引用证据缺失和规划器状态对账。
-2. 向原始资料保管方恢复 `docs/modules/` 原文及研发工作台 V1.0 规格；在取得前只维护缺失清单，不重建假规格。
-3. 评估固定 OpenSpec CLI 的3项高危依赖告警，选择经验证且兼容项目 schema 的安全处置；完成全仓/历史凭证扫描及配置安全检查。
+2. 对恢复的11份模块规格逐项核版本适用性并映射；向原始资料保管方确认研发工作台 V1.0 全文、完整目录清单/版本历史及未知附件。
+3. 复核 `.tools/openspec` 的 `tar@8.1.8` override 随上游版本更新的兼容性；完成全仓/历史凭证扫描及配置安全检查。
 4. 继续 M02/M03 中 READY 的独立任务，按原编号写实现、回归、报告；受保护身份、真实数据/模型授权、发布供应链及其他外部阻塞单独保留。
 5. 只有完成全面内容对账、链接/安全扫描、正式集成和 M17-V 验收后，才可签发最终交接。
+
+
+## 本地整理续跑检查点（2026-12-13；尚未提交/推送）
+
+- 当前整理工作树：`C:\Users\hbq\.codex\worktrees\repo-cleanup\aqs-poc`，`develop` HEAD `5e4bf13e20f1198114c703e28157f6a46a784500`。本轮初次 `git fetch` 遇 TLS EOF；使用 HTTP/1.1 重试成功，实时刷新后的 `origin/develop` 与 HEAD 同为该 SHA。随后 `git ls-remote` 再遇 TLS EOF。
+- 已在此 worktree 恢复 `S1-01-MYSQL-REPORT.md` 的15个历史证据目标及本地校验 README；逐项 SHA-256 对源文件一致，链接检查 228个 Markdown/HTML 文件、0缺失相对目标。来源 master 的未提交工作区未更动。B10 仅本地待提交，不关闭远端阻塞。
+- 本轮验证：p311 Python 3.11.17 `pytest tests/unit -q --basetemp artifacts/pytest-tmp`：525 passed / exit 0；前端 Node 22.23.1 `npm ci` 和 `npm run build`：exit 0；技能验证 12/12；OpenSpec CLI 2.4.0 全量严格验证 26/26、0 findings；`git diff --check` exit 0。完整限定、失败尝试及命令见 `DEVELOPMENT_PROGRESS.md` 最新段。
+- 当前状态不是 V1.0 完成：M02–M16未全部验收，M17-V未通过；模块规格副本已在本地恢复但未提交；研发工作台 V1.0 全文仍缺失（B04），B09本地依赖树风险已缓解（升级复核待做），B10远端缺失仍开放。此次本地未提交，无 CI；没有任何远端推送。
+- 后续：完成本地差异/来源复核与独立快照链接回归；按需继续 OpenSpec—代码—证据状态对账。继续更新本 handoff、进度和阻塞台账。绝不触碰原 `master` 工作区的未提交/未跟踪内容。
+
+## 本地仓库整理续跑（2026-12-13；按用户要求暂不提交）
+- 用户明确要求：仓库整理完成前在本地准备；完成后不要立即提交，等待用户清空 GitHub 仓库后再另行确认提交。不得推送、不得自行清空远端。
+- 整理 worktree `C:\Users\hbq\.codex\worktrees\repo-cleanup\aqs-poc`，分支 `develop`，HEAD/已刷新 `origin/develop` 均为 `5e4bf13e20f1198114c703e28157f6a46a784500`。此前继续核查时仍只有预期本地整理改动，无其他会话冲突；原 `master` 工作区不触碰。
+- 新验证：临时目录隔离安装 `@fission-ai/openspec@2.4.1`，版本查询成功；在项目目录运行 `validate --all --strict --no-interactive --report findings`，26 items passed、0 failed。临时依赖 `npm audit` 仍报3 high / 0 critical，故不升级、不覆盖、不降级固定CLI；B09保持OPEN。
+- 整理根 `.gitignore` 中重复的导入目录规则，保留原忽略语义和本地工具/工件忽略边界；无文件删除。
+- 证据关键词扫描只发现 `20261212-runtime-blocker.md` 文字说明曾本地读取 secrets、未输出；未发现匹配的凭证格式。该启发式结果不能替代全面秘密扫描。Gitleaks/Detect-Secrets、全Git历史秘密扫描仍 NOT_RUN。
+- 尚未达到“仓库全面整理完成”：模块规格副本已恢复且有哈希清单（见 `docs/modules/README.md`）；研发工作台 V1.0 原文仍缺失（B04）；B09依赖安全告警和 B10证据远端缺失仍开放；全面配置/安全审计、集成测试、M17-V均未完成。当前变更仅在本地，未提交、未推送。
+- 下一步：复查 `.gitignore` 语义、所有差异与新增证据；重新运行 Markdown/HTML 内链扫描、OpenSpec严格校验、技能检查及 `git diff --check`；按实际结果更新检查点。整理完成后停在未提交状态，等待用户通知远端已清空并明确后续提交/同步方式。
+
+### 本地整理验证补记
+- 最近静态校验：228份 Markdown/HTML，58条本地相对链接，缺失0；9 JSON、31 YAML（含 Docker Compose `!reset` tag）、1 TOML语法解析通过；`.gitignore` 关键秘密/工件忽略规则逐项检查通过；项目技能12/12，OpenSpec严格验证26/26，`git diff --check`通过。
+- 未重跑此前已通过的525 Python单测与前端构建，因为新增改动限于 `.gitignore` 与文档；CI无触发。全历史秘密扫描、安全工具扫描仍 NOT_RUN。
+- 现在仍只是本地预备整理，未提交/推送；等待用户清空GitHub仓库后再按用户指示处理提交。不可将“整理文档/静态检查通过”描述为M17-V或仓库全部业务验收完成。
+- OpenSpec初步状态盘点（官方 CLI 2.4.0）：25个 active changes、1个 archived；active tasks共161项，其中110已勾选、51未勾选，4项变更全勾选。此为checkbox元数据，不是需求/代码/测试验收；MASTER_TODO按里程碑聚合也不能直接视为逐任务等价。完整逐项追踪仍是整理未完成事项，保持所有现状，不据此关闭验收或归档。
+- 文档/入口复核：文件哈希未发现完全重复 Markdown；root README 为正式入口、PROJECT_README 为迁移指引，B2.1/B2.2 INSTALL 是安装包历史说明。scripts 内工具至少有测试/报告/脚本引用或为规划器/验证器；未发现可安全删除的废弃脚本，因此均保留。
+
+
+## 对账续跑检查点（2026-12-13；未提交/未推送）
+- 本轮核对 OpenSpec M02 recovery 变更的 scope/tasks 与应用层、证据验证器、控制事务及对应测试。确认当前实现会在证据/权限通过后由 STOPPED 直接转 RUNNING；没有持久化 RECOVERING 和逐服务分阶段释放。
+- 该缺口已由现有 OpenSpec 3.2 明确保留为 PARTIAL/BLOCKED，并列出 B07身份/证据/受保护部署及 M04/M06/M09出口联动补验条件。它不是隐藏的代码/任务状态冲突；不得勾选3.2或据此关闭变更。此轮未改业务代码、未重跑测试。
+- 全部25个开放变更的逐项需求—代码—测试—证据对账仍未完成。下一步从 M02 其余开放变更及其外部阻塞映射继续，并在每个切片仅依据可核实证据修正状态；保持本地未提交，远端仓库由用户处理。
+
+
+## 最新续跑检查点（2026-12-13；本地未提交）
+- 已重新确认整理 worktree 位于 `develop`，HEAD `5e4bf13e20f1198114c703e28157f6a46a784500`，与当前 `origin/develop` 跟踪状态一致；本轮所有修改仍仅在本地，未提交、未推送。
+- B09 本地缓解已固化：`.tools/openspec/package.json` 增加 `overrides.tar=8.1.8` 并重建锁文件。Node v22.23.1 / npm 10.9.8；`npm ls @fission-ai/openspec skills tar` 确认 OpenSpec 2.4.0 → skills 1.9.0 → tar 8.1.8；`npm audit --json` 0 漏洞；CLI 版本仍2.4.0；在仓库根以严格模式验证 OpenSpec 26/26通过。该缓解不等于完整供应链审计，也需在上游版本更新时复核。
+- 修正文档中 B09 状态与工具链事实不一致的旧表述；B04规格原文完整性与B10远端证据可移植性仍开放。
+- 缺失历史证据引用的逐项清单见 [`OPENSPEC-EVIDENCE-PORTABILITY.md`](OPENSPEC-EVIDENCE-PORTABILITY.md)：25个开放变更中，78条已勾选路径引用有21条指向不可达的忽略工件。未逐份通过敏感信息/授权审查前不恢复、不跟踪。下一步完成OpenSpec需求—实现—测试/报告对账及全仓路径、配置、差异复核。Gitleaks/全Git历史扫描、正式系统验收和 M17-V 未执行/未通过，不可宣称最终交付。
+
+### 本轮续跑验证结果
+- 最新 fetch 后 `develop` 与 `origin/develop` 同为 `5e4bf13e20f1198114c703e28157f6a46a784500`；所有整理成果保持本地未提交/未推送。
+- OpenSpec 安全工具复现：在 `.tools/openspec` 执行 `npm ci --ignore-scripts --no-audit --no-fund` exit 0（61 packages）；`npm audit --json` 0 vulnerabilities；`openspec --version` 2.4.0；根目录严格验证26/26通过。依赖树经 tar 8.1.8 override 缓解，非完整供应链审核。
+- `p311` `pytest tests/unit -q --tb=short --basetemp artifacts/pytest-tmp`：525 passed（30.80s）；前端 `npm ci`、`npm run build`（tsc+Vite）及 npm audit：exit 0、构建成功、0 vulnerabilities。
+- 链接与配置：241 Markdown/HTML、62相对链接、0缺失；8 JSON、30 YAML、1 TOML语法通过。主 Compose 和候选 Compose overlay 与基础文件合并后的 `docker compose config --quiet` 均通过。技能验证12/12；`git diff --check`通过。
+- 全历史秘密扫描、gitleaks/detect-secrets（本机未安装）、M02–M16正式集成与 M17-V 仍NOT_RUN/未通过。发现的21条 OpenSpec 忽略工件引用已单独列在 [`OPENSPEC-EVIDENCE-PORTABILITY.md`](OPENSPEC-EVIDENCE-PORTABILITY.md)，未盲目复制。
+- 根目录有一个遗留未跟踪、空 `package-lock.json`，根目录无 `package.json`；未删除或把它当依赖锁。整理范围与未提交清单见当前 `git status`。

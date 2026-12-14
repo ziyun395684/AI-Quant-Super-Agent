@@ -1,5 +1,9 @@
 {
+  "private": true,
   "dependencies": {
     "@fission-ai/openspec": "2.4.0"
+  },
+  "overrides": {
+    "tar": "8.1.8"
   }
 }

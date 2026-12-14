@@ -608,8 +608,8 @@
 - CI 49098836469 PASS for dossier verification and M15 delivery boundary. Added serialized pending-intent link gate, competing invalidation rejection, accurate completion count and injected outage/reopen recovery tests. CI pending; local SQLite only, no production bus or formal qualification.
 
 ## 2026-12-13 — 原始需求逐项对账启动
-- 基线 a80fb5c328c749451c8f3acf4ce6f71b26788f91，CI 49099064585 PASS。提取 PRD 原始编号表 211 条至 docs/PRD-REQUIREMENT-TRACE-INDEX.md，初步责任映射；尚未逐条验收，不新增业务代码。
-- 仓库无 docs/modules/，模块全文与无编号条款仍待核查。下一轮从 M02-01/M02-A 的 SEC/BUD/AT 证据核对开始，按 B2.2 独立 READY 规则推进。
+- 基线 a80fb5c328c749451c8f3acf4ce6f71b26788f91，CI 49099064585 PASS。初轮记录将 PRD 编号统计为211；后续独立核对更正为 PRD 与索引各196个唯一编号、集合一致（含16项TBD），见 docs/PRD-REQUIREMENT-TRACE-INDEX.md。仅为初步映射，尚未逐条验收。
+- 仓库无 docs/modules/；缺失来源线索和范围未知项见 docs/SPECIFICATION-GAPS.md。原文与未编号条款仍待恢复/核查。下一轮按 B2.2 独立 READY 规则推进。
 
 ## 2026-12-13 — 开发智能体交接
 最后业务 CI 49099064585 PASS；后续仅文档。M02 分阶段恢复仅源码核查，未实施、未测试，无会话内未提交代码。接管入口 docs/DEVELOPER-HANDOFF.md。
@@ -623,3 +623,54 @@
 - PARTIAL：Markdown本地链接扫描223文件，发现S1-01报告15条证据链接在develop快照缺失；证据文件仅见于原master工作区，不从该工作区直接搬运。PRD/追踪编号196项一致、16 TBD仍不代表完整需求验收。
 - BLOCKED/NOT_RUN：原始 `docs/modules/` 从远端develop/main/source-import及可见Git历史均未恢复；全历史秘密扫描、集成/真实业务及M17-V未运行/未通过。OpenSpec工具依赖 `npm audit` 3 high（0 critical），未盲目降级固定工具；前端 npm audit 为0。
 - 详见 `docs/DEVELOPER-HANDOFF.md` 的“仓库整理接管增量”及 `BLOCKERS.md` B09/B10。此记录不改变 M00/M01 限定PoC、M02–M16未闭合、M17-V未通过的验收状态。
+
+
+## 2026-12-13 — 本地仓库整理续跑（证据链接恢复）
+
+- 基线：独立本地 worktree `C:\Users\hbq\.codex\worktrees\repo-cleanup\aqs-poc`，分支 `develop`，HEAD `5e4bf13e20f1198114c703e28157f6a46a784500`；工作树起始干净。初次 `git fetch` 遇 TLS EOF；改用 HTTP/1.1 重试成功，刷新后的 `origin/develop` 与 HEAD 同为该 SHA。随后独立 `git ls-remote` 再遇 TLS EOF；未推送。原工作区 `master` HEAD `5ceec2395a47729eb3b90f65a4ab8ae0df960cc9` 有12个已跟踪改动文件、81个仅本地新增路径，保持未修改。
+- 将 `S1-01-MYSQL-REPORT.md` 引用的15个历史证据文件复制到独立 develop worktree；源/目标逐文件 SHA-256 一致。新增 `S1-01-evidence/README.md` 记录来源、散列与使用边界。仅常见凭证模式扫描未命中，不等于完整秘密或许可审查。B10 在提交、远端回读和干净克隆重验前保持 OPEN。
+- 本地链接静态扫描：228个 Markdown/HTML 文件、0个缺失相对链接（脚本未覆盖所有 Markdown 扩展语法）。
+- 固定 OpenSpec CLI 2.4.0：`openspec validate --all --strict --report findings`，exit 0，26/26通过、0项发现。项目技能验证：`python scripts/validate_skills.py`，exit 0，12/12通过。
+- Python：首次 pytest 默认临时目录落在 `%TEMP%\pytest-of-hbq`，因 Windows 权限导致 setup error；`conda run` 输出阶段还发生 GBK 编码异常，故不作为测试结果。改用 `C:\Users\hbq\.conda\envs\p311\python.exe`（Python 3.11.17，pytest 8.3.3）及仓库 ignored 路径 `artifacts/pytest-tmp` 后，`python -m pytest tests/unit -q --basetemp artifacts/pytest-tmp` exit 0，525 passed（34.56s）。
+- 前端：Node v22.23.1、npm 10.9.8；`npm ci` exit 0，审计0漏洞；`npm run build`（`tsc --noEmit` + Vite）exit 0。`git diff --check` exit 0。
+- 仅对本地文档/历史证据进行整理；不代表 M02–M17 或 V1.0 验收。OpenSpec工具依赖告警 B09、缺失原始模块规格/B04、全仓与全历史秘密扫描、CI及正式集成仍未完成或未运行。原始规格缺失清单已独立整理于 `docs/SPECIFICATION-GAPS.md`。
+- 下一步：审阅本地证据目录与差异；网络可用时刷新远端并做干净克隆链接重验；随后继续需求—OpenSpec—代码—测试证据对账，不触碰 master 用户修改。
+
+### 2026-12-13 — 本地整理续跑：依赖告警与配置复核
+- 依赖复核：当前固定 OpenSpec CLI 2.4.0 的 `npm audit` 为 3 high / 0 critical；隔离安装 2.4.1 后执行严格全量 OpenSpec 校验为 26/26 PASS，但依赖审计仍为 3 high / 0 critical（`skills` → `tar` 7.x；多项公告涉及 `<8.0.0`，另有 `<8.0.2`）。升级 2.4.1 无法消除告警；审慎保留已固定工具链，不做2.0降级或不兼容 major override。B09 保持 OPEN。
+- 整理 `.gitignore`：合并重复的导入项目规则，保留秘密、缓存、运行数据、全 `/artifacts/`、本地工具目录等忽略边界；没有删除或清理本地产物。
+- 对新增 S1-01 证据做常见秘密字样检索，仅发现报告说明性文字提及本地 secret，不发现凭证值；这不是全面扫描。Gitleaks/Detect-Secrets及全历史扫描仍 NOT_RUN。
+- 本批变更尚未提交（按用户要求等待 GitHub 仓库清空后再决定提交）；未推送、未清空任何 GitHub 内容。
+
+### 2026-12-13 — 本地整理验证复核
+- 文档链接：忽略生成目录及 HTML 根路径 `/...`（应用运行时路径）后，扫描228个 Markdown/HTML 文件、58条相对引用，缺失0。
+- 配置语法：9个 JSON、31个 YAML 和1个 TOML解析通过；Compose 历史候选 YAML 使用 Docker Compose `!reset` 扩展，复核扫描器按该扩展解析后31/31通过。解析通过不等于部署或供应链验收。
+- `.gitignore` 语义核验：`.env.example` 保持可跟踪；`.env`、`.secrets`、数据库、数据/工件、OpenSpec本地依赖继续忽略。`git diff --check`、项目技能12/12、OpenSpec严格校验26/26均通过。
+- 本轮只改整理配置与跟踪文档；未改业务代码，因此未重复运行525项单元测试或前端构建（两者在本整理工作树先前已通过，详见上方记录）。不运行CI、不提交、不推送。
+- OpenSpec/MASTER_TODO 初步状态对账（仅元数据）：CLI 当前列出25个开放变更、1个归档变更；开放变更tasks共161项，110项已勾选、51项未勾选，4个变更全勾选。该计数不等于需求验收；MASTER_TODO 阶段勾选为聚合门槛，不能按 checkbox 一对一对比。逐个关联原始需求、实现、测试和验收证据仍未完成，维持未完成并不得据此归档。
+- 文档/脚本入口复核：未发现完全相同的 Markdown 文档；根 `README.md` 为正式入口，`PROJECT_README.md` 明确为迁移占位导向，`B2.1/B2.2-INSTALL.md` 是发行/安装说明而非当前运行手册。`scripts/` 探针/验证工具有测试、报告或其他脚本引用；未确认废弃项，未删除脚本。
+
+
+## 2026-12-13 — OpenSpec/代码/证据对账续跑（仅本地整理）
+- 按当前 `openspec list --json` 与 `m02-recovery-evidence` 变更核对任务文本、`poc/security/application.py`、`poc/security/recovery.py`、`poc/security/control.py` 和对应单元/MySQL集成测试。结论：证据完整性、围栏绑定、事务内重验及摘要审计已有局部实现/测试；恢复仍在当前 `recover_with_evidence` 原子事务中从 STOPPED 直接进入 RUNNING，未见持久化 RECOVERING/分阶段释放状态。
+- 此状态与 OpenSpec 自身的非目标和未完成项一致：`m02-recovery-evidence` 3.2 仍未勾选，注明 PARTIAL/BLOCKED，并要求 B07 受保护身份/独立证据源/部署、M04/M06/M09出口联动就绪后补验。没有把合成证据、单元测试或 MySQL局部机制扩写成正式恢复验收；未改代码或任务勾选。
+- 本次只做只读对账，未重跑业务测试（代码未修改；此前525项记录范围不变），无新测试结果、无CI。仍需对25项开放变更逐项完成任务—需求—实现—测试—证据核查；当前仅完成M02恢复切片的复核，不能称全面对账完成。
+- 对本轮追加交接记录后做轻量复核：229个 Markdown/HTML 文件、58条相对链接，缺失0；OpenSpec 2.4.0 `validate --all --strict --no-interactive --report findings` 26/26 通过；`git diff --check` exit 0。没有执行全量业务回归或CI。
+
+
+## 2026-12-13 — 原始模块规格本地恢复
+- 在 `D:\quantity\ownerquanty\AI-Quant-Super-Agent\docs\modules` 找到11份原始设计输入文件，复制到当前 develop 整理 worktree 的 `docs/modules/`。逐文件对比源/目标 SHA-256，11/11 一致；哈希清单和适用边界见 `docs/modules/README.md`。没有改动源 master 工作区。
+- 规格含 V1.1 增强、候选项与延期能力提示；DECISIONS D01–D10、PRD及安全硬约束优先。恢复文件不等于需求实现/验收。研发工作台 V1.0 原文、附件/版本历史和未编号范围仍未确认，B04保持 OPEN；`SPECIFICATION-GAPS.md`、`BLOCKERS.md`、docs导航和本交接已修正为当前状态。
+- 本地整理改动仍未提交/推送。
+
+
+### 2026-12-13 — 本地整理续跑：工具链与证据可移植性
+- 刷新 `origin/develop`：fetch exit 0；本地 HEAD 与远端跟踪分支均为 `5e4bf13e20f1198114c703e28157f6a46a784500`。工作树含既有整理改动及本轮更新，未提交/推送。
+- B09本地处置：项目局部 `.tools/openspec/package.json` 添加 `overrides.tar=8.1.8`，锁文件重建；Node 22.23.1、npm 10.9.8。`npm ls` 显示 OpenSpec 2.4.0 → skills 1.9.0 → tar 8.1.8；`npm audit --json` 0漏洞；CLI版本2.4.0；`openspec validate --all --strict --no-interactive` 从仓库根 exit 0、26/26。仅关闭本地工具依赖树告警范围，不等同发布供应链安全验收；升级时须复核 override。
+- 状态对账发现：26项OpenSpec内容（1个已验证spec+25个开放change）中，78条已勾选任务路径引用有21条目标不在develop跟踪快照，均指向被忽略的 `artifacts/`。对应历史报告/源码测试存在部分可追踪材料，但原始工件逐份敏感信息和许可审查未完成；故不复制或解除忽略。已将该可移植性缺口并入B10；checkbox仍仅为历史实施状态，不等于可从干净clone复现或正式验收。
+- M02分阶段恢复仍PARTIAL/BLOCKED：OpenSpec 3.2未勾选；实现缺少持久化恢复中间态及按阶段释放，本轮只读核查、未改业务代码、未重跑测试。
+- 下一步：完成缺失工件报告的逐路径 crosswalk 与敏感数据边界评估；复核全部活跃change文档中的需求/代码/测试路径存在性及状态一致性；随后执行配置、链接、技能、秘密扫描可用性和最终差异检查。
+
+- 工程验证续补：`conda run --no-capture-output -n p311 python -m pytest tests/unit -q --tb=short --basetemp artifacts/pytest-tmp`，Python 3.11.17，525 passed / exit 0 / 30.80s。`frontend` 执行 `npm ci`、`npm run build`（含 `tsc --noEmit`）及 `npm audit --audit-level=high`，均 exit 0；构建成功、0漏洞。
+- 文档/配置静态核查：241份 Markdown/HTML，62条相对路径引用，缺失0（忽略 node_modules、缓存、artifacts；运行时根路径及外链不纳入）；8 JSON、30标准 YAML、1 TOML解析通过。唯一历史 Compose overlay 含 `!reset`，单独作为完整项目解析会报缺 base service，组合 `docker compose -p aqs-poc -f infrastructure/compose.poc.yaml -f docs/poc-reports/S1-01-evidence/tcp-proxy.compose.candidate.yaml config --quiet` exit 0；正式 Compose `infrastructure/compose.poc.yaml config --quiet` exit 0。`git diff --check`通过（仅有Git CRLF转换提示）。未找到 gitleaks/detect-secrets 工具，全面及全历史秘密扫描仍NOT_RUN。
+- 根目录另有既存未跟踪 `package-lock.json`（86字节、空 `packages`，且根目录无 `package.json`）；因其为接手前遗留未跟踪文件，未擅自删除或纳入依赖入口，待最终确认归属。

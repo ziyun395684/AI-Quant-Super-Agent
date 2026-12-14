@@ -1,0 +1,29 @@
+## Docker context
+ExitCode=0
+desktop-linux
+
+## PoC and neighboring container status (metadata only)
+ExitCode=0
+NAMES               IMAGE                     STATUS                       PORTS
+aqs-poc-mysql       mysql:8.4.13.1            Up 33 minutes (healthy)      3306/tcp
+aiquant-workbench   aiquant-workbench:local   Up About an hour (healthy)   127.0.0.1:8766->8766/tcp
+mysql               mysql-local:8.4           Up About an hour (healthy)   0.0.0.0:3306->3306/tcp, [::]:3306->3306/tcp
+
+## Existing PoC DB network
+ExitCode=0
+Name=aqs-poc-network Driver=bridge Internal=true Options={"com.docker.network.enable_ipv4":"true","com.docker.network.enable_ipv6":"false"} Containers={"b56c077626d13adef8980c24d5f52d774e996e27be9528ef6fb99e5432a3c9b4":{"Name":"aqs-poc-mysql","EndpointID":"8036a66560867b9763245eeb871ed7913876789dbd32affd1abbe03f7516fa91","MacAddress":"76:e3:22:cc:33:81","IPv4Address":"172.31.0.2/16","IPv6Address":""}}
+
+## Existing PoC data volume
+ExitCode=0
+Name=aqs-poc-mysql-data Driver=local Mountpoint=/var/lib/docker/volumes/aqs-poc-mysql-data/_data
+
+## HAProxy image presence
+ExitCode=1
+
+Error response from daemon: No such image: haproxy:3.4.9-alpine3.25@sha256:adf4835176024452290aa3da19651f056fa9ac81957269b2b267e04d2fc4cf2e
+
+## PoC proxy container presence
+ExitCode=1
+
+Error response from daemon: No such container: aqs-poc-tcp-proxy
+

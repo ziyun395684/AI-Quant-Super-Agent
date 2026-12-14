@@ -1,0 +1,3 @@
+Official upstream license read-only check:
+GET https://raw.githubusercontent.com/haproxy/haproxy/master/LICENSE -> HTTP 200
+The source license identifies HAProxy core as GPL version 2; exportable include files are LGPL. This does not establish the complete license inventory for the candidate image or Alpine packages, and it is not legal advice.
