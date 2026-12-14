@@ -1,12 +1,13 @@
 """Deterministic, redacted research dossier export for synthetic strategy assets."""
+
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
-import json
 
-from poc.assets.synthetic_registry import SyntheticAssetRegistry, AssetRejected, AssetConflict
+from poc.assets.synthetic_registry import AssetConflict, AssetRejected, SyntheticAssetRegistry
 from poc.audit.synthetic_review import SyntheticReviewLedger
 
 
@@ -38,14 +39,25 @@ class SyntheticDossierExporter:
             document = json.loads(dossier.payload)
         except (TypeError, ValueError) as exc:
             raise DossierRejected("dossier payload is invalid") from exc
-        if (document.get("schema_version") != 1
-                or document.get("asset", {}).get("asset_id") != expected_asset_id
-                or "no_live_trading_permission" not in document.get("limitations", [])
-                or "no_blind_raw_data" not in document.get("limitations", [])):
+        if (
+            document.get("schema_version") != 1
+            or document.get("asset", {}).get("asset_id") != expected_asset_id
+            or "no_live_trading_permission" not in document.get("limitations", [])
+            or "no_blind_raw_data" not in document.get("limitations", [])
+        ):
             raise DossierRejected("dossier content or safety limitations mismatch")
-        canonical = json.dumps(document, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+        canonical = json.dumps(
+            document, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+        ).encode("ascii")
         if canonical != dossier.payload:
             raise DossierRejected("dossier payload is not canonical")
+
+    def verify_replay(self, dossier: ResearchDossier, *, expected_asset_id: str) -> None:
+        """Re-derive the dossier from recorded ledgers and require an exact match."""
+        self.verify(dossier, expected_asset_id=expected_asset_id)
+        replayed = self.export(expected_asset_id, created_at=dossier.created_at)
+        if replayed.payload != dossier.payload or replayed.digest != dossier.digest:
+            raise DossierRejected("dossier does not match recorded asset and review evidence")
 
     def export(self, asset_id: str, *, created_at: datetime) -> ResearchDossier:
         if not isinstance(created_at, datetime) or created_at.utcoffset() is None:
@@ -55,7 +67,7 @@ class SyntheticDossierExporter:
         try:
             events = self._assets.verify_events(asset_id)
         except (AssetRejected, AssetConflict) as exc:
-            raise DossierRejected('asset lifecycle evidence failed integrity verification') from exc
+            raise DossierRejected("asset lifecycle evidence failed integrity verification") from exc
         review = None
         if asset.review_id is not None:
             try:
@@ -99,5 +111,7 @@ class SyntheticDossierExporter:
                 "no_live_trading_permission",
             ],
         }
-        payload = json.dumps(document, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+        payload = json.dumps(
+            document, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+        ).encode("ascii")
         return ResearchDossier(asset_id, payload, sha256(payload).hexdigest(), timestamp)

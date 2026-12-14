@@ -199,3 +199,6 @@ D01–D10 优先：十 Agent、十大中心、唯一公共群聊、六类动态�
 
 ## 已完成批次（2026-12-14）：固定收盘夹具接入 A 股交易约束
 - `accounts_at_next_close` 支持每步可买/可卖，`run_local_close_backtest` 传入真实分类：涨停/停牌不买、跌停/停牌不卖，待成交目标顺延；测试新增 2 项，全量 `pytest tests/unit` 628 passed。T+1 尚未接入夹具（夹具当前不产生同日双向成交）。
+
+## 已完成批次（2026-12-14）：档案按持久记录重放校验
+- `SyntheticDossierExporter.verify_replay` 在常规校验后按导出时间从资产/评审账本重新导出并逐字节比对，识别重算摘要的伪造与被失效事件改变的陈旧档案；`SyntheticResearchDelivery.deliver` 改用重放校验；测试新增 2 项，全量 `pytest tests/unit` 630 passed。

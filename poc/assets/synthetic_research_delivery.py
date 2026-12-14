@@ -44,7 +44,7 @@ class SyntheticResearchDelivery:
         except (ValueError, KeyError) as exc:
             raise DeliveryRejected("promoted asset dossier failed integrity verification") from exc
         try:
-            self._exporter.verify(dossier, expected_asset_id=asset_id)
+            self._exporter.verify_replay(dossier, expected_asset_id=asset_id)
         except ValueError as exc:
             raise DeliveryRejected("dossier identity, digest or safety content is invalid") from exc
         return ResearchDelivery(review, asset, dossier)

@@ -801,3 +801,9 @@
 - `poc/backtest/local_daily_close.py`：`run_local_close_backtest` 按 `classify_local_daily` 传入每日可买/可卖，涨停/停牌不买、跌停/停牌不卖。
 - 测试 `tests/unit/test_m07_local_daily_backtest.py` 新增 2 项（涨停跳过买入次日成交；跌停跳过卖出次日成交）；全量 `pytest tests/unit -q --basetemp %TEMP%\aqs-pytest-full20 -p no:cacheprovider` → 628 passed / 98.52s（p311）；ruff 通过；OpenSpec `m07-synthetic-pit-accounting` 任务 3.7 + 新 Requirement。
 - 边界：仍为合成固定夹具，真实制度与期货规则、M07-02/AT04 正式验收保持开放。
+
+## 2026-12-14 — 档案按持久记录重放校验（M15 交付边界 / M10 档案）
+- `poc/assets/synthetic_dossier.py`：新增 `SyntheticDossierExporter.verify_replay(dossier, *, expected_asset_id)`，先 `verify`，再按 `dossier.created_at` 从资产与评审账本重新导出并逐字节比对。
+- `poc/assets/synthetic_research_delivery.py`：`deliver` 改用 `verify_replay`。
+- 测试 `tests/unit/test_m10_synthetic_dossier.py` 新增 2 项（重算摘要伪造档案被拒、失效后陈旧档案被拒）；全量 `pytest tests/unit -q --basetemp %TEMP%\aqs-pytest-full21 -p no:cacheprovider` → 630 passed / 89.05s（p311）；ruff 通过；OpenSpec `m15-synthetic-research-handoff` 任务 4.3 + 新 Requirement。
+- 边界：仍为合成档案校验，正式授权披露、受保护身份与资格保持关闭。

@@ -29,3 +29,5 @@
 - [x] 4.1 M05→M09→M08→M10→M15 合成贯通：同一 SQLite 内用 M05 冻结快照驱动 M09 回放运行时（含一笔成交），其完成摘要经 M08 协调器派生 G7-A，M10 晋升候选并导出可校验档案。反例：回放未完成或调用方自带摘要均无法晋升。测试 `tests/unit/test_synthetic_research_loop.py` 3 项；本地全量 `pytest tests/unit`（p311）563 passed。合成接线证据，不构成资格、真实数据或 M15-V。
 - [x] 4.2 本地日线全链路贯通：同一 SQLite 内从用户导出的日线 CSV 冻结 M05 PIT 快照、经 M06 登记实验写入固定收盘夹具结果、M07 直连回测复现同一证据摘要、M09 回放产出绑定账本的完成摘要作为 G7-A，再由 M08→M10→M15 晋升并导出档案；单日窗口在任何证据产生前被拒。测试 `tests/unit/test_local_data_research_loop.py` 3 项；本地全量 `pytest tests/unit`（p311）618 passed。边界：仍是合成夹具与本地 CSV，不构成资格、真实成交或 M15-V。
 
+- [x] 4.3 档案按持久记录重放校验：`SyntheticDossierExporter.verify_replay` 先做身份/摘要/安全限制/规范编码校验，再从资产与评审账本按导出时间重新导出并逐字节比对；重算摘要的伪造内容或被失效事件改变的陈旧档案均被拒绝。`SyntheticResearchDelivery.deliver` 改用重放校验。测试 `tests/unit/test_m10_synthetic_dossier.py` 新增 2 项；本地全量 `pytest tests/unit`（p311）630 passed。边界：仍为合成 archive 校验，正式授权披露与资格保持关闭。
+
