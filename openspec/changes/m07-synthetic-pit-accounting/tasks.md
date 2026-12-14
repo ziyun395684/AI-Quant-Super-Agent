@@ -17,3 +17,6 @@
 - [x] 3.3 Structured mismatch field names persisted atomically with M06 failed outcome; no success evidence. Commit `c9274a8`, CI 49093228493 PASS. Next: verify diagnostic integrity and legacy compatibility. Formal AT04 remains open.
 
 - [x] 3.4 M06 diagnostic immutability and legacy compatibility regression; CI 49093409597 PASS. Formal AT04 remains open.
+
+- [x] 3.5 本地日线驱动固定收盘夹具：`poc/backtest/local_daily_close.py` 的 `build_close_version`/`run_local_close_backtest` 把导出的日线切成逐日 PIT 快照，复用 `accounts_at_next_close` 记账。测试 `tests/unit/test_m07_local_daily_backtest.py` 5 项（含对 `D:\操盘\_bt\data\600000.csv` 2025 上半年真实区间冒烟）。边界：单标的手算夹具，不是双引擎，也不替代 AT04/BT-003～014。
+

@@ -754,3 +754,8 @@
 - `poc/data/local_daily.py`：`read_daily_csv`/`freeze_local_daily` 把用户提供的本地日线 CSV 冻结为 `FrozenOHLCV` PIT 快照；日线在自身交易日 15:00（Asia/Shanghai）收盘后才可用，价格须在最小变动价位上，OHLC/代码/成交量非法整份拒绝。
 - 测试 `tests/unit/test_m05_local_daily_ingestion.py` 5 项：合成 CSV 的冻结/可见性/价位/字段校验，以及对 `D:\操盘\_bt\data\600000.csv` 的真实文件端到端冒烟（1,199 根，文件缺失时 skip）。
 - 边界：数据来源、许可、正式交易日历与 DATA-01–09 验收仍属 B05；本项只证明本地 CSV → PIT 快照的机制。
+
+## 2026-12-14 — M07 本地日线驱动固定收盘夹具（本地开发）
+- `poc/backtest/local_daily_close.py`：`build_close_version` 把本地日线导出转成逐日 PIT 快照（`SYNTH-<代码>`，收盘后可用的 `CloseRevision`），`run_local_close_backtest` 复用既有 `accounts_at_next_close` 记账，成交只发生在下一收盘。
+- 测试 `tests/unit/test_m07_local_daily_backtest.py` 5 项：分币刻度、逐日成交与费用/权益手算、区间过滤与最少两日校验、`600000.csv` 2025 上半年真实区间冒烟（约 120 个决策点）。
+- 边界：单标的手算夹具，不是双引擎，不替代 AT04/BT-003～014；数据授权仍属 B05。

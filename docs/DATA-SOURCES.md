@@ -43,6 +43,21 @@ snapshots = freeze_local_daily(
 `freeze_local_daily` 把每根日线冻结成 `FrozenOHLCV` PIT 快照（标的记为 `SYN_<代码>`，日线在本交易日 15:00 收盘后才可用）；
 `read_daily_csv` 只做解析与校验。实现见 `poc/data/local_daily.py`，测试见 `tests/unit/test_m05_local_daily_ingestion.py`。
 
+## 回测夹具直连
+
+```python
+from poc.backtest.local_daily_close import run_local_close_backtest
+from poc.backtest.synthetic_close_accounting import FixedThreshold
+
+result = run_local_close_backtest(
+    Path(r"D:\操盘\_bt\data\600000.csv"),
+    store_path=Path("build/snapshots.sqlite"),
+    config=FixedThreshold(initial_cash=1_000_000, threshold_ticks=800, fee_per_change=1),
+)
+```
+
+把日线切成逐日 PIT 快照后交给 M07 固定收盘夹具；成交只发生在下一收盘，价格按 0.01 元整数刻度记账。
+
 ## 使用边界
 
 - 授权范围：用户口令授权本项目**本地开发与合成验证**使用；真实研究准入、向外部发布或再分发仍需走 B05 正式数据授权（来源、许可、版本、PIT 口径），不得据此声称 B05 已解除。

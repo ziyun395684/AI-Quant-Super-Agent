@@ -87,6 +87,12 @@ M04-01/CHAT-UI-11/26/AGT-008 的机制部分已实现并本地验证：`poc/sche
 - OpenSpec `m05-synthetic-pit-snapshots` 任务 2.0 勾选并新增「本地日线导出接入为 PIT 快照」Requirement（3 Scenario）；strict 校验通过。
 - 证据：`tests/unit/test_m05_local_daily_ingestion.py` 5 项（含真实文件冒烟）。正式 DATA-01–09 授权/日历验收仍在 2.1/2.2（B05）。
 
+## 已完成批次：M07 本地日线驱动固定收盘夹具（2026-12-14）
+
+- `poc/backtest/local_daily_close.py` 把 `D:\操盘\_bt\data` 的日线 CSV 切成逐日 PIT 快照并交给既有收盘夹具，成交只在下一次收盘，价格按分币整数刻度。
+- OpenSpec `m07-synthetic-pit-accounting` 任务 3.5 勾选、新增「本地日线可直接驱动固定收盘夹具」Requirement（2 Scenario）；strict 校验通过。
+- 证据：`tests/unit/test_m07_local_daily_backtest.py` 5 项（含真实 CSV 区间冒烟）。正式双引擎与 AT04/BT-003～014 仍在 2.1。
+
 ## 下一批（未实施）
 
 按 B2.2 独立 READY 规则继续：优先 M09→M08→M10→M15 合成业务接线与 M04 回归闭合中可独立交付的薄切片，逐项核对 `MASTER_TODO`、`docs/PRD-REQUIREMENT-TRACE-INDEX.md` 与对应 OpenSpec tasks；不重复已通过的 551 单元/35 集成测试，除非受影响回归。AUT-013 三种自主运行模式（`m04-task-state-machine` 任务 9.2）与 M04-01 余额项依赖 M02 全局模式权威与受保护身份，保持开放。B02/B04/B05/B07 仍阻断正式发布与受保护身份部署，不阻断独立合成开发。
