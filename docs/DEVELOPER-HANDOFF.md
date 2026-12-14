@@ -69,6 +69,12 @@ M04-01/CHAT-UI-11/26/AGT-008 的机制部分已实现并本地验证：`poc/sche
 - 新增 OpenSpec 任务 `m02-independent-control-budget` 5.2 与三个 Scenario；strict 校验通过。
 - 证据：`tests/unit/test_budget_circuit.py` 5 项；全量 `pytest tests/unit` 580 passed / 41.55s；MySQL 预算集成 3 passed / 102.22s。自动任务停止与通知仍待独立控制接线。
 
+## 已完成批次：M02 研发成本归因（2026-12-14）
+
+- `poc/budget/ledger.py` 新增 `attribution(tier, *, since, until)`，按层级与范围键汇总窗口内已确认费用；未结算预留与结果未知费用不计入。
+- 新增 OpenSpec 任务 `m02-independent-control-budget` 5.3 与两个 Scenario；strict 校验通过。
+- 证据：`tests/unit/test_budget_attribution.py` 3 项；全量 `pytest tests/unit` 583 passed / 48.86s；MySQL 预算集成回归 3 passed / 100.78s。BUD-010 效率评价仍需真实研究指标。
+
 ## 下一批（未实施）
 
 按 B2.2 独立 READY 规则继续：优先 M09→M08→M10→M15 合成业务接线与 M04 回归闭合中可独立交付的薄切片，逐项核对 `MASTER_TODO`、`docs/PRD-REQUIREMENT-TRACE-INDEX.md` 与对应 OpenSpec tasks；不重复已通过的 551 单元/35 集成测试，除非受影响回归。AUT-013 三种自主运行模式（`m04-task-state-machine` 任务 9.2）与 M04-01 余额项依赖 M02 全局模式权威与受保护身份，保持开放。B02/B04/B05/B07 仍阻断正式发布与受保护身份部署，不阻断独立合成开发。

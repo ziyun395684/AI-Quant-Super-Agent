@@ -740,3 +740,8 @@
 - 测试 `tests/unit/test_budget_circuit.py` 5 项（开熔断、阻断、补额恢复、部分结算不开熔断、重开数据库仍有效）；全量 `pytest tests/unit`（p311，`--basetemp %TEMP%\aqs-pytest-full12`）→ 580 passed / exit 0 / 41.55s；MySQL 预算集成 3 passed / 102.22s。
 - 边界：熔断仅作用于付费预留账本；自动停止相关任务、通知渠道及 BUD-012 的全局安全状态快照待独立控制接线。
 
+## 2026-12-14 — M02 研发成本归因（本地开发）
+- `poc/budget/ledger.py` 增加 `attribution(tier, *, since, until)`：按层级与范围键汇总窗口内已确认费用（仅 SETTLE 行），排除未结算预留与 UNKNOWN 费用；校验层级与窗口。
+- 测试 `tests/unit/test_budget_attribution.py` 3 项；全量 `pytest tests/unit`（p311，`--basetemp %TEMP%\aqs-pytest-full13`）→ 583 passed / exit 0 / 48.86s；MySQL 预算集成回归 3 passed / 100.78s。
+- 边界：仅聚合账本事实，效率评价（BUD-010）需要真实研究指标，未实现。
+

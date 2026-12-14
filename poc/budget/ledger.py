@@ -18,6 +18,7 @@ from sqlalchemy import (
     String,
     Table,
     Text,
+    func,
     insert,
     select,
     update,
@@ -486,3 +487,22 @@ class BudgetLedger:
     def usage(self, tier: str, scope_key: str) -> BudgetUsage:
         m = self.account(tier, scope_key)
         return usage_of(m["limit_cents"], m["spent_cents"], m["reserved_cents"])
+
+    def attribution(self, tier: str, *, since: datetime, until: datetime) -> dict[str, int]:
+        """Confirmed cost per scope key in a time window, for research attribution."""
+        if tier not in TIERS:
+            raise ValueError("invalid budget tier")
+        if since > until:
+            raise ValueError("since must not be after until")
+        with self.engine.connect() as conn:
+            rows = conn.execute(
+                select(ledger.c.scope_key, func.sum(ledger.c.amount_cents))
+                .where(
+                    ledger.c.tier == tier,
+                    ledger.c.action == "SETTLE",
+                    ledger.c.created_at >= since,
+                    ledger.c.created_at <= until,
+                )
+                .group_by(ledger.c.scope_key)
+            ).all()
+        return {row[0]: int(row[1]) for row in rows}

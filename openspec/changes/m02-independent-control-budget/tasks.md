@@ -38,3 +38,5 @@
 - [x] 5.1 PRD BUD-008 / §16.5：`poc/budget/ledger.py` 增加 75% 预警、90% 受限、100% 耗尽状态与 `usage()` 查询；受限层级拒绝低优先级新预留并继续允许高优先级预留；零额度层级直接报告耗尽。测试 `tests/unit/test_budget_usage_states.py` 6 项；本地全量 `pytest tests/unit`（p311）575 passed / 36.46s。预警仅提供查询信号，未接通知渠道；熔断后的任务停止与安全状态保存属 BUD-012，待独立控制接线。
 
 - [x] 5.2 PRD BUD-008/012、§16.5：`poc/budget/ledger.py` 在结算使任一级达到上限时写入 `aqs_budget_circuits` 熔断行，熔断期间拒绝全部新预留；`configure` 将上限提高到当前已用额度之上时关闭熔断，相等不关闭。测试 `tests/unit/test_budget_circuit.py` 5 项；全量 `pytest tests/unit`（p311）580 passed / 41.55s；MySQL 集成 `tests/integration/test_mysql_budget_ledger.py`+`test_mysql_budget.py` 3 passed / 102.22s。熔断后的自动任务停止与通知仍待独立控制接线。
+
+- [x] 5.3 PRD BUD-009：`poc/budget/ledger.py` 增加 `attribution(tier, since=, until=)`，按层级与范围键汇总窗口内已确认费用（仅 SETTLE 记账行），排除未结算预留与 UNKNOWN 费用；校验层级与时间窗口参数。测试 `tests/unit/test_budget_attribution.py` 3 项；全量 `pytest tests/unit`（p311）583 passed / 48.86s；MySQL 预算集成回归 3 passed。效率评价（BUD-010）仍需真实研究指标，未实现。
