@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from poc.security.authz import Action, AuthorizationDenied, ServerAuthorizer
+from poc.security.authz import Action, AuthorizationDenied, Principal, ServerAuthorizer
 from poc.security.control import ControlSnapshot, InvalidRecovery, SafetyControl
 from poc.security.recovery import RecoveryEvidenceProvider
 
@@ -39,9 +39,39 @@ class SafetyControlApplication:
             raise InvalidRecovery("explicit human confirmation is required")
         if self._recovery_evidence is None:
             raise InvalidRecovery("independent recovery evidence provider is unavailable")
-        stopped = self._control.snapshot()
-        if stopped.status != "STOPPED":
+        current = self._control.snapshot()
+        if current.status == "RECOVERING":
+            # Resume after an interrupted promotion: evidence is already bound to the round.
+            recovering = self._control.begin_recovery(
+                actor=principal.subject_id,
+                reason=reason,
+                human_confirmed=confirmed,
+                proof=None,
+            )
+        elif current.status == "STOPPED":
+            recovering = self._collect_and_begin(principal, credential, current, reason, confirmed)
+        else:
             raise InvalidRecovery("all required services must confirm stop before recovery")
+        # Local PoC host: release the trusted in-process services one at a time.
+        # Real deployments have each service confirm its own release independently.
+        for service_id in self._control.pending_release_services():
+            self._control.confirm_released(
+                service_id=service_id, fencing_token=recovering.fencing_token
+            )
+        # Re-check the administrator and grant immediately before promoting to RUNNING.
+        current = self._authorizer.require(credential, Action.RECOVER_GLOBAL_RUN)
+        if current != principal:
+            raise AuthorizationDenied("recovery authorization changed before promotion")
+        return self._control.finalize_recovery(actor=principal.subject_id, reason=reason)
+
+    def _collect_and_begin(
+        self,
+        principal: Principal,
+        credential: str | None,
+        stopped: ControlSnapshot,
+        reason: str,
+        confirmed: bool,
+    ) -> ControlSnapshot:
         # External evidence collection must not hold the stop/transaction lock.
         try:
             proof = self._recovery_evidence(stopped.fencing_token)
@@ -54,7 +84,7 @@ class SafetyControlApplication:
         current = self._authorizer.require(credential, Action.RECOVER_GLOBAL_RUN)
         if current != principal:
             raise AuthorizationDenied("recovery authorization changed while collecting evidence")
-        return self._control.recover_with_evidence(
+        return self._control.begin_recovery(
             actor=principal.subject_id,
             reason=reason,
             human_confirmed=confirmed,

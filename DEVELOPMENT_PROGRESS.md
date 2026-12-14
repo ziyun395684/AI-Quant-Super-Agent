@@ -680,3 +680,9 @@
 - 内容核对：93 个未提交路径全部已存在于 `develop`（7 个以 `develop` 较新版本为准，未用旧副本覆盖）；`archive/local-master` 相对 `develop` 的 118 文件差异全为新增/更新，无回退；GitHub `main` 文件树与 `develop@5e4bf13` 逐字节相同。`git fsck` 无不可达提交；`.gitignore` 凭证排除规则保持有效。整合前全历史 bundle：`../aqs-git-archive-20261214.bundle`（`git bundle verify` 通过，含全部本地与远端 refs）。
 - 验证：p311 `pytest tests/unit -q --basetemp <临时目录>` → 525 passed / exit 0（86.66s）。默认 `%TEMP%\pytest-of-hbq` 报 `PermissionError WinError 5`，属本机临时目录权限问题，与代码无关，须显式传 `--basetemp`。
 - 布局、删除 GitHub 后的命令与核对结论见 `docs/REPOSITORY-LAYOUT.md`。未向任何远端推送。
+
+## 2026-12-14 — M02 分阶段安全恢复（本地开发）
+- 实现持久化恢复中间态：`poc/security/control.py` 新增 `RECOVERING` 状态与 `safety_service_release_ack` 表；`begin_recovery` 在权威事务内提交证据摘要（`independent evidence sha256:<digest>`）到哈希链审计、推进围栏并写入各必需服务 PENDING 释放回执；`confirm_released` 逐服务按围栏确认（幂等、旧围栏拒绝）；`finalize_recovery` 仅在全部释放且审计有效时提升 RUNNING；`abort_recovery` 复用 `stop` 重新进入 STOPPING，要求新的停止确认。`initialize` 在重启后保持 RECOVERING 并继续拒绝运行；`_recover` 改为按阶段独立事务执行，失败或崩溃只会停在 STOPPED/RECOVERING。`poc/security/application.py` 的 `recover_global_run` 增加中断后续跑，且在采集证据前后与提升前各重验同一凭证/主体/权限。
+- 测试：新增 `tests/unit/test_m02_phased_recovery.py` 6 项（中间态持久化与副作用封锁、逐服务围栏释放、重启续跑、中止后旧证据/旧释放拒绝、审计篡改阻断、应用层全阶段审计尾）。`pytest tests/unit`（p311，`--basetemp %TEMP%\aqs-pytest-full3 -p no:cacheprovider`）→ 531 passed / exit 0 / 60.47s。MySQL 真实事务（先 `docker compose -f infrastructure/compose.poc.yaml up -d mysql redis`，容器健康、端口 127.0.0.1:13306）：`test_mysql_safety_control.py`+`test_mysql_recovery_evidence.py` → 5 passed；提升前失败落在 RECOVERING 且可续跑。全量 `pytest tests/integration` → 35 passed / exit 0 / 733.16s。Ruff（项目局部 `.tools/uv` 的 `uvx ruff`）：变更文件 check/format 均通过；全仓历史告警 188 条不在本次范围，未被 CI 采用。
+- OpenSpec `m02-recovery-evidence`：spec 新增分阶段释放场景，design 记录阶段设计与审计绑定，任务 3.5 勾选并限定 3.2 剩余范围（正式撤销/身份来源/独立证据源/受保护部署）。`openspec validate m02-recovery-evidence --strict` → valid。
+- 边界：全部为合成证据与本地 PoC；仍无真实身份来源（B07）、真实独立证据提供方、逐服务独立进程释放或系统级验收，AT11 仍 PARTIAL。未提交/推送，按本地节奏等候批次提交。

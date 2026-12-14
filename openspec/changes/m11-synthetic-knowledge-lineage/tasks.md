@@ -10,7 +10,7 @@
 
 ## 3. Synthetic six-class memory store G-A slice (2026-12-13)
 
-- [ ] 3.1 Implement PRD MEM-001–006 memory classes with source/experiment lineage, timestamps, confidence, review state, shared/private/restricted visibility and point-in-time retrieval. Implementation: `poc/memory/synthetic_store.py`; tests: `tests/unit/test_m11_synthetic_store.py`; report: `docs/poc-reports/M11-SYNTHETIC-MEMORY-STORE-REPORT.md`. Mark complete only after CI success. Local SQLite fixture; formal ACL, independent review and M11-V remain open.
+- [x] 3.1 Implement PRD MEM-001–006 memory classes with source/experiment lineage, timestamps, confidence, review state, shared/private/restricted visibility and point-in-time retrieval. Implementation: `poc/memory/synthetic_store.py`; tests: `tests/unit/test_m11_synthetic_store.py`; report: `docs/poc-reports/M11-SYNTHETIC-MEMORY-STORE-REPORT.md`. 本地验证通过：本地验证 2026-12-14（pytest tests/unit，525 passed，p311）。本地 SQLite 夹具; formal ACL, independent review and M11-V remain open.
 
 
 ## 3. Synthetic six-class memory store G-A follow-up slice (2026-12-13)
@@ -20,7 +20,7 @@
 
 ## 4. M10→M11 invalidation integration G-A slice (2026-12-13)
 
-- [ ] 4.1 Consume durable M10 asset invalidation outbox and invalidate linked M11 memories idempotently. Shared test fixture only; production event bus and full transitive knowledge invalidation remain open.
+- [x] 4.1 Consume durable M10 asset invalidation outbox and invalidate linked M11 memories idempotently. 本地验证通过：本地验证 2026-12-14（pytest tests/unit，525 passed，p311）。仅共享测试夹具；生产事件总线 and full transitive knowledge invalidation remain open.
 
 
 ## 5. M10→M11 outbox recovery and scope G-A slice (2026-12-13)

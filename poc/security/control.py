@@ -84,13 +84,21 @@ service_stop_ack = Table(
     Column("status", String(16), nullable=False),
     Column("updated_at", DateTime(timezone=True), nullable=False),
 )
+service_release_ack = Table(
+    "safety_service_release_ack",
+    metadata,
+    Column("fencing_token", BigInteger, primary_key=True),
+    Column("service_id", _service_id_type, primary_key=True),
+    Column("status", String(16), nullable=False),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+)
 _AUDIT_GENESIS = "0" * 64
 _SERVICE_ID = re.compile(r"[a-z][a-z0-9_-]{0,127}", re.ASCII)
 _MAX_FENCE = 2**63 - 1
 _STOP_COMPLETE_REASON = "all required services confirmed stopped"
 _STOP_TIME_PREFIX = _STOP_COMPLETE_REASON + " at "
 
-Status = Literal["STOPPING", "STOPPED", "RUNNING"]
+Status = Literal["STOPPING", "STOPPED", "RECOVERING", "RUNNING"]
 
 
 def _utc_now() -> datetime:
@@ -176,8 +184,8 @@ class SafetyControl:
         if row is None:
             return None
         state = cls._snapshot(row)
-        if state.status not in ("STOPPING", "STOPPED", "RUNNING") or not cls._is_fence(
-            state.fencing_token
+        if state.status not in ("STOPPING", "STOPPED", "RECOVERING", "RUNNING") or not (
+            cls._is_fence(state.fencing_token)
         ):
             raise SafetyControlUnavailable("invalid authoritative control state")
         return state
@@ -211,6 +219,18 @@ class SafetyControl:
             raise SafetyControlUnavailable("stop round does not match the required services")
         return tuple(sorted(service_id for service_id, status in rows if status == "PENDING"))
 
+    def _released(self, conn: Connection, token: int) -> tuple[str, ...]:
+        rows = conn.execute(
+            select(service_release_ack.c.service_id, service_release_ack.c.status)
+            .where(service_release_ack.c.fencing_token == token)
+            .with_for_update()
+        ).all()
+        if {service_id for service_id, _ in rows} != set(self._services) or any(
+            status not in ("PENDING", "RELEASED") for _, status in rows
+        ):
+            raise SafetyControlUnavailable("recovery round does not match the required services")
+        return tuple(sorted(service_id for service_id, status in rows if status == "PENDING"))
+
     def _require_run_evidence(self, conn: Connection, token: int) -> None:
         if token < 1 or self._pending(conn, token - 1):
             raise SafetyControlUnavailable("running fence lacks a completed preceding stop round")
@@ -222,6 +242,7 @@ class SafetyControl:
         operations = {
             "STOPPING": ("STOP_REQUEST", "STOP_ACK"),
             "STOPPED": ("STOP_COMPLETE",),
+            "RECOVERING": ("RECOVERY_CHECK", "RECOVER_RELEASE"),
             "RUNNING": ("RECOVER",),
         }
         return cls._chain_valid(conn, expected_tail=(operations[state.status], state.fencing_token))
@@ -250,6 +271,12 @@ class SafetyControl:
                     raise SafetyControlUnavailable("manifest exists without a control state")
                 if state.status == "RUNNING":
                     self._require_run_evidence(conn, state.fencing_token)
+                elif state.status == "RECOVERING":
+                    self._released(conn, state.fencing_token)
+                    if not self._state_audit_valid(conn, state):
+                        raise AuditIntegrityError(
+                            "recovering phase audit evidence disappeared or is invalid"
+                        )
                 else:
                     pending = self._pending(conn, state.fencing_token)
                     if bool(pending) != (state.status == "STOPPING"):
@@ -462,6 +489,8 @@ class SafetyControl:
                 self._require_manifest(conn)
                 if state.status == "RUNNING":
                     self._require_run_evidence(conn, state.fencing_token)
+                elif state.status == "RECOVERING":
+                    self._released(conn, state.fencing_token)
                 elif self._pending(conn, state.fencing_token):
                     raise SafetyControlUnavailable("stopped state lacks required confirmations")
             return state
@@ -543,6 +572,9 @@ class SafetyControl:
             if state.status == "RUNNING":
                 self._require_run_evidence(conn, state.fencing_token)
                 return ()
+            if state.status == "RECOVERING":
+                self._released(conn, state.fencing_token)
+                return ()
             return self._pending(conn, state.fencing_token)
 
     def acknowledge_stopped(self, *, service_id: str, fencing_token: int) -> ControlSnapshot:
@@ -616,12 +648,31 @@ class SafetyControl:
     def _recover(
         self, *, actor: str, reason: str, human_confirmed: bool, proof: RecoveryEvidence | None
     ) -> ControlSnapshot:
+        # Every phase commits on its own, so a crash can never leave an unproven
+        # RUNNING state: the durable outcome is STOPPED or RECOVERING, both closed.
+        state = self.begin_recovery(
+            actor=actor, reason=reason, human_confirmed=human_confirmed, proof=proof
+        )
+        for service_id in self.pending_release_services():
+            self.confirm_released(service_id=service_id, fencing_token=state.fencing_token)
+        return self.finalize_recovery(actor=actor, reason=reason)
+
+    def begin_recovery(
+        self, *, actor: str, reason: str, human_confirmed: bool, proof: RecoveryEvidence | None
+    ) -> ControlSnapshot:
+        """Persist the RECOVERING phase; RUNNING still requires explicit releases."""
         self._validate_actor_reason(actor, reason)
         if human_confirmed is not True:
             raise InvalidRecovery("explicit human confirmation is required")
         with self.engine.begin() as conn:
             state = self._require_state(conn)
             self._require_manifest(conn)
+            if state.status == "RECOVERING":
+                # Idempotent restart/resume: the durable phase carries the evidence.
+                self._released(conn, state.fencing_token)
+                if not self._state_audit_valid(conn, state):
+                    raise AuditIntegrityError("recovering phase lacks valid audit evidence")
+                return state
             if state.status != "STOPPED" or self._pending(conn, state.fencing_token):
                 raise InvalidRecovery("all required services must confirm stop before recovery")
             if state.fencing_token >= _MAX_FENCE - 1:
@@ -630,6 +681,7 @@ class SafetyControl:
                 raise AuditIntegrityError("audit chain must prove stop completion before recovery")
             token = state.fencing_token + 1
             now = _utc_now()
+            digest: str | None = None
             if proof is not None:
                 try:
                     digest = verify_recovery_evidence(
@@ -640,20 +692,109 @@ class SafetyControl:
                     )
                 except InvalidRecoveryEvidence as exc:
                     raise InvalidRecovery(str(exc)) from exc
-                self._append_audit(
-                    conn,
-                    operation="RECOVERY_CHECK",
-                    fencing_token=state.fencing_token,
+            conn.execute(
+                update(control_state)
+                .where(control_state.c.singleton_id == self._SINGLETON_ID)
+                .values(
+                    status="RECOVERING",
+                    fencing_token=token,
+                    updated_at=now,
                     actor=actor.strip(),
-                    reason=f"independent evidence sha256:{digest}",
-                    created_at=now,
+                    reason=reason.strip(),
                 )
+            )
+            conn.execute(
+                insert(service_release_ack),
+                [
+                    {
+                        "fencing_token": token,
+                        "service_id": item,
+                        "status": "PENDING",
+                        "updated_at": now,
+                    }
+                    for item in self._services
+                ],
+            )
+            # The hash-chained reason binds this round to its exact evidence digest.
+            self._append_audit(
+                conn,
+                operation="RECOVERY_CHECK",
+                fencing_token=token,
+                actor=actor.strip(),
+                reason=(
+                    f"independent evidence sha256:{digest}"
+                    if digest is not None
+                    else "no independent evidence: trusted local fixture"
+                ),
+                created_at=now,
+            )
+            return self._require_state(conn)
+
+    def pending_release_services(self) -> tuple[str, ...]:
+        """Read services still withheld while RECOVERING."""
+        with self.engine.connect() as conn:
+            state = self._require_state(conn)
+            self._require_manifest(conn)
+            if state.status != "RECOVERING":
+                raise InvalidRecovery("no recovery in progress")
+            return self._released(conn, state.fencing_token)
+
+    def confirm_released(self, *, service_id: str, fencing_token: int) -> ControlSnapshot:
+        """Accept a release only from trusted in-process callers; not a public API."""
+        if not self._is_service_id(service_id) or service_id not in self._services:
+            raise InvalidRecovery("unknown required service")
+        if not self._is_fence(fencing_token):
+            raise InvalidRecovery("invalid recovery fencing token")
+        with self.engine.begin() as conn:
+            state = self._require_state(conn)
+            self._require_manifest(conn)
+            if state.status != "RECOVERING" or state.fencing_token != fencing_token:
+                raise InvalidRecovery("no matching current recovery round")
+            if not self._state_audit_valid(conn, state):
+                raise AuditIntegrityError("audit chain must be valid before releasing a service")
+            pending = self._released(conn, fencing_token)
+            if service_id not in pending:
+                return state
+            now = _utc_now()
+            conn.execute(
+                update(service_release_ack)
+                .where(
+                    service_release_ack.c.fencing_token == fencing_token,
+                    service_release_ack.c.service_id == service_id,
+                )
+                .values(status="RELEASED", updated_at=now)
+            )
+            self._append_audit(
+                conn,
+                operation="RECOVER_RELEASE",
+                fencing_token=fencing_token,
+                actor=service_id,
+                reason="required service confirmed release",
+                created_at=now,
+            )
+            return self._require_state(conn)
+
+    def finalize_recovery(self, *, actor: str, reason: str) -> ControlSnapshot:
+        """Promote RECOVERING to RUNNING only after every service released."""
+        self._validate_actor_reason(actor, reason)
+        with self.engine.begin() as conn:
+            state = self._require_state(conn)
+            self._require_manifest(conn)
+            if state.status == "RUNNING":
+                raise InvalidRecovery("control is already running")
+            if state.status != "RECOVERING":
+                raise InvalidRecovery("no recovery in progress")
+            if self._released(conn, state.fencing_token):
+                raise InvalidRecovery("every required service must confirm release before running")
+            if not self._state_audit_valid(conn, state):
+                raise AuditIntegrityError("recovering phase lacks valid audit evidence")
+            now = _utc_now()
             conn.execute(
                 update(control_state)
                 .where(control_state.c.singleton_id == self._SINGLETON_ID)
                 .values(
                     status="RUNNING",
-                    fencing_token=token,
+                    fencing_token=state.fencing_token,
                     updated_at=now,
                     actor=actor.strip(),
                     reason=reason.strip(),
@@ -662,12 +803,21 @@ class SafetyControl:
             self._append_audit(
                 conn,
                 operation="RECOVER",
-                fencing_token=token,
+                fencing_token=state.fencing_token,
                 actor=actor.strip(),
                 reason=reason.strip(),
                 created_at=now,
             )
             return self._require_state(conn)
+
+    def abort_recovery(self, *, actor: str, reason: str) -> ControlSnapshot:
+        """Re-enter STOPPING: a failed recovery demands fresh confirmations."""
+        self._validate_actor_reason(actor, reason)
+        with self.engine.connect() as conn:
+            state = self._require_state(conn)
+        if state.status != "RECOVERING":
+            raise InvalidRecovery("no recovery in progress")
+        return self.stop(actor=actor, reason=f"recovery aborted: {reason.strip()[:400]}")
 
     @staticmethod
     def _stop_completion_time(conn: Connection, state: ControlSnapshot) -> datetime:

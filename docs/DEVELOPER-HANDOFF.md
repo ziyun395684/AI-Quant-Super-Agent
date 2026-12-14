@@ -18,8 +18,11 @@ M00/M01 限定 PoC 验收通过；M02–M16 仍有未完成项；M17-V 未通过
 - 目录与命令：当前仓库根目录即工程根；Python 3.11，`python -m pytest tests/unit -q`；`cd frontend && npm ci && npm run build`（TypeScript检查+Vite构建）；`python scripts/validate_skills.py`；OpenSpec通过 `.tools/openspec` 的固定2.4.0 CLI按 change 严格校验；Docker前仅在审查服务/数据隔离后执行 `docker compose -p aqs-poc -f infrastructure/compose.poc.yaml config --quiet`。真实MySQL集成测试需先检查隔离夹具，不触碰生产或现有重要数据。
 - 安全：文件名层面未发现直接命名为凭证/备份的跟踪文件；**内容和全Git历史秘密扫描尚未完成**，不得描述为无风险。
 
+## 已完成批次（2026-12-14）：M02 分阶段安全恢复
+M02-01/M02-A、SEC-010/011/012、AT11/12、SAFE-UI-49/50/52 的机制部分已实现并本地验证：`control.py` 新增持久化 `RECOVERING` 与 `safety_service_release_ack`，`begin_recovery`（证据摘要入哈希链审计、推进围栏、写待释放回执）→`confirm_released`（逐服务围栏确认）→`finalize_recovery`（全部释放才 RUNNING）；`abort_recovery` 重入 STOPPING 要求新停止确认；重启保持 RECOVERING；`application.py` 支持中断续跑并三处重验授权。证据：`tests/unit/test_m02_phased_recovery.py` 6 项、`pytest tests/unit` 531 passed、MySQL 5 项、全量 `tests/integration` 35 passed、Ruff 变更文件通过、OpenSpec `m02-recovery-evidence` 严格校验通过（任务 3.5；3.2 保留 B07/真实证据源/部署部分）。仍为合成证据与本地 PoC，AT11 保持 PARTIAL。
+
 ## 下一批（未实施）
-M02-01/M02-A，PRD SEC-010/011/012、现行 AT11/12、SAFE-UI-49/50/52：分阶段安全恢复。阅读 poc/security/control.py、application.py、recovery.py，相关 OpenSpec m02-recovery-evidence、m02-independent-control-budget、m02-stop-confirmation、m02-control-plane-identity 及 docs/poc-reports/M02-ACCEPTANCE-DIAGNOSIS.md。现状：_recover 在同事务验证证据并记录 RECOVERY_CHECK 后直接 RUNNING，没有持久化中间阶段。设计并实现恢复检查/恢复中阶段、危险操作默认拒绝、失败/再次 STOP、围栏与证据绑定、重启处理、授权重检、SQLite/MySQL 受影响回归；不破坏已有 STOP、审计链或可信本地夹具。B07 阻断正式身份部署，不阻断独立合成开发。按 B2.2 独立 READY 规则处理其他可执行需求，不在一个 PoC 无限优化。
+按 B2.2 独立 READY 规则继续：优先 M09→M08→M10→M15 合成业务接线与 M04 回归闭合中可独立交付的薄切片，逐项核对 `MASTER_TODO`、`docs/PRD-REQUIREMENT-TRACE-INDEX.md` 与对应 OpenSpec tasks；不重复已通过的 531 单元/35 集成测试，除非受影响回归。B02/B04/B05/B07 仍阻断正式发布与受保护身份部署，不阻断独立合成开发。
 
 ## 硬约束与工作方式
 D01–D10 优先：十 Agent、十大中心、唯一公共群聊、六类动态流；V1 授权历史数据与历史回放、G1–G6+G7-A+R，G7-B/G8 延期；禁止真实交易，默认付费预算 0，独立安全/审计不可绕过。B02/B04/B05/B07 OPEN。真实数据/模型、付费、重大架构、敏感权限须按规则确认。每批 5–8 个小任务或 1–3 个大任务，实际修改和测试后集中提交一次，CI push develop 仍启用；文档-only 路径忽略。不得 force push、重置用户修改或伪造证据。未验证不勾选，记录命令/退出码/证据，更新 OpenSpec 与进度；不重复历史无变化测试。优先原始需求逐项完成而非提交次数。会话结束前留真实检查点。

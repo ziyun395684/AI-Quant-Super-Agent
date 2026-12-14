@@ -50,7 +50,7 @@ def test_mysql_verified_recovery_commits_state_and_both_audit_entries_atomically
     monkeypatch.setattr(control_module, "_utc_now", lambda: exact_stop)
     control = SafetyControl(engine, services=("executor",))
     control.initialize()
-    stopped = control.acknowledge_stopped(service_id="executor", fencing_token=0)
+    control.acknowledge_stopped(service_id="executor", fencing_token=0)
     principal = Principal("mysql-test-admin", Role.HUMAN_ADMIN, "synthetic")
     auth = ServerAuthorizer(lambda token: principal if token == "test-credential" else None)
     now = exact_stop + timedelta(milliseconds=100)
@@ -99,11 +99,16 @@ def test_mysql_verified_recovery_commits_state_and_both_audit_entries_atomically
             )
     finally:
         event.remove(engine, "before_cursor_execute", simulated_write_failure)
-    assert control.snapshot() == stopped
-    assert [row.operation for row in evidence_rows()] == [
-        "STOP_REQUEST",
-        "STOP_ACK",
-        "STOP_COMPLETE",
+    # A failed promotion leaves the durable RECOVERING phase, never RUNNING.
+    recovering = control.snapshot()
+    assert (recovering.status, recovering.fencing_token) == ("RECOVERING", 1)
+    assert control.pending_release_services() == ()
+    assert [(row.operation, row.fencing_token) for row in evidence_rows()] == [
+        ("STOP_REQUEST", 0),
+        ("STOP_ACK", 0),
+        ("STOP_COMPLETE", 0),
+        ("RECOVERY_CHECK", 1),
+        ("RECOVER_RELEASE", 1),
     ]
     assert control.verify_audit_chain()
 
@@ -111,11 +116,12 @@ def test_mysql_verified_recovery_commits_state_and_both_audit_entries_atomically
         "test-credential", reason="checks complete", confirmed=True
     )
     assert (running.status, running.fencing_token) == ("RUNNING", 1)
-    check, resume = evidence_rows()[-2:]
-    assert (check.operation, check.fencing_token) == ("RECOVERY_CHECK", 0)
-    assert check.reason.startswith("independent evidence sha256:") and not check.reason.endswith(
-        "f" * 64
-    )
+    rows = evidence_rows()
+    check = next(row for row in rows if row.operation == "RECOVERY_CHECK")
+    assert check.fencing_token == 1
+    assert check.reason.startswith("independent evidence sha256:")
+    assert not check.reason.endswith("f" * 64)
+    resume = rows[-1]
     assert (resume.operation, resume.fencing_token) == ("RECOVER", 1)
     assert control.verify_audit_chain()
     with engine.begin() as conn:

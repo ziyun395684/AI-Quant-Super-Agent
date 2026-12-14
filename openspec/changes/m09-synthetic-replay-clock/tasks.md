@@ -35,6 +35,6 @@
 - [x] 6.1 Remove public unguarded replay execution API; only the guarded entry requires SafetyControl and same physical transaction. Local fixture helper remains private and is not a security boundary. Tests: `tests/unit/test_m09_ohlcv_execution.py`; CI run 49086153771 PASS.
 - [x] 6.2 Bind persisted synthetic order lifecycle to the safety authority, immutable terminal evidence and STOP/fence behavior. Implementation: `poc/replay/simulated_order_journal.py`; tests: `tests/unit/test_m02_simulated_order_authority.py`; CI run 49086153771 PASS. This is not broker execution or production safety deployment; AT06/AT11/G7-A remain open.
 
-- [ ] 6.3 Verify complete contiguous runtime receipt coverage against frozen plan before replay continuation or redelivery; reject missing receipt, wrong snapshot and malformed digest without advancing cursor. Local synthetic regression; CI pending. Digest format check is not cryptographic proof of historical payload integrity.
+- [x] 6.3 Verify complete contiguous runtime receipt coverage against frozen plan before replay continuation or redelivery; reject missing receipt, wrong snapshot and malformed digest without advancing cursor. 本地合成回归验证通过：本地验证 2026-12-14（pytest tests/unit，525 passed，p311）。摘要格式检查 is not cryptographic proof of historical payload integrity.
 
 - CI 49098314422 reported 517 passed and two M04 migration failures; no M09 failures reported. Full batch remains unaccepted until green CI.

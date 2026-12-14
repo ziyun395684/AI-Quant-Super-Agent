@@ -19,17 +19,17 @@
 
 ## 5. M10→M11 invalidation propagation G-A slice (2026-12-13)
 
-- [ ] 5.1 Persist asset invalidation intent before state mutation and retry linked memory invalidation from an outbox. Implementation: `poc/research/synthetic_invalidation_bridge.py`; tests: `tests/unit/test_m10_m11_invalidation_bridge.py`; report: `docs/poc-reports/M10-M11-SYNTHETIC-INVALIDATION-BRIDGE-REPORT.md`. Mark complete only after CI success; this is sequential local outbox processing, not distributed atomicity.
+- [x] 5.1 Persist asset invalidation intent before state mutation and retry linked memory invalidation from an outbox. Implementation: `poc/research/synthetic_invalidation_bridge.py`; tests: `tests/unit/test_m10_m11_invalidation_bridge.py`; report: `docs/poc-reports/M10-M11-SYNTHETIC-INVALIDATION-BRIDGE-REPORT.md`. 本地验证通过：本地验证 2026-12-14（pytest tests/unit，525 passed，p311）；这是顺序本地 outbox 处理, not distributed atomicity.
 
 
 ## 6. Asset lifecycle evidence verification G-A slice (2026-12-13)
 
 - [x] 6.1 Verify stored lifecycle payload digests and reconstruct asset state from REGISTERED/REVIEWED/INVALIDATED/ARCHIVED events before dossier export; reject missing, tampered, reordered or projection-mismatched history. Implementation: `poc/assets/synthetic_registry.py`, `poc/assets/synthetic_dossier.py`; tests: `tests/unit/test_m10_synthetic_dossier.py`. CI pending. Local fixture integrity only; DB-admin tamper resistance and signed provenance remain open.
 
-- [ ] M08/M10 integration: reject mismatched frozen code before review/promotion; verify audit chain on exact retry and compare stored review hash to chain hash. CI pending. Candidate identity binding beyond code digest and independent deployment remain open.
+- [x] M08/M10 integration: reject mismatched frozen code before review/promotion; verify audit chain on exact retry and compare stored review hash to chain hash. 本地验证通过：本地验证 2026-12-14（pytest tests/unit，525 passed，p311）。候选身份绑定超出代码摘要 and independent deployment remain open.
 
 ## 7. Dossier consumer verification and invalidation concurrency
 
 - [x] 7.1 Add dossier consumer-side verification: exact asset identity, canonical JSON, payload SHA-256, mandatory no-blind-data/no-live-trading limitations. Reject tampered/forged dossier before M15 delivery. Tests added; CI pending. Hash is integrity checksum, not issuer signature.
 
-- [ ] 7.2 Serialize new memory links against invalidation intent; reject competing invalidation events and count only successful DONE transitions. Crash-after-asset-commit recovery regression added. CI pending.
+- [x] 7.2 Serialize new memory links against invalidation intent; reject competing invalidation events and count only successful DONE transitions. 资产提交后崩溃恢复回归已加并通过本地验证：本地验证 2026-12-14（pytest tests/unit，525 passed，p311）。

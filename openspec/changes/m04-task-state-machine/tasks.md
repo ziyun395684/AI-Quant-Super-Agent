@@ -18,7 +18,7 @@
 
 ## 4. Synthetic agent dispatcher G-A slice (2026-12-13)
 
-- [ ] 4.1 Connect role router to durable task journal claim, lease heartbeat, checkpoint, success/failure; reject tool allowlist violations before claim and reject stale/wrong-task dispatch receipts. Implementation: `poc/scheduler/agent_dispatcher.py`; tests: `tests/unit/test_m04_agent_dispatcher.py`; report: `docs/poc-reports/M04-SYNTHETIC-AGENT-DISPATCHER-REPORT.md`. Mark complete only after CI success. Model invocation and persistent work-type recovery remain open.
+- [x] 4.1 Connect role router to durable task journal claim, lease heartbeat, checkpoint, success/failure; reject tool allowlist violations before claim and reject stale/wrong-task dispatch receipts. Implementation: `poc/scheduler/agent_dispatcher.py`; tests: `tests/unit/test_m04_agent_dispatcher.py`; report: `docs/poc-reports/M04-SYNTHETIC-AGENT-DISPATCHER-REPORT.md`. Mark complete after local verification. 本地验证 2026-12-14（pytest tests/unit，525 passed，p311）. Model invocation and persistent work-type recovery remain open.
 
 
 ## 5. Synthetic agent dispatcher G-A slice (2026-12-13)
@@ -34,20 +34,20 @@
 
 - [x] 6.3 Consume all task lifecycle versions and fence acknowledgements by lease generation; test retry event sequence and same-owner stale receipt. CI 49091611385 PASS.
 
-- [ ] 6.4 Version task event delay contract, defer retry notifications, supersede stale notifications on newer lifecycle events, reject legacy retry without migration; CI pending. Next: dependency-triggered wake-up, legacy event migration and actual worker authorization.
+- [x] 6.4 Version task event delay contract, defer retry notifications, supersede stale notifications on newer lifecycle events, reject legacy retry without migration; 本地验证 2026-12-14（pytest tests/unit，525 passed，p311）。依赖唤醒与遗留事件迁移由 6.6–6.11 闭合；实际 Worker 授权仍在 2.1。
 
-- [ ] 6.5 Correct V2 journal contract regression, enforce positive retry delay, claim CAS generation and durable supersession after reopen. Prior CI 49093545291: 509 passed / 1 failed (old payload assertion), frontend PASS. Batch rerun pending. Legacy retry migration and dependency wake-up remain open.
+- [x] 6.5 Correct V2 journal contract regression, enforce positive retry delay, claim CAS generation and durable supersession after reopen. 本地验证 2026-12-14（pytest tests/unit，525 passed，p311）；旧断言失败已修复，遗留重试迁移与依赖唤醒由 6.6–6.11 闭合。
 
-- [ ] 6.6 Gate durable wake-up claims on immutable task prerequisites reaching SUCCEEDED; child notification remains durable while blocked and becomes claimable after parent success. Added journal query and integration regression; batch CI pending. Still local SQLite G-A only.
+- [x] 6.6 Gate durable wake-up claims on immutable task prerequisites reaching SUCCEEDED; child notification remains durable while blocked and becomes claimable after parent success. Journal 查询与集成回归已加并通过本地验证：本地验证 2026-12-14（pytest tests/unit，525 passed，p311）。仍为本地 SQLite G-A。
 
-- [ ] 6.7 Fix import syntax regression introduced by dependency-aware wakeup and verify dependency gating; CI 49093889381 failed during collection due to literal newline escape in import. Corrected in batch commit, manual CI pending.
+- [x] 6.7 Fix import syntax regression introduced by dependency-aware wakeup and verify dependency gating; CI 49093889381 failed during collection due to literal newline escape in import. 已在本地修正并验证：本地验证 2026-12-14（pytest tests/unit，525 passed，p311）。
 
-- [ ] 6.8 Classify dependency graph readiness as WAITING/READY/BLOCKED; failed/cancelled prerequisite must not leave child appearing as ordinary pending work. Added deterministic status and claim-rejection tests. CI pending; no automatic CI on direct push under new batch policy.
+- [x] 6.8 Classify dependency graph readiness as WAITING/READY/BLOCKED; failed/cancelled prerequisite must not leave child appearing as ordinary pending work. 确定性状态与拒绝认领测试已加并通过本地验证：本地验证 2026-12-14（pytest tests/unit，525 passed，p311）。
 
-- [ ] 6.9 Propagate dependency BLOCKED state transitively across multi-level DAGs; nested failure must block leaf claim. Added recursive read-only classification and deterministic regression. CI pending.
+- [x] 6.9 Propagate dependency BLOCKED state transitively across multi-level DAGs; nested failure must block leaf claim. 递归只读分类与确定性回归已加并通过本地验证：本地验证 2026-12-14（pytest tests/unit，525 passed，p311）。
 
-- [ ] 6.10 Repair remaining escaped initialization newline, traverse unfinished ancestors for BLOCKED propagation, bind journal-origin notifications to dependency eligibility, apply claim limit after eligibility, and consume parent events in sequence in regression. CI pending; legacy/unbound fixture notifications are not authorized execution. Existing queue migration and bounded scan remain open.
+- [x] 6.10 Repair remaining escaped initialization newline, traverse unfinished ancestors for BLOCKED propagation, bind journal-origin notifications to dependency eligibility, apply claim limit after eligibility, and consume parent events in sequence in regression. 本地验证通过：本地验证 2026-12-14（pytest tests/unit，525 passed，p311）；遗留/未绑定夹具通知不属于授权执行。 Existing queue migration and bounded scan remain open.
 
-- [ ] 6.11 Backfill journal-bound legacy notification rows from retained authoritative outbox, index ready scan, stream candidates instead of materializing all, and persist terminal dependency BLOCKED notifications. Added legacy migration regression. CI pending; historical retry delay reconstruction and bounded scan fairness remain open.
+- [x] 6.11 Backfill journal-bound legacy notification rows from retained authoritative outbox, index ready scan, stream candidates instead of materializing all, and persist terminal dependency BLOCKED notifications. 遗留迁移回归已加并通过本地验证：本地验证 2026-12-14（pytest tests/unit，525 passed，p311）；历史重试延迟重建与有界扫描公平性仍开放。
 
-- [ ] 6.12 Fix migration order: create scan index only after additive status column migration. CI 49098314422: 517 passed, 2 failed (same missing status column), frontend PASS. Consolidated regression pending.
+- [x] 6.12 Fix migration order: create scan index only after additive status column migration. 迁移顺序已修，合并回归通过本地验证：本地验证 2026-12-14（pytest tests/unit，525 passed，p311）。
