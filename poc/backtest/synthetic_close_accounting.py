@@ -73,6 +73,12 @@ def accounts_at_next_close(
     schedule = tuple(steps)
     if eligibility is not None and len(eligibility) != len(schedule):
         raise ValueError("eligibility must align with the fixture schedule")
+    inventory = None
+    if eligibility is not None:
+        from poc.backtest.local_daily_constraints import TPlusOneInventory
+        from poc.data.local_daily import SHANGHAI
+
+        inventory = TPlusOneInventory()
     points: list[EquityPoint] = []
     version: int | None = None
     prior_decision: datetime | None = None
@@ -97,14 +103,24 @@ def accounts_at_next_close(
         version, symbol = snapshot.dataset_version, key.symbol
 
         traded = pending_target - units
+        day = step.decision_time.astimezone(SHANGHAI).date() if inventory is not None else None
         if eligibility is not None:
             can_buy, can_sell = eligibility[index]
             if (traded > 0 and not can_buy) or (traded < 0 and not can_sell):
                 traded = 0
+            if traded < 0 and inventory is not None:
+                # A-share T+1: lots bought today cannot be sold today.
+                sellable = inventory.sellable(day)
+                traded = -min(-traded, sellable)
         fee = config.fee_per_change * abs(traded)
         cash -= traded * price + fee
         if cash < 0:
             raise ValueError("fixture cannot borrow cash")
+        if inventory is not None:
+            if traded > 0:
+                inventory.buy(day, traded)
+            elif traded < 0:
+                inventory.sell(day, -traded)
         units += traded
         equity = cash + units * price
         points.append(EquityPoint(key, step, price, units, traded, fee, cash, equity))

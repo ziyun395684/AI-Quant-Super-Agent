@@ -214,3 +214,6 @@ D01–D10 优先：十 Agent、十大中心、唯一公共群聊、六类动态�
 
 ## 已完成批次（2026-12-14）：讨论结论登记任务日志（M04 本地切片）
 - `SyntheticDiscussion` 接受 `journal=`；结论含任务类别时登记带七级优先级与幂等键的就绪任务；测试 10 项，全量 `pytest tests/unit` 636 passed。8.1 正式接线仍开放。
+
+## 已完成批次（2026-12-14）：固定收盘夹具接入 T+1 库存（M07 本地切片）
+- `accounts_at_next_close` 在启用约束时用 `TPlusOneInventory` 阻止当日卖出，未卖出单位保留至后续交易日；无约束路径不变。测试 1 项，全量 `pytest tests/unit` 637 passed。

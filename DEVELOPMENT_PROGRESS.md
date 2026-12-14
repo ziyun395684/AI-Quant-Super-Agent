@@ -826,3 +826,8 @@
 - `poc/scheduler/discussion.py`：`SyntheticDiscussion` 可注入 `SyntheticTaskJournal`；`conclude` 指定任务类别时，在讨论事务提交后按类别映射七级优先级（审计/风险/总指挥/机会/研发）并以 `discussion:<session>` 幂等键创建就绪任务，返回 `journal_state`。
 - 测试 `tests/unit/test_m04_task_discussion.py` 新增 1 项（10 项通过，含优先级与就绪状态）；受讨论结论与任务日志同文件下的事务顺序约束。全量 `pytest tests/unit -q --basetemp %TEMP%\aqs-pytest-full27 -p no:cacheprovider` → 636 passed / 85.43s（p311）；ruff 通过；OpenSpec `m04-task-state-machine` 任务 8.1 保留开放并记录本地切片。
 - 边界：仍为合成机制；正式 G-B 接线（定向分发、模型费用记账、人工干预与循环检测）未验。
+
+## 2026-12-14 — 固定收盘夹具接入 T+1 库存（M07 本地切片）
+- `poc/backtest/synthetic_close_accounting.py`：`accounts_at_next_close` 在传入 `eligibility`（启用交易约束）时维护 `TPlusOneInventory`，按上海时区交易日记账；同日买入的持仓当日卖出被截断为 0，未卖出单位保留并可在后续交易日重试；未传 `eligibility` 时路径不变。
+- 测试 `tests/unit/test_m07_synthetic_close_accounting.py` 新增 1 项（同日多事件下约束模式第 4 步卖出被 T+1 阻止、次日卖出，无约束模式当日卖出）；受影响 28 passed；全量 `pytest tests/unit -q --basetemp %TEMP%\aqs-pytest-full28 -p no:cacheprovider` → 637 passed / 103.05s（p311）；ruff 通过；OpenSpec `m07-synthetic-pit-accounting` 任务 3.10 + 新 Requirement。
+- 边界：本地日线适配器每日一个决策点，T+1 主要作为夹具不变量防线；正式 M07-02/AT04 仍未通过。
