@@ -202,3 +202,6 @@ D01–D10 优先：十 Agent、十大中心、唯一公共群聊、六类动态�
 
 ## 已完成批次（2026-12-14）：档案按持久记录重放校验
 - `SyntheticDossierExporter.verify_replay` 在常规校验后按导出时间从资产/评审账本重新导出并逐字节比对，识别重算摘要的伪造与被失效事件改变的陈旧档案；`SyntheticResearchDelivery.deliver` 改用重放校验；测试新增 2 项，全量 `pytest tests/unit` 630 passed。
+
+## 已完成批次（2026-12-14）：本地日线 walk-forward 样本外评估
+- `poc/backtest/local_daily_walk_forward.py`：训练窗口选阈值、测试窗口独立评分、未来 bar 不改早折、确定性证据摘要；测试 3 项，全量 `pytest tests/unit` 633 passed。下一批候选：把 walk-forward 证据作为 G4 工件接入准入/档案链路，或在本地回放增加双向成交（卖出 + T+1/跌停约束）。

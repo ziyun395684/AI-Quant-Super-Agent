@@ -807,3 +807,8 @@
 - `poc/assets/synthetic_research_delivery.py`：`deliver` 改用 `verify_replay`。
 - 测试 `tests/unit/test_m10_synthetic_dossier.py` 新增 2 项（重算摘要伪造档案被拒、失效后陈旧档案被拒）；全量 `pytest tests/unit -q --basetemp %TEMP%\aqs-pytest-full21 -p no:cacheprovider` → 630 passed / 89.05s（p311）；ruff 通过；OpenSpec `m15-synthetic-research-handoff` 任务 4.3 + 新 Requirement。
 - 边界：仍为合成档案校验，正式授权披露、受保护身份与资格保持关闭。
+
+## 2026-12-14 — 本地日线 walk-forward 样本外评估（M07）
+- 新增 `poc/backtest/local_daily_walk_forward.py`：`run_walk_forward(csv_path, *, store_path, config, train_days, test_days, thresholds)` 按滚动窗口用训练窗口选择最优阈值、随后测试窗口原样评分；测试窗口不重叠；`walk_forward_evidence`/`walk_forward_digest` 提供确定性证据。
+- 测试 `tests/unit/test_m07_local_walk_forward.py` 3 项；受影响 `test_m07_local_daily_backtest.py` + walk-forward 共 10 passed；全量 `pytest tests/unit -q --basetemp %TEMP%\aqs-pytest-full22 -p no:cacheprovider` → 633 passed / 96.55s（p311）；ruff 通过；OpenSpec `m07-synthetic-pit-accounting` 任务 3.8 + 新 Requirement。
+- 边界：合成固定夹具与合成阈值网格的机制切片，非正式 G4 门禁、无八维评价与真实制度/成本模型。
