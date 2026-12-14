@@ -1,5 +1,6 @@
 """Local synthetic task journal; no worker execution, authorization or relay starts here."""
 
+import re
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -10,10 +11,12 @@ from sqlalchemy import JSON, Column, Integer, MetaData, String, Table, insert, s
 from sqlalchemy.engine import Connection, Engine
 
 from poc.events.store import Event, OutboxStore
-from poc.scheduler.agent_roster import WorkType, route_task
-from poc.scheduler.task_state import LeaseRef, Task, TaskState, TransitionDenied
+from poc.scheduler.agent_roster import AgentId, WorkType, route_task
+from poc.scheduler.task_state import LeaseRef, Priority, Task, TaskState, TransitionDenied
 
 metadata = MetaData()
+_DEDUPE_KEY = re.compile(r"[a-zA-Z0-9_.:-]{1,128}", re.ASCII)
+_TERMINAL = (TaskState.SUCCEEDED, TaskState.FAILED, TaskState.CANCELLED)
 _tasks = Table(
     "aqs_synthetic_task_journal",
     metadata,
@@ -24,16 +27,26 @@ _tasks = Table(
 
 
 _assignments = Table(
-    "aqs_synthetic_task_assignment", metadata,
+    "aqs_synthetic_task_assignment",
+    metadata,
     Column("task_key", String(64), primary_key=True),
     Column("binding", JSON, nullable=False),
 )
 
 
 _dependencies = Table(
-    "aqs_synthetic_task_dependencies", metadata,
+    "aqs_synthetic_task_dependencies",
+    metadata,
     Column("task_key", String(64), primary_key=True),
     Column("parent_key", String(64), primary_key=True),
+)
+
+
+_dedupe = Table(
+    "aqs_synthetic_task_dedupe",
+    metadata,
+    Column("dedupe_key", String(128), primary_key=True),
+    Column("task_key", String(64), nullable=False),
 )
 
 
@@ -102,8 +115,16 @@ class SyntheticTaskJournal:
         OutboxStore(self._engine).initialize()
 
     def create(
-        self, task_id: str, *, max_attempts: int, lease_duration: int, retry_delay: int, now: int,
+        self,
+        task_id: str,
+        *,
+        max_attempts: int,
+        lease_duration: int,
+        retry_delay: int,
+        now: int,
         depends_on: tuple[str, ...] = (),
+        priority: Priority = Priority.ACTIVE_RESEARCH,
+        dedupe_key: str | None = None,
     ) -> Task:
         task = Task.new(
             task_id,
@@ -111,20 +132,51 @@ class SyntheticTaskJournal:
             lease_duration=lease_duration,
             retry_delay=retry_delay,
             now=now,
+            priority=priority,
         )
         key = _key(task_id)
-        if type(depends_on) is not tuple or len(depends_on) > 64 or any(
-            not isinstance(parent, str) or not parent or parent == task_id for parent in depends_on
-        ) or len(set(depends_on)) != len(depends_on):
+        if dedupe_key is not None and (
+            not isinstance(dedupe_key, str) or _DEDUPE_KEY.fullmatch(dedupe_key) is None
+        ):
+            raise TransitionDenied("invalid dedupe key")
+        if (
+            type(depends_on) is not tuple
+            or len(depends_on) > 64
+            or any(
+                not isinstance(parent, str) or not parent or parent == task_id
+                for parent in depends_on
+            )
+            or len(set(depends_on)) != len(depends_on)
+        ):
             raise TransitionDenied("invalid task dependencies")
         with self._engine.begin() as conn:
             # Only existing tasks may be parents; edges are immutable after creation.
             # This construction prevents cycles without a mutable graph traversal.
             for parent in depends_on:
                 self._load(conn, _key(parent))
+            reused = None
+            if dedupe_key is not None:
+                existing = conn.execute(
+                    select(_dedupe.c.task_key).where(_dedupe.c.dedupe_key == dedupe_key)
+                ).scalar_one_or_none()
+                if existing is not None:
+                    prior = self._load(conn, existing)
+                    # An unfinished duplicate is the same task: no new row, no new event.
+                    if prior.state not in _TERMINAL:
+                        return prior
+                    reused = existing
             conn.execute(insert(_tasks).values(task_key=key, revision=0, snapshot=asdict(task)))
             for parent in depends_on:
                 conn.execute(insert(_dependencies).values(task_key=key, parent_key=_key(parent)))
+            if dedupe_key is not None:
+                if reused is None:
+                    conn.execute(insert(_dedupe).values(dedupe_key=dedupe_key, task_key=key))
+                else:
+                    conn.execute(
+                        update(_dedupe)
+                        .where(_dedupe.c.dedupe_key == dedupe_key)
+                        .values(task_key=key)
+                    )
             self._append(conn, key, task, "created")
         return task
 
@@ -149,14 +201,29 @@ class SyntheticTaskJournal:
                 if task.state in (TaskState.FAILED, TaskState.CANCELLED):
                     status = "BLOCKED"
                 else:
-                    parents = conn.execute(select(_dependencies.c.parent_key).where(
-                        _dependencies.c.task_key == node)).scalars().all()
+                    parents = (
+                        conn.execute(
+                            select(_dependencies.c.parent_key).where(
+                                _dependencies.c.task_key == node
+                            )
+                        )
+                        .scalars()
+                        .all()
+                    )
                     parent_states = [classify(parent) for parent in parents]
-                    status = ("BLOCKED" if "BLOCKED" in parent_states else
-                              "WAITING" if "WAITING" in parent_states else "READY")
+                    status = (
+                        "BLOCKED"
+                        if "BLOCKED" in parent_states
+                        else "WAITING"
+                        if "WAITING" in parent_states
+                        else "READY"
+                    )
                     if status != "BLOCKED" and (
                         (node != key and task.state is not TaskState.SUCCEEDED)
-                        or (node == key and task.state not in (TaskState.READY, TaskState.RETRY_WAIT))
+                        or (
+                            node == key
+                            and task.state not in (TaskState.READY, TaskState.RETRY_WAIT)
+                        )
                     ):
                         status = "WAITING"
                 visiting.remove(node)
@@ -170,30 +237,47 @@ class SyntheticTaskJournal:
 
     def assignment(self, task_id: str) -> dict | None:
         with self._engine.connect() as conn:
-            return conn.execute(select(_assignments.c.binding).where(
-                _assignments.c.task_key == _key(task_id))).scalar_one_or_none()
+            return conn.execute(
+                select(_assignments.c.binding).where(_assignments.c.task_key == _key(task_id))
+            ).scalar_one_or_none()
 
     def transition(self, task_id: str, command: Command, *, assignment: dict | None = None) -> Task:
         key = _key(task_id)
         with self._engine.begin() as conn:
             current = self._load(conn, key)
             if command.action is Action.CLAIM:
-                parents = conn.execute(select(_dependencies.c.parent_key).where(
-                    _dependencies.c.task_key == key)).scalars().all()
+                parents = (
+                    conn.execute(
+                        select(_dependencies.c.parent_key).where(_dependencies.c.task_key == key)
+                    )
+                    .scalars()
+                    .all()
+                )
                 for parent in parents:
                     if self._load(conn, parent).state is not TaskState.SUCCEEDED:
                         raise TransitionDenied("task dependency has not succeeded")
-            binding = conn.execute(select(_assignments.c.binding).where(_assignments.c.task_key == key)).scalar_one_or_none()
+            binding = conn.execute(
+                select(_assignments.c.binding).where(_assignments.c.task_key == key)
+            ).scalar_one_or_none()
             if binding is not None and command.action is Action.CLAIM and assignment != binding:
                 raise TransitionDenied("immutable task assignment mismatch")
             if assignment is not None:
-                if command.action is not Action.CLAIM or assignment.get("agent_id") != command.worker_id:
+                if (
+                    command.action is not Action.CLAIM
+                    or assignment.get("agent_id") != command.worker_id
+                ):
                     raise TransitionDenied("invalid assignment binding")
                 try:
-                    routed = route_task(task_id, WorkType(assignment["work_type"]),
-                                        required_tools=frozenset(assignment["required_tools"]))
-                    canonical = {"agent_id": routed.agent_id.value, "work_type": routed.work_type.value,
-                                 "required_tools": sorted(routed.required_tools)}
+                    routed = route_task(
+                        task_id,
+                        WorkType(assignment["work_type"]),
+                        required_tools=frozenset(assignment["required_tools"]),
+                    )
+                    canonical = {
+                        "agent_id": routed.agent_id.value,
+                        "work_type": routed.work_type.value,
+                        "required_tools": sorted(routed.required_tools),
+                    }
                 except (KeyError, TypeError, ValueError) as exc:
                     raise TransitionDenied("invalid assignment policy") from exc
                 if assignment != canonical:
@@ -211,6 +295,49 @@ class SyntheticTaskJournal:
             self._append(conn, key, changed, command.action.value)
         return changed
 
+    def claim_next(self, worker_id: str, *, now: int) -> Task | None:
+        """Claim the highest-priority eligible task; ineligible claims are skipped, not forced."""
+        # ponytail: full snapshot scan; switch to an indexed priority column if the journal grows.
+        with self._engine.connect() as conn:
+            rows = conn.execute(select(_tasks.c.snapshot)).mappings().all()
+        candidates = [
+            (
+                int(row["snapshot"].get("priority", Priority.ACTIVE_RESEARCH)),
+                int(row["snapshot"]["ready_at"]),
+                row["snapshot"]["task_id"],
+            )
+            for row in rows
+            if row["snapshot"]["state"] in (TaskState.READY.value, TaskState.RETRY_WAIT.value)
+            and int(row["snapshot"]["ready_at"]) <= now
+        ]
+        for _, _, task_id in sorted(candidates):
+            try:
+                return self.transition(
+                    task_id,
+                    Command(Action.CLAIM, self.load(task_id).revision, now, worker_id=worker_id),
+                )
+            except TransitionDenied:
+                continue
+        return None
+
+    def set_priority(self, task_id: str, priority: Priority, *, actor: AgentId, now: int) -> Task:
+        """Commander-only priority adjustment; specialists must request it, never apply it."""
+        if actor is not AgentId.A00:
+            raise TransitionDenied("only the commander may adjust task priority")
+        key = _key(task_id)
+        with self._engine.begin() as conn:
+            current = self._load(conn, key)
+            changed = current.reprioritize(priority, revision=current.revision, now=now)
+            write = conn.execute(
+                update(_tasks)
+                .where(_tasks.c.task_key == key, _tasks.c.revision == current.revision)
+                .values(revision=changed.revision, snapshot=asdict(changed))
+            )
+            if write.rowcount != 1:
+                raise TransitionDenied("stale task revision")
+            self._append(conn, key, changed, "priority_changed")
+        return changed
+
     @staticmethod
     def _load(conn: Connection, key: str) -> Task:
         row = conn.execute(select(_tasks).where(_tasks.c.task_key == key)).mappings().one_or_none()
@@ -220,6 +347,7 @@ class SyntheticTaskJournal:
         if row["revision"] != body["revision"] or key != _key(body["task_id"]):
             raise TransitionDenied("inconsistent synthetic task row")
         body["state"] = TaskState(body["state"])
+        body["priority"] = Priority(body.setdefault("priority", Priority.ACTIVE_RESEARCH))
         if body["lease"] is not None:
             body["lease"] = LeaseRef(**body["lease"])
         return Task(**body)

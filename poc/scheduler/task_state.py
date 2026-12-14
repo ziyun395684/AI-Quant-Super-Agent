@@ -2,10 +2,22 @@
 
 import re
 from dataclasses import dataclass, replace
-from enum import StrEnum
+from enum import IntEnum, StrEnum
 
 _DIGEST = re.compile(r"[0-9a-f]{64}", re.ASCII)
 _ID = re.compile(r"[a-zA-Z0-9_.-]{1,64}", re.ASCII)
+
+
+class Priority(IntEnum):
+    """Seven-level scheduler priority; lower value wins. Independent of safety or budget."""
+
+    SAFETY = 0
+    REALTIME_MONITOR = 1
+    HUMAN_DIRECTIVE = 2
+    INDEPENDENT_AUDIT = 3
+    ACTIVE_RESEARCH = 4
+    NEW_OPPORTUNITY = 5
+    BACKGROUND = 6
 
 
 class TaskState(StrEnum):
@@ -32,6 +44,12 @@ def _digest(value: str) -> str:
     return value
 
 
+def _priority(value: Priority) -> Priority:
+    if type(value) is not Priority:
+        raise TransitionDenied("invalid task priority")
+    return value
+
+
 @dataclass(frozen=True)
 class LeaseRef:
     task_id: str
@@ -54,10 +72,18 @@ class Task:
     expires_at: int | None = None
     checkpoint: str | None = None
     result: str | None = None
+    priority: Priority = Priority.ACTIVE_RESEARCH
 
     @classmethod
     def new(
-        cls, task_id: str, *, max_attempts: int, lease_duration: int, retry_delay: int, now: int
+        cls,
+        task_id: str,
+        *,
+        max_attempts: int,
+        lease_duration: int,
+        retry_delay: int,
+        now: int,
+        priority: Priority = Priority.ACTIVE_RESEARCH,
     ) -> "Task":
         if not isinstance(task_id, str) or _ID.fullmatch(task_id) is None:
             raise TransitionDenied("invalid task id")
@@ -65,7 +91,15 @@ class Task:
             raise TransitionDenied("attempts, lease duration and retry delay must be positive")
         if not _uint(now):
             raise TransitionDenied("invalid time")
-        return cls(task_id, max_attempts, lease_duration, retry_delay, now, ready_at=now)
+        return cls(
+            task_id,
+            max_attempts,
+            lease_duration,
+            retry_delay,
+            now,
+            ready_at=now,
+            priority=_priority(priority),
+        )
 
     def _guard(self, revision: int, now: int) -> None:
         if not _uint(revision) or revision != self.revision:
@@ -164,3 +198,10 @@ class Task:
         ):
             raise TransitionDenied("terminal task cannot be cancelled")
         return self._next(now, state=TaskState.CANCELLED, lease=None, expires_at=None)
+
+    def reprioritize(self, priority: Priority, *, revision: int, now: int) -> "Task":
+        """Adjust priority of unfinished work; terminal tasks keep their final priority."""
+        self._guard(revision, now)
+        if self.state in (TaskState.SUCCEEDED, TaskState.FAILED, TaskState.CANCELLED):
+            raise TransitionDenied("terminal task priority is fixed")
+        return self._next(now, priority=_priority(priority))

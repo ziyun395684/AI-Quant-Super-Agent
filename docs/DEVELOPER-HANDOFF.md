@@ -24,11 +24,18 @@ M02-01/M02-A、SEC-010/011/012、AT11/12、SAFE-UI-49/50/52 的机制部分已�
 ## 已完成批次（2026-12-14）：M04 有界研究讨论
 M04-01/CHAT-UI-11/26/AGT-008 的机制部分已实现并本地验证：`poc/scheduler/discussion.py` 提供声明议题/目标/结束条件与参与身份的讨论会话，单次上限五轮、每轮上限八条发言；每轮无新增证据或重复既有结论即阻断并交回总指挥，阻断后继续发言被拒绝；A00 闭合结论、按十身份路由生成结构化任务草稿、审计方发言保留为分歧；SQLite 四表持久化并在同事务追加 `synthetic.discussion.*` 有序事件。证据：`tests/unit/test_m04_task_discussion.py` 9 项、`pytest tests/unit` 540 passed、Ruff 变更文件通过、OpenSpec `m04-task-state-machine` 严格校验通过（任务 7.1；8.1 保留定向分发/费用记账/实际建任务/人工干预接线）。仍为纯本地合成机制。
 
+## 已完成批次：M04 七级优先级与幂等去重（2026-12-14）
+
+- `poc/scheduler/task_state.py`：新增 `Priority`（TASK-P0 安全 → P6 后台优化，对应 `docs/modules/resources.md:727-776`）与 `Task.reprioritize`（终态任务拒绝调整）。
+- `poc/scheduler/task_journal.py`：`create(priority=…, dedupe_key=…)` 校验优先级与幂等键，同一未完成工作的重复创建复用既有任务（不新增行/事件）；`aqs_synthetic_task_dedupe` 记录键到任务映射；`claim_next(worker_id, now)` 按优先级再就绪时间领取且自动跳过依赖未成功、额度耗尽的候选；`set_priority` 仅接受 `AgentId.A00`，CAS 后追加 `synthetic.task.priority_changed` 事件；旧快照缺 `priority` 时按“进行中研发”读取。
+- 验证：`tests/unit/test_m04_task_priority.py` 6 项；M04 相关 48 passed；全量 `pytest tests/unit` 546 passed（p311，32.72s，`--basetemp %TEMP%\aqs-pytest-full4 -p no:cacheprovider`）；ruff format/check 通过。仍为本地 SQLite 合成机制，无真实 Worker、预算联动或跨模块调度公平性。
+
 ## 下一批（未实施）
-按 B2.2 独立 READY 规则继续：优先 M09→M08→M10→M15 合成业务接线与 M04 回归闭合中可独立交付的薄切片，逐项核对 `MASTER_TODO`、`docs/PRD-REQUIREMENT-TRACE-INDEX.md` 与对应 OpenSpec tasks；不重复已通过的 540 单元/35 集成测试，除非受影响回归。B02/B04/B05/B07 仍阻断正式发布与受保护身份部署，不阻断独立合成开发。
+
+按 B2.2 独立 READY 规则继续：优先 M09→M08→M10→M15 合成业务接线与 M04 回归闭合中可独立交付的薄切片，逐项核对 `MASTER_TODO`、`docs/PRD-REQUIREMENT-TRACE-INDEX.md` 与对应 OpenSpec tasks；不重复已通过的 546 单元/35 集成测试，除非受影响回归。AUT-013 三种自主运行模式（`m04-task-state-machine` 任务 9.2）与 M04-01 余额项依赖 M02 全局模式权威与受保护身份，保持开放。B02/B04/B05/B07 仍阻断正式发布与受保护身份部署，不阻断独立合成开发。
 
 ## 硬约束与工作方式
-D01–D10 优先：十 Agent、十大中心、唯一公共群聊、六类动态流；V1 授权历史数据与历史回放、G1–G6+G7-A+R，G7-B/G8 延期；禁止真实交易，默认付费预算 0，独立安全/审计不可绕过。B02/B04/B05/B07 OPEN。真实数据/模型、付费、重大架构、敏感权限须按规则确认。每批 5–8 个小任务或 1–3 个大任务，实际修改和测试后集中提交一次，CI push develop 仍启用；文档-only 路径忽略。不得 force push、重置用户修改或伪造证据。未验证不勾选，记录命令/退出码/证据，更新 OpenSpec 与进度；不重复历史无变化测试。优先原始需求逐项完成而非提交次数。会话结束前留真实检查点。
+D01–D10 优先：十 Agent、十大中心、唯一公共群聊、六类动态流；V1 授权历史数据与历史回放、G1–G6+G7-A+R，G7-B/G8 延期；禁止真实交易，默认付费预算 0，独立安全/审计不可绕过。B02/B04/B05/B07 OPEN。真实数据/模型、付费、重大架构、敏感权限须按规则确认。每批 5–8 个小任务或 1–3 个大任务，实际修改和测试后集中提交一次；当前为纯本地环境，默认不推送（推送仅在用户明确要求时进行，见 `AGENTS.md` 本地开发与提交节奏）；文档-only 路径忽略。不得 force push、重置用户修改或伪造证据。未验证不勾选，记录命令/退出码/证据，更新 OpenSpec 与进度；不重复历史无变化测试。优先原始需求逐项完成而非提交次数。会话结束前留真实检查点。
 
 
 ## 仓库整理接管增量（2026-12-13；基于 develop 实测）

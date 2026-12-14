@@ -60,3 +60,8 @@
 
 - [ ] 8.1 有界讨论的真实接线：按议题/权限/上下文预算定向分发、每轮模型调用与 Token 费用记账、讨论结论与任务日志实际建任务、人工干预与循环检测联验。责任 M04+M02/M03/M14；受保护身份与预算权威就绪后补验。
 
+## 9. Seven-level priority and idempotent creation G-A slice (2026-12-14)
+
+- [x] 9.1 AUT-008、M04-01 优先级与去重：任务携带七级调度优先级（TASK-P0 安全 → P6 后台优化），claim_next 按优先级再就绪时间领取，优先级不突破依赖、尝试额度、安全权限与硬预算；未完成任务仅总指挥可调整优先级（专业 Agent 只能申请），调整以 CAS 追加 synthetic.task.priority_changed 有序事件；dedupe_key 使同一未完成工作的重复创建复用既有任务（不新增行或事件），前一任务进入终态后才允许新尝试；旧快照缺省优先级按“进行中研发”读取。实现 poc/scheduler/task_state.py（Priority、Task.reprioritize）与 poc/scheduler/task_journal.py（qs_synthetic_task_dedupe、create(priority, dedupe_key)、claim_next、set_priority），测试 	ests/unit/test_m04_task_priority.py（6 项通过，全量 546 passed，p311，2026-12-14）。真实 Worker、跨模块调度公平性与预算联动仍开放（见 2.1/2.2）。
+
+- [ ] 9.2 三种自主运行模式（全自主研发/人工指导/人工审批，AUT-013）的生效范围、运行中任务在安全检查点迁移及紧急停止立即生效：需要 M02 全局模式权威与受保护身份就绪后接线，本地暂不实现。

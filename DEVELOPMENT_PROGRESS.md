@@ -692,3 +692,9 @@
 - 测试：新增 `tests/unit/test_m04_task_discussion.py` 9 项（参数与身份校验、轮次上限阻断、无新证据阻断、重复结论阻断、非总指挥拒绝闭合、分歧与结构化任务、重启续跑、事件版本严格递增）。`pytest tests/unit`（p311，`--basetemp %TEMP%\aqs-pytest-full3 -p no:cacheprovider`）→ 540 passed / exit 0 / 32.56s。Ruff（`.tools/uv` 的 `uvx ruff check/format`）变更文件通过。
 - OpenSpec `m04-task-state-machine`：spec 新增“有界研究讨论”Requirement 与 3 个 Scenario；tasks 新增 7.1（已勾选，附实现与测试证据）与 8.1（真实接线：定向分发、模型调用与 Token 费用记账、与任务日志实际建任务、人工干预联验）。`openspec validate m04-task-state-machine --strict` → valid。
 - 边界：纯本地合成机制，不调用模型、不执行工具、不授权限；定向上下文分发、Token/费用归属、真实 Worker 与任务日志接线、受保护身份仍开放（8.1，截止 M17-V）。未提交/推送，按本地节奏等候批次提交。
+
+## 2026-12-14 — M04 七级优先级与幂等去重（本地开发）
+- 依据 `docs/modules/resources.md:727-776` 七级任务优先级（TASK-P0 安全 → P6 后台优化）与 `docs/modules/safety.md:300-316` 权限矩阵（调整优先级：人工/总指挥可执行，专业 Agent 仅可申请），在 `poc/scheduler/task_state.py` 新增 `Priority` 与 `Task.reprioritize`（终态任务拒绝调整），在 `poc/scheduler/task_journal.py` 新增 `aqs_synthetic_task_dedupe`、`create(priority, dedupe_key)`、`claim_next`、`set_priority`。领取顺序为优先级再就绪时间，依赖未成功、额度耗尽或租约冲突的候选被跳过，优先级不突破任何门槛；`set_priority` 仅接受总指挥并以 CAS 追加 `synthetic.task.priority_changed`；同一幂等键的未完成工作复用既有任务且不产生新行/事件，进入终态后才允许新尝试；旧快照缺失 `priority` 时按进行中研发读取。
+- 测试：新增 `tests/unit/test_m04_task_priority.py` 6 项；M04 相关 48 项通过；全量 `pytest tests/unit`（p311，`--basetemp %TEMP%\aqs-pytest-full4 -p no:cacheprovider`）→ 546 passed / exit 0 / 32.72s。Ruff（`.tools/uv` 的 `uvx ruff format/check --fix`）三个变更文件通过。
+- OpenSpec `m04-task-state-machine`：spec 新增「七级优先级与幂等创建」Requirement 与 3 个 Scenario；tasks 新增 9.1（已勾选，含实现与测试证据）与 9.2（AUT-013 三种自主运行模式，待 M02 全局模式权威与受保护身份）。`docs/PRD-REQUIREMENT-TRACE-INDEX.md` 的 AUT-008 更新为本地机制已验证。
+- 边界：纯本地 SQLite 合成机制，无真实 Worker、预算联动、跨模块调度公平性或健康度加权；AUT-013 三种模式未实现。未推送，按本地节奏提交一次。
