@@ -196,3 +196,6 @@ D01–D10 优先：十 Agent、十大中心、唯一公共群聊、六类动态�
 
 ## 已完成批次（2026-12-14）：本地回放接入 A 股买入约束
 - `poc/replay/local_daily_replay.py` 的 `run_local_replay` 默认在涨停/停牌日跳过买入（`enforce_constraints=True`），正常日与既有行为不变；测试 9 项，全量 `pytest tests/unit` 626 passed。M07 固定收盘夹具尚未接入。
+
+## 已完成批次（2026-12-14）：固定收盘夹具接入 A 股交易约束
+- `accounts_at_next_close` 支持每步可买/可卖，`run_local_close_backtest` 传入真实分类：涨停/停牌不买、跌停/停牌不卖，待成交目标顺延；测试新增 2 项，全量 `pytest tests/unit` 628 passed。T+1 尚未接入夹具（夹具当前不产生同日双向成交）。

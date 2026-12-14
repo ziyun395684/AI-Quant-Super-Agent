@@ -22,3 +22,5 @@
 
 - [x] 3.6 A股日线交易约束切片：`poc/backtest/local_daily_constraints.py` 的 `limit_band`/`limit_prices`（主板10%、创业板/科创板20%、北交所30%、ST 5%，按分四舍五入）/`classify_day`（停牌、涨停、跌停、正常及买卖可行性）/`classify_local_daily`/`TPlusOneInventory`（当日买入次日才可卖，FIFO）。测试 `tests/unit/test_m07_local_daily_constraints.py` 6 项（含真实 CSV 1199 个交易日全部分类）。边界：仅分类与库存约束库，尚未接入撮合/回测循环；历史制度变更、ST 标记、新股无涨跌幅期仍待正式数据与 M07-02。
 
+- [x] 3.7 固定收盘夹具接入 A 股交易约束：`accounts_at_next_close` 增加可选 `eligibility`（每步可买/可卖）；`run_local_close_backtest` 按当日状态传入，涨停/停牌不买、跌停/停牌不卖，受阻止的待成交目标在后续可交易日重试；无约束时默认行为不变。测试 `tests/unit/test_m07_local_daily_backtest.py` 新增 2 项（涨停跳过买入后下一正常日成交、跌停跳过卖出后下一正常日成交），全量 `pytest tests/unit` 628 passed。边界：仍为合成固定夹具；真实制度、期货保证金/换月与 M07-02/AT04 正式验收未通过。
+

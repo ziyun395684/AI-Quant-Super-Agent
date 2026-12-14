@@ -65,6 +65,45 @@ def test_signal_above_threshold_buys_at_the_next_close(tmp_path):
     assert result.total_fees == 100
 
 
+def test_limit_up_day_blocks_the_pending_buy(tmp_path):
+    path = tmp_path / "limit_up.csv"
+    path.write_text(
+        HEADER + "2025-01-02,600000,10.00,10.00,10.00,10.00,1000,10000\n"
+        "2025-01-03,600000,11.00,11.00,11.00,11.00,1000,11000\n"
+        "2025-01-06,600000,10.90,10.90,10.90,10.90,1000,10900\n",
+        encoding="utf-8",
+    )
+    config = FixedThreshold(initial_cash=1_000_000, threshold_ticks=1000, fee_per_change=100)
+    result = run_local_close_backtest(path, store_path=tmp_path / "s.sqlite", config=config)
+
+    first, limit_up, normal = result.points
+    assert (first.units, first.trade_units) == (0, 0)
+    # 11.00 is exactly +10% over 10.00, so the planned buy at the limit-up close is skipped.
+    assert (limit_up.units, limit_up.trade_units, limit_up.fee) == (0, 0, 0)
+    assert (normal.units, normal.trade_units, normal.fee) == (1, 1, 100)
+    assert normal.cash == 1_000_000 - 1090 - 100
+
+
+def test_limit_down_day_blocks_the_pending_sell(tmp_path):
+    path = tmp_path / "limit_down.csv"
+    path.write_text(
+        HEADER + "2025-01-02,600000,10.00,10.00,10.00,10.00,1000,10000\n"
+        "2025-01-03,600000,11.00,11.00,11.00,11.00,1000,11000\n"
+        "2025-01-06,600000,9.90,9.90,9.90,9.90,1000,9900\n"
+        "2025-01-07,600000,8.91,8.91,8.91,8.91,1000,8910\n"
+        "2025-01-08,600000,9.00,9.00,9.00,9.00,1000,9000\n",
+        encoding="utf-8",
+    )
+    config = FixedThreshold(initial_cash=1_000_000, threshold_ticks=1050, fee_per_change=100)
+    result = run_local_close_backtest(path, store_path=tmp_path / "s.sqlite", config=config)
+
+    _, _, bought, blocked, sold = result.points
+    assert (bought.units, bought.trade_units) == (1, 1)
+    assert (blocked.units, blocked.trade_units, blocked.fee) == (1, 0, 0)
+    assert (sold.units, sold.trade_units, sold.fee) == (0, -1, 100)
+    assert sold.cash == 1_000_000 - 990 - 100 + 900 - 100
+
+
 def test_window_and_minimum_history_are_enforced(tmp_path):
     path = write_csv(tmp_path)
     config = FixedThreshold(initial_cash=1_000_000, threshold_ticks=735, fee_per_change=0)

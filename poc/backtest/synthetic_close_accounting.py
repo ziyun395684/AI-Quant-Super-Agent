@@ -1,6 +1,6 @@
 """A fixed, single-instrument accounting fixture, not a market execution engine."""
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from fractions import Fraction
@@ -59,9 +59,20 @@ class FixtureResult:
 
 
 def accounts_at_next_close(
-    store: SyntheticSnapshotStore, steps: Iterable[CloseStep], config: FixedThreshold
+    store: SyntheticSnapshotStore,
+    steps: Iterable[CloseStep],
+    config: FixedThreshold,
+    *,
+    eligibility: Sequence[tuple[bool, bool]] | None = None,
 ) -> FixtureResult:
-    """Trade at the next fixture close, with no implicit terminal liquidation."""
+    """Trade at the next fixture close, with no implicit terminal liquidation.
+
+    ``eligibility`` optionally gives per-step (buyable, sellable) flags; a blocked
+    trade is skipped and the pending target is tried again on a later step.
+    """
+    schedule = tuple(steps)
+    if eligibility is not None and len(eligibility) != len(schedule):
+        raise ValueError("eligibility must align with the fixture schedule")
     points: list[EquityPoint] = []
     version: int | None = None
     prior_decision: datetime | None = None
@@ -70,7 +81,7 @@ def accounts_at_next_close(
     units = pending_target = total_fees = 0
     drawdown = Fraction(0)
 
-    for step in steps:
+    for index, step in enumerate(schedule):
         snapshot = store.get(step.snapshot_id)
         if snapshot.as_of != step.decision_time:
             raise NotAvailable("fixture requires an exact decision-time snapshot")
@@ -86,11 +97,15 @@ def accounts_at_next_close(
         version, symbol = snapshot.dataset_version, key.symbol
 
         traded = pending_target - units
+        if eligibility is not None:
+            can_buy, can_sell = eligibility[index]
+            if (traded > 0 and not can_buy) or (traded < 0 and not can_sell):
+                traded = 0
         fee = config.fee_per_change * abs(traded)
         cash -= traded * price + fee
         if cash < 0:
             raise ValueError("fixture cannot borrow cash")
-        units = pending_target
+        units += traded
         equity = cash + units * price
         points.append(EquityPoint(key, step, price, units, traded, fee, cash, equity))
         peak = max(peak, equity)

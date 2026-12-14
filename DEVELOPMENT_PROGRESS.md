@@ -795,3 +795,9 @@
 - `poc/replay/local_daily_replay.py`：`run_local_replay` 增加 `enforce_constraints: bool = True`，逐日按前一收盘计算状态，涨停或停牌日不提交买入；停牌日另有撮合器零成交量拒绝兜底。正常日与既有测试行为不变。
 - 测试 `tests/unit/test_m09_local_daily_replay.py` 新增 2 项（涨停日不成交且账本与无信号一致；停牌日各路径均不成交）；全量 `pytest tests/unit -q --basetemp %TEMP%\aqs-pytest-full19 -p no:cacheprovider` → 626 passed / 134.58s（p311）；ruff 通过；OpenSpec `m09-synthetic-replay-clock` 任务 7.3 + 新 Requirement。
 - 边界：M07 固定收盘夹具未接入约束；T+1 在单向买入回放中无效果；正式 M09-V 仍未通过。
+
+## 2026-12-14 — 固定收盘夹具接入 A 股交易约束（M07 本地机制）
+- `poc/backtest/synthetic_close_accounting.py`：`accounts_at_next_close` 增加可选 `eligibility: Sequence[tuple[bool, bool]] | None`（每步可买/可卖），被阻止的成交目标不执行并保留待成交；`units += traded` 取代直接赋值，无约束时等价原行为。
+- `poc/backtest/local_daily_close.py`：`run_local_close_backtest` 按 `classify_local_daily` 传入每日可买/可卖，涨停/停牌不买、跌停/停牌不卖。
+- 测试 `tests/unit/test_m07_local_daily_backtest.py` 新增 2 项（涨停跳过买入次日成交；跌停跳过卖出次日成交）；全量 `pytest tests/unit -q --basetemp %TEMP%\aqs-pytest-full20 -p no:cacheprovider` → 628 passed / 98.52s（p311）；ruff 通过；OpenSpec `m07-synthetic-pit-accounting` 任务 3.7 + 新 Requirement。
+- 边界：仍为合成固定夹具，真实制度与期货规则、M07-02/AT04 正式验收保持开放。

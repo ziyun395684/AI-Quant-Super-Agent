@@ -16,7 +16,7 @@ from poc.backtest.synthetic_close_accounting import (
     FixtureResult,
     accounts_at_next_close,
 )
-from poc.data.local_daily import read_daily_csv
+from poc.data.local_daily import SHANGHAI, read_daily_csv
 from poc.data.synthetic_pit import CloseRevision, PointKey, SyntheticBatch, SyntheticCloseVersion
 from poc.data.synthetic_snapshot_store import SyntheticSnapshotStore
 
@@ -64,7 +64,13 @@ def run_local_close_backtest(
     start: datetime | None = None,
     end: datetime | None = None,
 ) -> FixtureResult:
-    """Freeze each selected day and let the M07 fixture trade the next close."""
+    """Freeze each selected day and let the M07 fixture trade the next close.
+
+    Trades follow A-share daily constraints: no buys on limit-up or suspended days
+    and no sells on limit-down or suspended days.
+    """
+    from poc.backtest.local_daily_constraints import classify_local_daily
+
     version, schedule = build_close_version(csv_path)
     selected = [
         (key, moment)
@@ -78,4 +84,12 @@ def run_local_close_backtest(
         CloseStep(moment, store.save(version.freeze((key,), as_of=moment)))
         for key, moment in selected
     ]
-    return accounts_at_next_close(store, steps, config)
+    statuses = {status.trading_day: status.tradability for status in classify_local_daily(csv_path)}
+    eligibility = [
+        (
+            statuses[moment.astimezone(SHANGHAI).date()].buyable,
+            statuses[moment.astimezone(SHANGHAI).date()].sellable,
+        )
+        for _, moment in selected
+    ]
+    return accounts_at_next_close(store, steps, config, eligibility=eligibility)
