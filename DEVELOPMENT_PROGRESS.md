@@ -847,3 +847,10 @@
 - `poc/replay/local_daily_replay.py`：`run_local_replay` 新增可选 `max_drawdown_pct`（正 Decimal 比例）；每日以收盘价估值、跟踪权益峰值，回撤达到阈值后暂停提交后续订单并保留持仓，`None` 保持原行为，零/负/非法阈值以 `LocalReplayRejected` 拒绝。
 - 测试 `tests/unit/test_m09_local_daily_replay.py` 新增 2 项（回撤后暂停且与无阈值路径产生不同账本、非正阈值拒绝），共 13 项；全量 `pytest tests/unit -q --basetemp %TEMP%\aqs-pytest-full31 -p no:cacheprovider` → 647 passed / 78.30s（p311）；ruff 通过；OpenSpec `m09-synthetic-replay-clock` 任务 7.5 + 新 Requirement。
 - 边界：本地合成回放机制，不替代 M09/AT06 的正式风控、实时行情与独立风险权威验收。
+
+## 2026-12-14 — PRD 196 项需求—OpenSpec—代码—证据逐项对账（MASTER_TODO 行19）
+- 新增 `docs/PRD-REQUIREMENT-EVIDENCE-AUDIT.md`：覆盖 `docs/PRD.md` 全部 196 个编号（与 PRD 编号集合一致），逐项给出状态、OpenSpec 变更、代码/测试证据与缺口；统计：已验证（本地合成）25、部分（本地合成）99、未实现 54、阻塞（外部依赖）2（SIM-001、NFR-015，B05）、待决策 16（TBD-001–016）。
+- 同步 `docs/PRD-REQUIREMENT-TRACE-INDEX.md` 196 行核查状态，修正原索引 BUD-012 重复与 BUD-008 缺失；`MASTER_TODO.md` 行19 勾选；`BLOCKERS.md` B10 补充：远端仓库已删除、15 个 S1-01 证据文件已提交本地 develop `eabd809`，B10 保持 OPEN（剩余为 21 条已勾选任务的忽略产物工件边界）。
+- 新增 `tests/unit/test_prd_evidence_audit.py` 4 项：对账覆盖 PRD 全部编号且状态合法；非未实现/非待决策/非阻塞行引用路径存在；TBD 均为待决策；追踪索引状态与对账一致。`pytest tests/unit/test_prd_evidence_audit.py -q --basetemp %TEMP%\aqs-pytest-audit -p no:cacheprovider` → 4 passed（0.13s，p311）。
+- 全量回归：`pytest tests/unit -q --basetemp %TEMP%\aqs-pytest-full32 -p no:cacheprovider` → 651 passed / 53.07s（p311）；`.tools/uv/bin/uvx.exe ruff check` 与 `ruff format --check` 通过（修正 `re.M`→`re.MULTILINE` 与格式后重跑该测试 4 passed / 0.09s）。
+- 边界：对账仅表示本地代码/测试证据现状，不代表正式验收（G-A/G-B/M17-V）通过；未逐条重读父目录全部原始模块正文，状态依据现有代码、测试与 OpenSpec 盘点判定。

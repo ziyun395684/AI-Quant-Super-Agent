@@ -16,7 +16,7 @@ B2自主开发已完成M00工程接管及M01关系库/事件总线的限定本�
 - [x] 以远端 develop `3f44d3328900d55f4eeadc063192fa4e087b8e82` 建立干净独立检查点；保护原 master 工作区及其修改。
 - [x] Python 3.11 p311 单元测试 525 passed；前端类型检查/生产构建通过；12/12项目Skills验证通过。
 - [x] 修正三项 OpenSpec tasks 编号结构问题；固定 2.4.0 严格全量结构校验 26/26 通过。不代表业务验收。
-- [ ] 恢复缺失原始模块规格；逐项核对需求—OpenSpec—代码—证据。S1-01 的15条证据已恢复到本地 develop 工作树并逐文件 SHA-256 核验；尚未提交/推送，B10 在远端确认前保持 OPEN。
+- [x] 恢复缺失原始模块规格；逐项核对需求—OpenSpec—代码—证据（2026-12-14：11 份模块规格已恢复并核验哈希，见 `docs/modules/README.md`；PRD 196 项逐项对账见 `docs/PRD-REQUIREMENT-EVIDENCE-AUDIT.md`，`docs/PRD-REQUIREMENT-TRACE-INDEX.md` 状态同步，一致性测试 `tests/unit/test_prd_evidence_audit.py` 4 项通过。S1-01 的15条证据已提交至本地 develop `eabd809`；B10 保持 OPEN，剩余范围为 21 条 OpenSpec 已勾选任务的忽略产物工件边界审核）。
 - [ ] 完成凭证/全历史、配置与供应链安全扫描；处置 OpenSpec 工具依赖审计的3项 high 告警（B09）。
 - [ ] 完成 M02–M17 正式集成、可靠性、安全和发布验收；M17-V 仍未通过。
 
