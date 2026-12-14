@@ -21,8 +21,11 @@ M00/M01 限定 PoC 验收通过；M02–M16 仍有未完成项；M17-V 未通过
 ## 已完成批次（2026-12-14）：M02 分阶段安全恢复
 M02-01/M02-A、SEC-010/011/012、AT11/12、SAFE-UI-49/50/52 的机制部分已实现并本地验证：`control.py` 新增持久化 `RECOVERING` 与 `safety_service_release_ack`，`begin_recovery`（证据摘要入哈希链审计、推进围栏、写待释放回执）→`confirm_released`（逐服务围栏确认）→`finalize_recovery`（全部释放才 RUNNING）；`abort_recovery` 重入 STOPPING 要求新停止确认；重启保持 RECOVERING；`application.py` 支持中断续跑并三处重验授权。证据：`tests/unit/test_m02_phased_recovery.py` 6 项、`pytest tests/unit` 531 passed、MySQL 5 项、全量 `tests/integration` 35 passed、Ruff 变更文件通过、OpenSpec `m02-recovery-evidence` 严格校验通过（任务 3.5；3.2 保留 B07/真实证据源/部署部分）。仍为合成证据与本地 PoC，AT11 保持 PARTIAL。
 
+## 已完成批次（2026-12-14）：M04 有界研究讨论
+M04-01/CHAT-UI-11/26/AGT-008 的机制部分已实现并本地验证：`poc/scheduler/discussion.py` 提供声明议题/目标/结束条件与参与身份的讨论会话，单次上限五轮、每轮上限八条发言；每轮无新增证据或重复既有结论即阻断并交回总指挥，阻断后继续发言被拒绝；A00 闭合结论、按十身份路由生成结构化任务草稿、审计方发言保留为分歧；SQLite 四表持久化并在同事务追加 `synthetic.discussion.*` 有序事件。证据：`tests/unit/test_m04_task_discussion.py` 9 项、`pytest tests/unit` 540 passed、Ruff 变更文件通过、OpenSpec `m04-task-state-machine` 严格校验通过（任务 7.1；8.1 保留定向分发/费用记账/实际建任务/人工干预接线）。仍为纯本地合成机制。
+
 ## 下一批（未实施）
-按 B2.2 独立 READY 规则继续：优先 M09→M08→M10→M15 合成业务接线与 M04 回归闭合中可独立交付的薄切片，逐项核对 `MASTER_TODO`、`docs/PRD-REQUIREMENT-TRACE-INDEX.md` 与对应 OpenSpec tasks；不重复已通过的 531 单元/35 集成测试，除非受影响回归。B02/B04/B05/B07 仍阻断正式发布与受保护身份部署，不阻断独立合成开发。
+按 B2.2 独立 READY 规则继续：优先 M09→M08→M10→M15 合成业务接线与 M04 回归闭合中可独立交付的薄切片，逐项核对 `MASTER_TODO`、`docs/PRD-REQUIREMENT-TRACE-INDEX.md` 与对应 OpenSpec tasks；不重复已通过的 540 单元/35 集成测试，除非受影响回归。B02/B04/B05/B07 仍阻断正式发布与受保护身份部署，不阻断独立合成开发。
 
 ## 硬约束与工作方式
 D01–D10 优先：十 Agent、十大中心、唯一公共群聊、六类动态流；V1 授权历史数据与历史回放、G1–G6+G7-A+R，G7-B/G8 延期；禁止真实交易，默认付费预算 0，独立安全/审计不可绕过。B02/B04/B05/B07 OPEN。真实数据/模型、付费、重大架构、敏感权限须按规则确认。每批 5–8 个小任务或 1–3 个大任务，实际修改和测试后集中提交一次，CI push develop 仍启用；文档-only 路径忽略。不得 force push、重置用户修改或伪造证据。未验证不勾选，记录命令/退出码/证据，更新 OpenSpec 与进度；不重复历史无变化测试。优先原始需求逐项完成而非提交次数。会话结束前留真实检查点。

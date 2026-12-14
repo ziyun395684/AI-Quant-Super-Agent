@@ -8,7 +8,7 @@
 ## 2. G-B 补验（截止 M17-V）
 
 - [ ] 2.1 AT01/11 TASK-01/02/06/07/08/09/10、POC-08/10：正式接线 NOT_RUN；SQLite 与 MySQL 合成 CAS/Outbox/检查点机制见 1.2/1.3。责任 M04+M01/M02/M06；实际 Worker、Outbox/Inbox、业务副作用与独立 STOP/授权接线后注入多 Worker、重启、重投与断连。
-- [ ] 2.2 AT09 BUD-08/AT01、POC-08/10：NOT_RUN；责任 M04+M02/M03/M14；事件唤醒、十身份及授权、循环检查点、讨论和预算边界就绪后联验；模式切换与 LangGraph 候选单独核验，不受此状态机局部测试替代。
+- [ ] 2.2 AT09 BUD-08/AT01、POC-08/10：NOT_RUN；责任 M04+M02/M03/M14；事件唤醒、十身份及授权、循环检查点、讨论和预算边界就绪后联验；模式切换与 LangGraph 候选单独核验，不受此状态机局部测试替代。讨论边界机制已在 7.1 本地实现，真实接线见 8.1。
 
 
 ## 3. Ten-agent role roster G-A slice (2026-12-13)
@@ -51,3 +51,12 @@
 - [x] 6.11 Backfill journal-bound legacy notification rows from retained authoritative outbox, index ready scan, stream candidates instead of materializing all, and persist terminal dependency BLOCKED notifications. 遗留迁移回归已加并通过本地验证：本地验证 2026-12-14（pytest tests/unit，525 passed，p311）；历史重试延迟重建与有界扫描公平性仍开放。
 
 - [x] 6.12 Fix migration order: create scan index only after additive status column migration. 迁移顺序已修，合并回归通过本地验证：本地验证 2026-12-14（pytest tests/unit，525 passed，p311）。
+
+## 7. Bounded multi-agent discussion G-A slice (2026-12-14)
+
+- [x] 7.1 CHAT-UI-11/26、AGT-008、M04-01 有限讨论：实现声明议题/目标/结束条件的讨论会话，参与身份限定于 A00–A09，单次不超过五轮；每轮无新增证据或重复既有结论时阻断并交回总指挥，阻断后继续发言被拒绝；结论由总指挥闭合并按十身份路由生成结构化任务草稿，审计方发言保留为分歧；全过程 SQLite 持久化并在同一事务追加 `synthetic.discussion.*` 有序事件。实现 `poc/scheduler/discussion.py`，测试 `tests/unit/test_m04_task_discussion.py`（9 项通过，p311，2026-12-14）。上下文定向分发、Token/费用归属、真实模型调用、与 `SyntheticTaskJournal` 的实际任务创建接线仍开放（见 2.2）。
+
+## 8. G-B 补验（截止 M17-V）
+
+- [ ] 8.1 有界讨论的真实接线：按议题/权限/上下文预算定向分发、每轮模型调用与 Token 费用记账、讨论结论与任务日志实际建任务、人工干预与循环检测联验。责任 M04+M02/M03/M14；受保护身份与预算权威就绪后补验。
+

@@ -686,3 +686,9 @@
 - 测试：新增 `tests/unit/test_m02_phased_recovery.py` 6 项（中间态持久化与副作用封锁、逐服务围栏释放、重启续跑、中止后旧证据/旧释放拒绝、审计篡改阻断、应用层全阶段审计尾）。`pytest tests/unit`（p311，`--basetemp %TEMP%\aqs-pytest-full3 -p no:cacheprovider`）→ 531 passed / exit 0 / 60.47s。MySQL 真实事务（先 `docker compose -f infrastructure/compose.poc.yaml up -d mysql redis`，容器健康、端口 127.0.0.1:13306）：`test_mysql_safety_control.py`+`test_mysql_recovery_evidence.py` → 5 passed；提升前失败落在 RECOVERING 且可续跑。全量 `pytest tests/integration` → 35 passed / exit 0 / 733.16s。Ruff（项目局部 `.tools/uv` 的 `uvx ruff`）：变更文件 check/format 均通过；全仓历史告警 188 条不在本次范围，未被 CI 采用。
 - OpenSpec `m02-recovery-evidence`：spec 新增分阶段释放场景，design 记录阶段设计与审计绑定，任务 3.5 勾选并限定 3.2 剩余范围（正式撤销/身份来源/独立证据源/受保护部署）。`openspec validate m02-recovery-evidence --strict` → valid。
 - 边界：全部为合成证据与本地 PoC；仍无真实身份来源（B07）、真实独立证据提供方、逐服务独立进程释放或系统级验收，AT11 仍 PARTIAL。未提交/推送，按本地节奏等候批次提交。
+
+## 2026-12-14 — M04 有界研究讨论（本地开发）
+- 实现 `poc/scheduler/discussion.py`：讨论会话声明议题、目标、结束条件与参与身份（A00–A09 子集），单次最多 5 轮、每轮最多 8 条发言；每轮结束时若无新增证据或只是重复既有结论（发言指纹归一化后比对），会话转为 BLOCKED，阻断后继续发言抛 `DiscussionBlocked` 要求总指挥重新评估；轮次耗尽同样阻断。结论只能由 A00 闭合，可附已记录发言标识作为分歧（审计方意见原样保留），并可按十身份路由生成结构化任务草稿（唯一责任 Agent）；支持中止。全部状态写入 SQLite（会话/参与人/发言/任务草稿四表），并在同一事务向 M01 Outbox 追加 `synthetic.discussion.{opened,statement,round_closed,blocked,concluded,abandoned}` 有序事件，重启后可继续读取与闭合。
+- 测试：新增 `tests/unit/test_m04_task_discussion.py` 9 项（参数与身份校验、轮次上限阻断、无新证据阻断、重复结论阻断、非总指挥拒绝闭合、分歧与结构化任务、重启续跑、事件版本严格递增）。`pytest tests/unit`（p311，`--basetemp %TEMP%\aqs-pytest-full3 -p no:cacheprovider`）→ 540 passed / exit 0 / 32.56s。Ruff（`.tools/uv` 的 `uvx ruff check/format`）变更文件通过。
+- OpenSpec `m04-task-state-machine`：spec 新增“有界研究讨论”Requirement 与 3 个 Scenario；tasks 新增 7.1（已勾选，附实现与测试证据）与 8.1（真实接线：定向分发、模型调用与 Token 费用记账、与任务日志实际建任务、人工干预联验）。`openspec validate m04-task-state-machine --strict` → valid。
+- 边界：纯本地合成机制，不调用模型、不执行工具、不授权限；定向上下文分发、Token/费用归属、真实 Worker 与任务日志接线、受保护身份仍开放（8.1，截止 M17-V）。未提交/推送，按本地节奏等候批次提交。
