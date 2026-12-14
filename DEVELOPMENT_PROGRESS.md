@@ -772,3 +772,10 @@
 - 测试 `tests/unit/test_m06_m10_registered_evidence.py` 5 项：本地日线登记实验的完成摘要作为 G5 工件并参与 `prerequisite_digest`/`check_research_evidence`，替换为伪造工件时独立 R 覆盖校验失败；未完成、失败、未登记、早于完成的引用均被拒。
 - 命令与结果：`pytest tests/unit -q --basetemp %TEMP%\aqs-pytest-full17 -p no:cacheprovider` → 608 passed in 48.78s（p311）；ruff format/check 通过；`openspec validate m06-synthetic-experiment-register --strict` → valid。
 - 边界：仍为合成夹具证据，不构成真实研究资格；AT02、RES-004/009/010/012 等正式验收保持开放。
+
+## 2026-12-14 — 本地日线驱动 M09 回放（本地开发）
+
+- 新增 `poc/replay/local_daily_replay.py`：`run_local_replay(csv_path, *, database, run_id, account_id, initial_cash="1000000", threshold_ticks=700, start=None, end=None) -> str`——按 `build_close_version` 构建逐日收盘快照并写入快照库，`SyntheticReplayRuntime` 逐日 `advance_tick`，收盘价（以分计）不低于阈值时在当日撮合一笔买入，最后返回 `completion_digest`；不足两个交易日抛 `LocalReplayRejected`。
+- 测试 `tests/unit/test_m09_local_daily_replay.py` 7 项：完成摘要可复现、跨库一致、阈值改变账本与摘要、窗口校验、未完成运行拒绝、本地回放摘要可作 G7-A 工件。
+- 命令与结果：`pytest tests/unit -q --basetemp %TEMP%\aqs-pytest-full18 -p no:cacheprovider` → 615 passed in 72.12s（p311）；ruff 通过；`openspec validate m09-synthetic-replay-clock --strict` → valid。
+- 边界：合成撮合与固定账本，不构成真实成交或正式资格判定。

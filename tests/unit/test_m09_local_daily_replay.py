@@ -1,0 +1,123 @@
+from datetime import UTC, datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+from poc.backtest.local_daily_close import build_close_version
+from poc.data.synthetic_snapshot_store import SyntheticSnapshotStore
+from poc.replay.local_daily_replay import LocalReplayRejected, run_local_replay
+from poc.replay.synthetic_runtime import ReplayRuntimeConflict, SyntheticReplayRuntime
+from poc.research.synthetic_admission import (
+    Finding,
+    Gate,
+    GateEvidence,
+    check_research_evidence,
+    prerequisite_digest,
+)
+
+SHANGHAI = timezone(timedelta(hours=8))
+RUN = "SYNTH-LOCAL-REPLAY"
+ACCOUNT = "SYNTH-LOCAL-ACCOUNT"
+CSV = """日期,股票代码,开盘,收盘,最高,最低,成交量,成交额
+2025-01-02,600000,715,720,725,710,1000,720000
+2025-01-03,600000,721,735,740,720,1200,882000
+2025-01-06,600000,736,690,740,680,900,621000
+2025-01-07,600000,689,745,750,680,1100,819500
+"""
+
+
+def _csv(tmp_path: Path) -> Path:
+    path = tmp_path / "600000.csv"
+    path.write_text(CSV, encoding="utf-8")
+    return path
+
+
+def test_local_bars_complete_a_replay_run(tmp_path: Path) -> None:
+    database = tmp_path / "replay.sqlite"
+    digest = run_local_replay(_csv(tmp_path), database=database, run_id=RUN, account_id=ACCOUNT)
+    assert len(digest) == 64 and digest.strip("0")
+
+
+def test_repeated_run_returns_the_same_digest(tmp_path: Path) -> None:
+    source, database = _csv(tmp_path), tmp_path / "replay.sqlite"
+    first = run_local_replay(source, database=database, run_id=RUN, account_id=ACCOUNT)
+    assert run_local_replay(source, database=database, run_id=RUN, account_id=ACCOUNT) == first
+
+
+def test_same_bars_produce_the_same_digest_in_a_fresh_database(tmp_path: Path) -> None:
+    source = _csv(tmp_path)
+    first = run_local_replay(source, database=tmp_path / "a.sqlite", run_id=RUN, account_id=ACCOUNT)
+    second = run_local_replay(
+        source, database=tmp_path / "b.sqlite", run_id=RUN, account_id=ACCOUNT
+    )
+    assert first == second
+
+
+def test_threshold_changes_the_ledger_and_the_digest(tmp_path: Path) -> None:
+    source = _csv(tmp_path)
+    low = run_local_replay(
+        source,
+        database=tmp_path / "low.sqlite",
+        run_id=RUN,
+        account_id=ACCOUNT,
+        threshold_ticks=72000,
+    )
+    high = run_local_replay(
+        source,
+        database=tmp_path / "high.sqlite",
+        run_id=RUN,
+        account_id=ACCOUNT,
+        threshold_ticks=74000,
+    )
+    assert low != high
+
+
+def test_window_needs_two_trading_days(tmp_path: Path) -> None:
+    day = datetime(2025, 1, 3, 15, tzinfo=SHANGHAI)
+    with pytest.raises(LocalReplayRejected, match="at least two trading days"):
+        run_local_replay(
+            _csv(tmp_path),
+            database=tmp_path / "window.sqlite",
+            run_id=RUN,
+            account_id=ACCOUNT,
+            start=day,
+            end=day + timedelta(minutes=1),
+        )
+
+
+def test_incomplete_run_cannot_supply_evidence(tmp_path: Path) -> None:
+    database = tmp_path / "partial.sqlite"
+    version, schedule = build_close_version(_csv(tmp_path))
+    store = SyntheticSnapshotStore(database)
+    snapshot_id = store.save(version.freeze((schedule[0][0],), as_of=schedule[0][1]))
+    runtime = SyntheticReplayRuntime(database)
+    runtime.ledger.create_account(ACCOUNT, "1000000")
+    runtime.clock.freeze(RUN, (snapshot_id,))
+    with pytest.raises(ReplayRuntimeConflict, match="not complete"):
+        runtime.completion_digest(RUN, account_id=ACCOUNT)
+
+
+def test_local_replay_digest_satisfies_g7a_evidence(tmp_path: Path) -> None:
+    digest = run_local_replay(
+        _csv(tmp_path), database=tmp_path / "g7a.sqlite", run_id=RUN, account_id=ACCOUNT
+    )
+    now = datetime(2025, 1, 8, tzinfo=UTC)
+    version = "a" * 64
+    records = tuple(
+        GateEvidence(gate, Finding.PASS, version, digest, now, now + timedelta(days=1))
+        for gate in Gate
+        if gate is not Gate.R
+    )
+    review = GateEvidence(
+        Gate.R,
+        Finding.PASS,
+        version,
+        "c" * 64,
+        now,
+        now + timedelta(days=1),
+        prerequisite_digest(records),
+    )
+    assert check_research_evidence(version, (*records, review), now=now) == prerequisite_digest(
+        records
+    )
+    assert next(r.artifact for r in records if r.gate is Gate.G7_A) == digest

@@ -63,3 +63,18 @@ result = run_local_close_backtest(
 - 授权范围：用户口令授权本项目**本地开发与合成验证**使用；真实研究准入、向外部发布或再分发仍需走 B05 正式数据授权（来源、许可、版本、PIT 口径），不得据此声称 B05 已解除。
 - 数据只能作为真实行情输入到本地流程；不得把真实行情结果伪造成合成证据，也不得替换 PoC 的授权夹具与盲测隔离要求。
 - PIT 用时以 `coverage.csv` 的 `first/last` 与 `universe.csv` 的上市状态自行构造可用性，不能用未来数据回填。
+
+## 回放直连（M09）
+
+```python
+from poc.replay.local_daily_replay import run_local_replay
+digest = run_local_replay(
+    Path(r"D:\操盘\_bt\data\600000.csv"),
+    database=Path("replay.sqlite"),
+    run_id="SYNTH-LOCAL-RUN",
+    account_id="SYNTH-LOCAL-ACCOUNT",
+    threshold_ticks=700,   # 元 × 100
+)
+```
+
+摘要绑定冻结计划、逐 tick 回执与账户账本，可直接作为 M10 的 G7-A 工件。仅合成撮合与固定账本，不代表真实成交。

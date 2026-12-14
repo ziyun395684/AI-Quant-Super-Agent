@@ -42,3 +42,5 @@
 ## 7. 回放完成摘要作为 G7-A 证据（2026-12-14，本地）
 
 - [x] 7.1 让 M09 回放运行摘要进入准入证据链：`SyntheticReplayRuntime.completion_digest(run_id, *, account_id)` 仅在全部冻结时点已消费、回执连续且账户绑定一致时返回摘要，摘要绑定计划摘要、回执与账户现金/持仓/账本条目；新增测试把该摘要作为 `Gate.G7_A` 工件提交 M10 结构校验。本地验证 2026-12-14（`pytest tests/unit`，p311，550 passed）。不含真实撮合、独立审计或正式 G7-A 判定。
+
+- [x] 7.2 本地日线驱动回放：`poc/replay/local_daily_replay.py` 的 `run_local_replay` 冻结选定交易日的收盘快照、逐日 `advance_tick`（收盘价达到阈值的次日成交）、返回绑定账本的完成摘要；测试 `tests/unit/test_m09_local_daily_replay.py` 7 项（可复现、跨库一致、阈值改变账本、窗口校验、未完成拒绝、G7-A 证据可用）。
