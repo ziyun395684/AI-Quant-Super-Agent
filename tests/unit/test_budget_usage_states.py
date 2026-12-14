@@ -63,9 +63,9 @@ def test_exhausted_level_blocks_every_new_reservation():
     assert ledger.usage("global_daily", scopes["global_daily"]).state == "EXHAUSTED"
     ledger.settle(reserved.reservation_id, 1000)
     assert ledger.usage("global_daily", scopes["global_daily"]).state == "EXHAUSTED"
-    with pytest.raises(BudgetExceeded, match="insufficient balance"):
+    with pytest.raises(BudgetExceeded, match="circuit is open"):
         ledger.reserve("after", 1, scopes)
-    with pytest.raises(BudgetExceeded, match="insufficient balance"):
+    with pytest.raises(BudgetExceeded, match="circuit is open"):
         ledger.reserve("after-low", 1, scopes, low_priority=True)
 
 

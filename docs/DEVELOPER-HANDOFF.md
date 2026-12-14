@@ -63,6 +63,12 @@ M04-01/CHAT-UI-11/26/AGT-008 的机制部分已实现并本地验证：`poc/sche
 - 新增 OpenSpec 任务 `m02-independent-control-budget` 5.1（已勾选）与对应 Scenario；`openspec validate --strict` 通过。
 - 证据：`tests/unit/test_budget_usage_states.py` 6 项；全量 `pytest tests/unit` 575 passed / 36.46s。熔断后的任务停止与安全状态保存（BUD-012）待独立控制接线。
 
+## 已完成批次：M02 预算耗尽熔断与恢复（2026-12-14）
+
+- `poc/budget/ledger.py` 新增 `aqs_budget_circuits`：结算使任一级达到上限即写熔断行，熔断期间拒绝所有新预留；人工把上限提高到已用额度之上后关闭熔断（相等不关闭）；`circuit()` 供控制台查询。
+- 新增 OpenSpec 任务 `m02-independent-control-budget` 5.2 与三个 Scenario；strict 校验通过。
+- 证据：`tests/unit/test_budget_circuit.py` 5 项；全量 `pytest tests/unit` 580 passed / 41.55s；MySQL 预算集成 3 passed / 102.22s。自动任务停止与通知仍待独立控制接线。
+
 ## 下一批（未实施）
 
 按 B2.2 独立 READY 规则继续：优先 M09→M08→M10→M15 合成业务接线与 M04 回归闭合中可独立交付的薄切片，逐项核对 `MASTER_TODO`、`docs/PRD-REQUIREMENT-TRACE-INDEX.md` 与对应 OpenSpec tasks；不重复已通过的 551 单元/35 集成测试，除非受影响回归。AUT-013 三种自主运行模式（`m04-task-state-machine` 任务 9.2）与 M04-01 余额项依赖 M02 全局模式权威与受保护身份，保持开放。B02/B04/B05/B07 仍阻断正式发布与受保护身份部署，不阻断独立合成开发。

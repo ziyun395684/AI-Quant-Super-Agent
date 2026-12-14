@@ -1,0 +1,81 @@
+{
+  "rounds": [
+    {
+      "round": 1,
+      "success": 33,
+      "rejected": 67,
+      "reserved_cents": 9900,
+      "remaining_cents": 100
+    },
+    {
+      "round": 2,
+      "success": 33,
+      "rejected": 67,
+      "reserved_cents": 9900,
+      "remaining_cents": 100
+    },
+    {
+      "round": 3,
+      "success": 33,
+      "rejected": 67,
+      "reserved_cents": 9900,
+      "remaining_cents": 100
+    },
+    {
+      "round": 4,
+      "success": 33,
+      "rejected": 67,
+      "reserved_cents": 9900,
+      "remaining_cents": 100
+    },
+    {
+      "round": 5,
+      "success": 33,
+      "rejected": 67,
+      "reserved_cents": 9900,
+      "remaining_cents": 100
+    },
+    {
+      "round": 6,
+      "success": 33,
+      "rejected": 67,
+      "reserved_cents": 9900,
+      "remaining_cents": 100
+    },
+    {
+      "round": 7,
+      "success": 33,
+      "rejected": 67,
+      "reserved_cents": 9900,
+      "remaining_cents": 100
+    },
+    {
+      "round": 8,
+      "success": 33,
+      "rejected": 67,
+      "reserved_cents": 9900,
+      "remaining_cents": 100
+    },
+    {
+      "round": 9,
+      "success": 33,
+      "rejected": 67,
+      "reserved_cents": 9900,
+      "remaining_cents": 100
+    },
+    {
+      "round": 10,
+      "success": 33,
+      "rejected": 67,
+      "reserved_cents": 9900,
+      "remaining_cents": 100
+    }
+  ],
+  "workers": 4,
+  "levels": [
+    "monthly",
+    "project",
+    "task",
+    "agent"
+  ]
+}

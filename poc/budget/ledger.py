@@ -61,6 +61,13 @@ ledger = Table(
     Column("amount_cents", BigInteger, nullable=False),
     Column("created_at", DateTime(timezone=True), nullable=False),
 )
+circuits = Table(
+    "aqs_budget_circuits",
+    metadata,
+    Column("tier", String(24), primary_key=True),
+    Column("scope_key", String(128), primary_key=True),
+    Column("opened_at", DateTime(timezone=True), nullable=False),
+)
 
 
 class BudgetError(RuntimeError):
@@ -160,6 +167,14 @@ class BudgetLedger:
                     .where(accounts.c.tier == tier, accounts.c.scope_key == scope_key)
                     .values(limit_cents=limit_cents, version=accounts.c.version + 1)
                 )
+                # Raising the limit above current consumption is the human-approved
+                # top-up that closes a budget circuit; an equal limit leaves no headroom.
+                if limit_cents > current["spent_cents"] + current["reserved_cents"]:
+                    conn.execute(
+                        circuits.delete().where(
+                            circuits.c.tier == tier, circuits.c.scope_key == scope_key
+                        )
+                    )
 
     @staticmethod
     def _normalize(
@@ -195,6 +210,22 @@ class BudgetLedger:
             m["settled_cents"],
             json.loads(m["scope_keys"]),
         )
+
+    @staticmethod
+    def _open_circuit(conn: object, tier: str, key: str, now: datetime) -> None:
+        existing = conn.execute(
+            select(circuits).where(circuits.c.tier == tier, circuits.c.scope_key == key)
+        ).first()
+        if existing is None:
+            conn.execute(insert(circuits).values(tier=tier, scope_key=key, opened_at=now))
+
+    def circuit(self, tier: str, scope_key: str) -> datetime | None:
+        """Return when the circuit opened for an exhausted level, if still open."""
+        with self.engine.connect() as conn:
+            row = conn.execute(
+                select(circuits).where(circuits.c.tier == tier, circuits.c.scope_key == scope_key)
+            ).first()
+        return None if row is None else row._mapping["opened_at"]
 
     def reserve(
         self,
@@ -258,6 +289,22 @@ class BudgetLedger:
                     for r in locked
                 ):
                     raise BudgetExceeded("budget is restricted to high-priority work")
+                open_circuits = [
+                    tier
+                    for tier in TIERS
+                    if conn.execute(
+                        select(circuits).where(
+                            circuits.c.tier == tier,
+                            circuits.c.scope_key == scope_keys[tier],
+                        )
+                    ).first()
+                    is not None
+                ]
+                if open_circuits:
+                    raise BudgetExceeded(
+                        "budget circuit is open; increase the limit first: "
+                        + ", ".join(open_circuits)
+                    )
                 if any(
                     r["limit_cents"] - r["spent_cents"] - r["reserved_cents"] < amount_cents
                     for r in locked
@@ -402,6 +449,20 @@ class BudgetLedger:
                         created_at=now,
                     )
                 )
+                consumed = conn.execute(
+                    select(
+                        accounts.c.limit_cents, accounts.c.spent_cents, accounts.c.reserved_cents
+                    ).where(accounts.c.tier == tier, accounts.c.scope_key == key)
+                ).one()
+                if (
+                    usage_of(
+                        consumed._mapping["limit_cents"],
+                        consumed._mapping["spent_cents"],
+                        consumed._mapping["reserved_cents"],
+                    ).state
+                    == "EXHAUSTED"
+                ):
+                    self._open_circuit(conn, tier, key, now)
             conn.execute(
                 update(reservations)
                 .where(reservations.c.reservation_id == reservation_id)

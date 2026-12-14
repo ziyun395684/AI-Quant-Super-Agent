@@ -735,3 +735,8 @@
 - 测试 `tests/unit/test_budget_usage_states.py` 6 项；全量 `pytest tests/unit`（p311，`--basetemp %TEMP%\aqs-pytest-full11 -p no:cacheprovider`）→ 575 passed / exit 0 / 36.46s（首轮 `test_m02_fixture_control_process.py` 在全量负载下偶发失败一次，单独与二次全量均通过，判为既有进程时序抖动）。
 - 边界：仅账本级阈值与预留门禁，未接通知渠道、未接任务停止（BUD-012 预算耗尽安全状态保存待独立控制接线）。
 
+## 2026-12-14 — M02 预算耗尽熔断与恢复（本地开发）
+- `poc/budget/ledger.py` 增加 `aqs_budget_circuits` 表：结算使任一级达到上限时写入熔断行，熔断期间 `reserve()` 拒绝全部新预留（含低优先级）；`configure()` 把上限提高到当前已用额度之上时关闭熔断，相等仍保持熔断；新增 `circuit(tier, scope_key)` 查询。
+- 测试 `tests/unit/test_budget_circuit.py` 5 项（开熔断、阻断、补额恢复、部分结算不开熔断、重开数据库仍有效）；全量 `pytest tests/unit`（p311，`--basetemp %TEMP%\aqs-pytest-full12`）→ 580 passed / exit 0 / 41.55s；MySQL 预算集成 3 passed / 102.22s。
+- 边界：熔断仅作用于付费预留账本；自动停止相关任务、通知渠道及 BUD-012 的全局安全状态快照待独立控制接线。
+
