@@ -23,3 +23,8 @@
 - [x] 3.5 M10→M11 recovery after partial invalidation and pending-intent link gate. 本地验证 2026-12-14（pytest tests/unit，525 passed，p311）。
 
 - [x] 3.6 G7-A 回放工件可绑定 M09 运行时完成摘要：`SyntheticResearchHandoff` 新增可选 `runtime`/`replay_account`（须成对提供）；配置后 G7-A 工件必须等于运行时 `completion_digest`（绑定冻结计划、回执与账户账本），仅回放时钟完成不足以通过；未配置时保持既有计划摘要契约。本地验证 2026-12-14（`pytest tests/unit`，p311，551 passed；`tests/unit/test_m15_synthetic_research_handoff.py` 8 项）。仍为合成证据绑定，正式 G7-A 未变。
+
+## 4. Cross-module synthetic loop slice (2026-12-14)
+
+- [x] 4.1 M05→M09→M08→M10→M15 合成贯通：同一 SQLite 内用 M05 冻结快照驱动 M09 回放运行时（含一笔成交），其完成摘要经 M08 协调器派生 G7-A，M10 晋升候选并导出可校验档案。反例：回放未完成或调用方自带摘要均无法晋升。测试 `tests/unit/test_synthetic_research_loop.py` 3 项；本地全量 `pytest tests/unit`（p311）563 passed。合成接线证据，不构成资格、真实数据或 M15-V。
+

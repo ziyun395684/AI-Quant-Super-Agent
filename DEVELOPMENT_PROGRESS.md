@@ -719,3 +719,8 @@
 - 验证：全量 `pytest tests/unit`（p311，`--basetemp %TEMP%\aqs-pytest-full7 -p no:cacheprovider`）→ 560 passed / exit 0 / 72.75s；ruff check/format 变更文件通过。OpenSpec `m08-synthetic-blind-exposure` 6.1、`m09-synthetic-replay-clock` 8.1 已勾选并附证据，两变更 strict 校验通过。
 - 边界：均为本地合成证据绑定与行情完整性阻断，不含真实授权行情、独立审计身份、盲测隔离或正式 G7-A/G-A 结论。
 
+## 2026-12-14 — M05→M09→M08→M10→M15 合成贯通（本地开发）
+- 新增 `tests/unit/test_synthetic_research_loop.py`（3 项）：同一 SQLite 内 M05 冻结快照 → M09 回放运行时（含一笔合成成交）→ M08 协调器用运行时完成摘要派生 G7-A → M10 晋升 → M15 档案导出并校验摘要。反例覆盖回放未完成与调用方自带摘要两种绕过。
+- 验证：全量 `pytest tests/unit`（p311，`--basetemp %TEMP%\aqs-pytest-full8 -p no:cacheprovider`）→ 563 passed / exit 0 / 39.11s；ruff 通过。OpenSpec `m15-synthetic-research-handoff` 任务 4.1 与 spec 场景已登记，strict 校验通过。
+- 边界：这是合成接线证据，不写研究资格、不接真实行情或独立审计，也不代表 M15-V。
+

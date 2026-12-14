@@ -46,6 +46,11 @@ M04-01/CHAT-UI-11/26/AGT-008 的机制部分已实现并本地验证：`poc/sche
 - M09：`poc/replay/synthetic_runtime.py` 的 `advance_tick` 在携带成交时要求冻结快照含该标的行情点，缺失即阻断并整体回滚。测试 `tests/unit/test_m09_replay_missing_market_data.py`。
 - 证据：全量 `pytest tests/unit` 560 passed（p311，72.75s）；ruff 通过；OpenSpec `m08-synthetic-blind-exposure` 6.1、`m09-synthetic-replay-clock` 8.1，strict 校验通过。
 
+## 已完成批次：M05→M09→M08→M10→M15 合成贯通（2026-12-14）
+
+- 新增 `tests/unit/test_synthetic_research_loop.py`：冻结 PIT 快照驱动回放运行时（含成交）→ 完成摘要经审计协调器派生 G7-A → M10 晋升 → M15 档案导出；覆盖回放未完成、调用方摘要绕过两个反例。
+- 证据：全量 `pytest tests/unit` 563 passed（p311，39.11s）；ruff 通过；`m15-synthetic-research-handoff` 任务 4.1 + spec 场景，strict 校验通过。合成接线证据，不构成资格或 M15-V。
+
 ## 下一批（未实施）
 
 按 B2.2 独立 READY 规则继续：优先 M09→M08→M10→M15 合成业务接线与 M04 回归闭合中可独立交付的薄切片，逐项核对 `MASTER_TODO`、`docs/PRD-REQUIREMENT-TRACE-INDEX.md` 与对应 OpenSpec tasks；不重复已通过的 551 单元/35 集成测试，除非受影响回归。AUT-013 三种自主运行模式（`m04-task-state-machine` 任务 9.2）与 M04-01 余额项依赖 M02 全局模式权威与受保护身份，保持开放。B02/B04/B05/B07 仍阻断正式发布与受保护身份部署，不阻断独立合成开发。
