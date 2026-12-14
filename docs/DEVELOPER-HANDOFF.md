@@ -162,3 +162,8 @@ D01–D10 优先：十 Agent、十大中心、唯一公共群聊、六类动态�
 - 链接与配置：241 Markdown/HTML、62相对链接、0缺失；8 JSON、30 YAML、1 TOML语法通过。主 Compose 和候选 Compose overlay 与基础文件合并后的 `docker compose config --quiet` 均通过。技能验证12/12；`git diff --check`通过。
 - 全历史秘密扫描、gitleaks/detect-secrets（本机未安装）、M02–M16正式集成与 M17-V 仍NOT_RUN/未通过。发现的21条 OpenSpec 忽略工件引用已单独列在 [`OPENSPEC-EVIDENCE-PORTABILITY.md`](OPENSPEC-EVIDENCE-PORTABILITY.md)，未盲目复制。
 - 根目录有一个遗留未跟踪、空 `package-lock.json`，根目录无 `package.json`；未删除或把它当依赖锁。整理范围与未提交清单见当前 `git status`。
+
+## 本地数据
+
+`D:\操盘\_bt\data` 有用户提供的 A 股日线（5,928 只 pkl + 37 个 CSV 元数据），位置/格式/读取限制/使用边界见
+[docs/DATA-SOURCES.md](docs/DATA-SOURCES.md)。默认仍用合成夹具；需要真实行情切片时直接读该目录，不复制进仓库。

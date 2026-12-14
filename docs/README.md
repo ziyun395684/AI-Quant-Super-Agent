@@ -21,3 +21,5 @@
 历史报告保留原始证据和时间，不将旧状态当作当前状态。模块规格已从本地来源恢复并记录哈希；仍需逐项核验适用版本和实现状态。当前任务以 DECISIONS、PRD、MASTER_TODO、对应 OpenSpec、实际代码及验证结果共同确定。
 
 - [OpenSpec 历史工件可移植性核查](OPENSPEC-EVIDENCE-PORTABILITY.md)：只读路径盘点；不将缺失工件等同任务失败或通过。
+- [DATA-SOURCES.md](DATA-SOURCES.md)：本地可用日线数据的位置、格式、读取限制与使用边界（2026-12-14 用户告知）。
+
