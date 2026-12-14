@@ -21,3 +21,5 @@
 - [x] 3.4 Verify dossier at delivery boundary, not merely trust exporter return fields; tamper and safety-limitation regressions added. CI pending. No signed qualification or production delivery.
 
 - [x] 3.5 M10→M11 recovery after partial invalidation and pending-intent link gate. 本地验证 2026-12-14（pytest tests/unit，525 passed，p311）。
+
+- [x] 3.6 G7-A 回放工件可绑定 M09 运行时完成摘要：`SyntheticResearchHandoff` 新增可选 `runtime`/`replay_account`（须成对提供）；配置后 G7-A 工件必须等于运行时 `completion_digest`（绑定冻结计划、回执与账户账本），仅回放时钟完成不足以通过；未配置时保持既有计划摘要契约。本地验证 2026-12-14（`pytest tests/unit`，p311，551 passed；`tests/unit/test_m15_synthetic_research_handoff.py` 8 项）。仍为合成证据绑定，正式 G7-A 未变。

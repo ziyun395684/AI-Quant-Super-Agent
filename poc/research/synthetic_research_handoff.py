@@ -7,6 +7,7 @@ from datetime import datetime
 from hashlib import sha256
 
 from poc.replay.synthetic_replay_clock import SyntheticReplayClock
+from poc.replay.synthetic_runtime import SyntheticReplayRuntime
 from poc.research.synthetic_admission import Gate, GateEvidence, check_research_evidence
 from poc.research.synthetic_experiment_register import (
     AttemptRecord,
@@ -45,11 +46,18 @@ class SyntheticResearchHandoff:
         attempts: SyntheticExperimentRegister,
         audit: SyntheticAuditSubmissions,
         replay: SyntheticReplayClock,
+        *,
+        runtime: SyntheticReplayRuntime | None = None,
+        replay_account: str | None = None,
     ) -> None:
+        if (runtime is None) != (replay_account is None):
+            raise ValueError("replay runtime and account must be provided together")
         self._tasks = tasks
         self._attempts = attempts
         self._audit = audit
         self._replay = replay
+        self._runtime = runtime
+        self._replay_account = replay_account
 
     def _attempt(self, task_id: str, protocol_id: str) -> AttemptRecord:
         if type(task_id) is not str or re.fullmatch(r"SYNTH-[A-Z0-9-]{1,48}", task_id) is None:
@@ -75,8 +83,9 @@ class SyntheticResearchHandoff:
             command = Command(Action.FAIL, revision, now, lease=lease)
         return self._tasks.transition(task_id, command)
 
-    def recover_outcome(self, task_id: str, protocol_id: str, *, lease: LeaseRef,
-                        revision: int, now: int) -> Task:
+    def recover_outcome(
+        self, task_id: str, protocol_id: str, *, lease: LeaseRef, revision: int, now: int
+    ) -> Task:
         """Reconcile a committed experiment after a lost task completion response.
 
         A terminal task is returned only if its durable outcome agrees; this
@@ -99,8 +108,7 @@ class SyntheticResearchHandoff:
             return task
         if task.state is not TaskState.RUNNING:
             raise HandoffRejected("terminal task and experiment outcome disagree")
-        return self.record_outcome(task_id, protocol_id, lease=lease,
-                                   revision=revision, now=now)
+        return self.record_outcome(task_id, protocol_id, lease=lease, revision=revision, now=now)
 
     def check_candidate(
         self,
@@ -137,12 +145,16 @@ class SyntheticResearchHandoff:
         ordered_snapshots = tuple(step["snapshot_id"] for step in json.loads(parameters)["steps"])
         if tuple(sorted(ordered_snapshots)) != protocol.snapshot_ids:
             raise HandoffRejected("frozen experiment snapshot references differ")
-        replay = self._replay.completed_plan_digest(replay_id, ordered_snapshots)
+        if self._runtime is None:
+            replay = self._replay.completed_plan_digest(replay_id, ordered_snapshots)
+        else:
+            # Runtime digest also binds the account ledger, so a completed clock is not enough.
+            replay = self._runtime.completion_digest(replay_id, account_id=self._replay_account)
 
         bound = check_research_evidence(submission, evidence, now=now)
         gate_artifacts = {record.gate: record.artifact for record in evidence}
         if gate_artifacts[Gate.G3] != outcome.detail:
             raise HandoffRejected("G3 evidence refers to a different experiment result")
         if gate_artifacts[Gate.G7_A] != replay:
-            raise HandoffRejected("G7-A evidence refers to a different replay plan")
+            raise HandoffRejected("G7-A evidence refers to different replay evidence")
         return HandoffReceipt(outcome.detail, submission, replay, bound)

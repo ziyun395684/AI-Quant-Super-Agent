@@ -35,9 +35,14 @@ M04-01/CHAT-UI-11/26/AGT-008 的机制部分已实现并本地验证：`poc/sche
 - `poc/replay/synthetic_runtime.py`：新增 `completion_digest(run_id, *, account_id)`。复验冻结计划摘要后，要求全部时点已消费、回执序号 1..N 连续、账户绑定一致，再对计划摘要/版本/回执/账户现金、已实现盈亏、持仓、账本条目数取 SHA-256；未完成、账户不符或回执缺口一律拒绝。
 - 证据：`tests/unit/test_m09_m10_replay_admission.py` 4 项；全量 `pytest tests/unit` 550 passed（p311，39.72s）；ruff format/check 通过；OpenSpec `m09-synthetic-replay-clock` 任务 7.1、严格校验通过。该摘要已可作为 `Gate.G7_A` 工件提交 M10 结构校验，但 M15 交接的 `replay_digest` 仍来自回放时钟，切换需后续显式改装；正式 G7-A 判定与真实撮合仍开放。
 
+## 已完成批次：M15 交接绑定 M09 运行时完成摘要（2026-12-14）
+
+- `poc/research/synthetic_research_handoff.py`：`SyntheticResearchHandoff` 新增成对参数 `runtime`/`replay_account`；配置后 G7-A 工件必须等于回放运行完成摘要（绑定计划、回执与账户账本），仅时钟计划摘要被拒；未配置时保持旧契约。
+- 证据：`tests/unit/test_m15_synthetic_research_handoff.py` 8 项；全量 `pytest tests/unit` 551 passed（p311，35.77s）；ruff 通过；OpenSpec `m15-synthetic-research-handoff` 任务 3.6、严格校验通过。默认接线仍接受计划摘要，正式统一留待 M15-V。
+
 ## 下一批（未实施）
 
-按 B2.2 独立 READY 规则继续：优先 M09→M08→M10→M15 合成业务接线与 M04 回归闭合中可独立交付的薄切片，逐项核对 `MASTER_TODO`、`docs/PRD-REQUIREMENT-TRACE-INDEX.md` 与对应 OpenSpec tasks；不重复已通过的 550 单元/35 集成测试，除非受影响回归。AUT-013 三种自主运行模式（`m04-task-state-machine` 任务 9.2）与 M04-01 余额项依赖 M02 全局模式权威与受保护身份，保持开放。B02/B04/B05/B07 仍阻断正式发布与受保护身份部署，不阻断独立合成开发。
+按 B2.2 独立 READY 规则继续：优先 M09→M08→M10→M15 合成业务接线与 M04 回归闭合中可独立交付的薄切片，逐项核对 `MASTER_TODO`、`docs/PRD-REQUIREMENT-TRACE-INDEX.md` 与对应 OpenSpec tasks；不重复已通过的 551 单元/35 集成测试，除非受影响回归。AUT-013 三种自主运行模式（`m04-task-state-machine` 任务 9.2）与 M04-01 余额项依赖 M02 全局模式权威与受保护身份，保持开放。B02/B04/B05/B07 仍阻断正式发布与受保护身份部署，不阻断独立合成开发。
 
 ## 硬约束与工作方式
 D01–D10 优先：十 Agent、十大中心、唯一公共群聊、六类动态流；V1 授权历史数据与历史回放、G1–G6+G7-A+R，G7-B/G8 延期；禁止真实交易，默认付费预算 0，独立安全/审计不可绕过。B02/B04/B05/B07 OPEN。真实数据/模型、付费、重大架构、敏感权限须按规则确认。每批 5–8 个小任务或 1–3 个大任务，实际修改和测试后集中提交一次；当前为纯本地环境，默认不推送（推送仅在用户明确要求时进行，见 `AGENTS.md` 本地开发与提交节奏）；文档-only 路径忽略。不得 force push、重置用户修改或伪造证据。未验证不勾选，记录命令/退出码/证据，更新 OpenSpec 与进度；不重复历史无变化测试。优先原始需求逐项完成而非提交次数。会话结束前留真实检查点。

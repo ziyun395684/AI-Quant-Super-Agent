@@ -11,6 +11,7 @@ from poc.data.synthetic_pit import CloseRevision, PointKey, SyntheticBatch, Synt
 from poc.data.synthetic_snapshot_store import SyntheticSnapshotStore
 from poc.events.store import OutboxStore
 from poc.replay.synthetic_replay_clock import ReplayConflict, SyntheticReplayClock
+from poc.replay.synthetic_runtime import SyntheticReplayRuntime
 from poc.research.synthetic_admission import (
     BundleRejected,
     Finding,
@@ -166,7 +167,7 @@ def test_durable_handoff_after_restart_then_checks_full_ordered_replay_and_veto(
         handoff.check_candidate(
             **(args | {"evidence": _gate_records(submission, "d" * 64, replay_digest)})
         )
-    with pytest.raises(HandoffRejected, match="different replay plan"):
+    with pytest.raises(HandoffRejected, match="different replay evidence"):
         handoff.check_candidate(
             **(args | {"evidence": _gate_records(submission, result, "d" * 64)})
         )
@@ -276,23 +277,24 @@ def test_m16_restore_between_experiment_commit_and_task_handoff(components):
 
 
 def test_recover_committed_outcome_without_duplicate_events(components):
-    database, engine, tasks, active, _, _, _, handoff = components
+    database, engine, _tasks, active, _, _, _, handoff = components
     result = _run(database, _snapshots(database))
-    args = dict(lease=active.lease, revision=active.revision, now=2)
+    args = {"lease": active.lease, "revision": active.revision, "now": 2}
     completed = handoff.recover_outcome(TASK, PROTOCOL, **args)
     assert completed.result == result
     assert handoff.recover_outcome(TASK, PROTOCOL, **args) == completed
     assert len(OutboxStore(engine).authoritative_events()) == 3
     with pytest.raises(HandoffRejected, match="lease identity"):
-        handoff.recover_outcome(TASK, PROTOCOL, **(args | {
-            "lease": replace(active.lease, generation=99)}))
+        handoff.recover_outcome(
+            TASK, PROTOCOL, **(args | {"lease": replace(active.lease, generation=99)})
+        )
 
 
 def test_recover_failed_experiment_without_duplicate_events(components):
-    database, engine, tasks, active, _, _, _, handoff = components
+    database, engine, _tasks, active, _, _, _, handoff = components
     with pytest.raises(ValueError, match="cannot borrow"):
         _run(database, _snapshots(database), cash=1)
-    args = dict(lease=active.lease, revision=active.revision, now=2)
+    args = {"lease": active.lease, "revision": active.revision, "now": 2}
     failed = handoff.recover_outcome(TASK, PROTOCOL, **args)
     assert failed.state is TaskState.FAILED
     assert handoff.recover_outcome(TASK, PROTOCOL, **args) == failed
@@ -300,10 +302,60 @@ def test_recover_failed_experiment_without_duplicate_events(components):
 
 
 def test_recovery_rejects_conflicting_terminal_result(components):
-    database, engine, tasks, active, _, _, _, handoff = components
+    database, _engine, tasks, active, _, _, _, handoff = components
     _run(database, _snapshots(database))
-    tasks.transition(TASK, Command(Action.SUCCEED, active.revision, 2,
-                                   lease=active.lease, digest="f"*64))
+    tasks.transition(
+        TASK, Command(Action.SUCCEED, active.revision, 2, lease=active.lease, digest="f" * 64)
+    )
     with pytest.raises(HandoffRejected, match="disagree"):
-        handoff.recover_outcome(TASK, PROTOCOL, lease=active.lease,
-                                revision=active.revision, now=3)
+        handoff.recover_outcome(TASK, PROTOCOL, lease=active.lease, revision=active.revision, now=3)
+
+
+ACCOUNT = "SYNTH-HANDOFF"
+
+
+def test_runtime_completion_digest_replaces_plan_digest_in_handoff(components):
+    database, _engine, tasks, active, register, audit, replay, _ = components
+    steps = _snapshots(database)
+    result = _run(database, steps)
+    completed = SyntheticResearchHandoff(tasks, register, audit, replay).record_outcome(
+        TASK, PROTOCOL, lease=active.lease, revision=active.revision, now=2
+    )
+    assert completed.state is TaskState.SUCCEEDED
+    protocol = register.attempts(PROTOCOL)[0].protocol
+    artifacts = SubmissionArtifacts(
+        b"synthetic-fixed-threshold-next-close-v1",
+        register.evidence(protocol.parameters_ref),
+        b"fixture dependency manifest",
+        protocol_artifact(protocol),
+    )
+    submission = audit.freeze(SUBMISSION, CANDIDATE, artifacts)
+    snapshots = tuple(step.snapshot_id for step in steps)
+    runtime = SyntheticReplayRuntime(database)
+    runtime.ledger.create_account(ACCOUNT, "1000000")
+    replay.freeze(REPLAY, snapshots)
+    for index, snapshot in enumerate(snapshots, 1):
+        assert runtime.advance_tick(REPLAY, index, snapshot, account_id=ACCOUNT)
+    runtime_digest = runtime.completion_digest(REPLAY, account_id=ACCOUNT)
+    bound = SyntheticResearchHandoff(
+        tasks, register, audit, replay, runtime=runtime, replay_account=ACCOUNT
+    )
+    args = {
+        "task_id": TASK,
+        "protocol_id": PROTOCOL,
+        "submission_id": SUBMISSION,
+        "candidate_id": CANDIDATE,
+        "replay_id": REPLAY,
+        "artifacts": artifacts,
+        "now": NOW,
+    }
+    receipt = bound.check_candidate(
+        **args, evidence=_gate_records(submission, result, runtime_digest)
+    )
+    assert receipt.replay_digest == runtime_digest
+    plan_digest = replay.completed_plan_digest(REPLAY, snapshots)
+    assert plan_digest != runtime_digest
+    with pytest.raises(HandoffRejected, match="different replay evidence"):
+        bound.check_candidate(**args, evidence=_gate_records(submission, result, plan_digest))
+    with pytest.raises(ValueError, match="provided together"):
+        SyntheticResearchHandoff(tasks, register, audit, replay, runtime=runtime)

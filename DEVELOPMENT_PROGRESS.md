@@ -705,3 +705,10 @@
 - 测试：新增 `tests/unit/test_m09_m10_replay_admission.py` 4 项（未完成拒绝、账户绑定与可复现、账本状态不同则摘要不同、摘要作为 `Gate.G7_A` 工件通过 M10 结构校验）。全量 `pytest tests/unit`（p311，`--basetemp %TEMP%\aqs-pytest-full5 -p no:cacheprovider`）→ 550 passed / exit 0 / 39.72s。Ruff（`.tools/uv` 的 `uvx ruff format/check`）变更文件通过。
 - OpenSpec `m09-synthetic-replay-clock`：spec 新增「回放运行完成摘要可作为 G7-A 证据引用」Requirement 与 3 个 Scenario；tasks 新增 7.1（已勾选，附实现与测试证据）。`openspec validate m09-synthetic-replay-clock --strict` → valid。
 - 边界：仍是本地合成回放与结构校验，未接真实撮合、独立证据源或正式 G7-A 判定；M15 交接的 `replay_digest` 仍来自回放时钟，切换到完成摘要需后续批次显式改装。
+
+## 2026-12-14 — M15 交接绑定 M09 运行时完成摘要（本地开发）
+- 动机：上一批让 M09 回放运行能产出可引用的完成摘要，但 M15 交接仍只核验回放时钟计划摘要；回放跑完但账本状态不符的运行也能作为 G7-A 工件通过。
+- 实现：`poc/research/synthetic_research_handoff.py` 的 `SyntheticResearchHandoff` 新增关键字参数 `runtime` 与 `replay_account`（必须成对提供，否则 `ValueError("replay runtime and account must be provided together")`）；配置后 `check_candidate` 用运行时 `completion_digest` 校验 G7-A 工件（摘要同时绑定冻结计划、回执与账户现金/持仓/账本），仅时钟计划摘要会被拒绝；未配置时保持既有契约。G7-A 不匹配的错误改为 `G7-A evidence refers to different replay evidence`。
+- 测试：`tests/unit/test_m15_synthetic_research_handoff.py` 新增 1 项（运行时摘要作为 G7-A 通过、计划摘要被拒、成对参数校验），文件 8 项通过；全量 `pytest tests/unit`（p311，`--basetemp %TEMP%\aqs-pytest-full6 -p no:cacheprovider`）→ 551 passed / exit 0 / 35.77s。Ruff（`.tools/uv` 的 `uvx ruff format/check --unsafe-fixes`）变更文件通过，并顺带修正该测试文件既有的 C408/RUF059 提示。
+- OpenSpec `m15-synthetic-research-handoff`：spec 新增「回放证据绑定运行时账本」Scenario；tasks 新增 3.6（已勾选，附证据）。`openspec validate m15-synthetic-research-handoff --strict` → valid。
+- 边界：仍为本地合成证据绑定，未接真实撮合、独立证据源或正式 G7-A 判定；默认接线（未传 runtime）仍接受计划摘要，正式启用需在 M15-V 联调时统一。
