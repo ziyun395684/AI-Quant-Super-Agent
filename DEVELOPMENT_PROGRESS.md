@@ -730,3 +730,8 @@
 - 验证：全量 `pytest tests/unit`（p311，`--basetemp %TEMP%\aqs-pytest-full9 -p no:cacheprovider`）→ 569 passed / exit 0 / 45.45s；ruff 通过；新变更 `m02-global-operation-mode` strict 校验通过。
 - 边界：仅模式权威与审计；效果级拦截（真实订单/付费采购/L3 升级按模式加审批）与运行中任务检查点迁移属任务 2.1，待受保护身份与部署就绪；M04 任务 9.2 仍开放。
 
+## 2026-12-14 — M02 预算预警与低优先级限制（本地开发）
+- `poc/budget/ledger.py` 增加 `usage_of()`/`usage()` 与 75%/90%/100% 三档状态（OK/WARNING/RESTRICTED/EXHAUSTED），按已确认支出加未结算预留计算；受限层级拒绝低优先级新预留（`reserve(..., low_priority=True)`），高优先级不受影响；零额度层级报告耗尽。
+- 测试 `tests/unit/test_budget_usage_states.py` 6 项；全量 `pytest tests/unit`（p311，`--basetemp %TEMP%\aqs-pytest-full11 -p no:cacheprovider`）→ 575 passed / exit 0 / 36.46s（首轮 `test_m02_fixture_control_process.py` 在全量负载下偶发失败一次，单独与二次全量均通过，判为既有进程时序抖动）。
+- 边界：仅账本级阈值与预留门禁，未接通知渠道、未接任务停止（BUD-012 预算耗尽安全状态保存待独立控制接线）。
+

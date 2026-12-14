@@ -57,6 +57,12 @@ M04-01/CHAT-UI-11/26/AGT-008 的机制部分已实现并本地验证：`poc/sche
 - 新增 OpenSpec 变更 `m02-global-operation-mode`（任务 1.1 已完成，2.1 效果级拦截与任务迁移待受保护身份/部署）。
 - 证据：`tests/unit/test_m02_operation_mode.py` 6 项；全量 `pytest tests/unit` 569 passed / 45.45s；ruff 与 strict 校验通过。M04 任务 9.2 仍需在模式效果拦截与任务迁移就绪后补验。
 
+## 已完成批次：M02 预算预警与低优先级限制（2026-12-14）
+
+- `poc/budget/ledger.py` 增加 75% 预警、90% 受限、100% 耗尽三档状态与 `usage()` 查询；受限层级拒绝低优先级预留并继续允许高优先级工作；零额度直接报告耗尽。
+- 新增 OpenSpec 任务 `m02-independent-control-budget` 5.1（已勾选）与对应 Scenario；`openspec validate --strict` 通过。
+- 证据：`tests/unit/test_budget_usage_states.py` 6 项；全量 `pytest tests/unit` 575 passed / 36.46s。熔断后的任务停止与安全状态保存（BUD-012）待独立控制接线。
+
 ## 下一批（未实施）
 
 按 B2.2 独立 READY 规则继续：优先 M09→M08→M10→M15 合成业务接线与 M04 回归闭合中可独立交付的薄切片，逐项核对 `MASTER_TODO`、`docs/PRD-REQUIREMENT-TRACE-INDEX.md` 与对应 OpenSpec tasks；不重复已通过的 551 单元/35 集成测试，除非受影响回归。AUT-013 三种自主运行模式（`m04-task-state-machine` 任务 9.2）与 M04-01 余额项依赖 M02 全局模式权威与受保护身份，保持开放。B02/B04/B05/B07 仍阻断正式发布与受保护身份部署，不阻断独立合成开发。

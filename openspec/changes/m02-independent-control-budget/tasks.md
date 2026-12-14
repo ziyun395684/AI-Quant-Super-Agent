@@ -32,3 +32,7 @@
 ## 4. Synthetic order intent lifecycle G-A slice (2026-12-13)
 
 - [x] 4.1 Persist RECORDED→MATCHED/REJECTED/CANCELLED lifecycle under the same SafetyControl authority transaction; require SHA-256 evidence digest for MATCHED, canonical reason for REJECTED/CANCELLED; terminal state immutable and exact retries idempotent. Implementation: `poc/replay/simulated_order_journal.py`; tests: `tests/unit/test_m02_simulated_order_authority.py`. GitHub Actions run 49086153771 PASS. This is local synthetic intent journaling only; AT11/REP-10/M02-V remain open.
+
+## 5. Budget warning and low-priority restriction (2026-12-14)
+
+- [x] 5.1 PRD BUD-008 / §16.5：`poc/budget/ledger.py` 增加 75% 预警、90% 受限、100% 耗尽状态与 `usage()` 查询；受限层级拒绝低优先级新预留并继续允许高优先级预留；零额度层级直接报告耗尽。测试 `tests/unit/test_budget_usage_states.py` 6 项；本地全量 `pytest tests/unit`（p311）575 passed / 36.46s。预警仅提供查询信号，未接通知渠道；熔断后的任务停止与安全状态保存属 BUD-012，待独立控制接线。
