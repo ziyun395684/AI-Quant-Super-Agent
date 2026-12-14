@@ -93,6 +93,12 @@ M04-01/CHAT-UI-11/26/AGT-008 的机制部分已实现并本地验证：`poc/sche
 - OpenSpec `m07-synthetic-pit-accounting` 任务 3.5 勾选、新增「本地日线可直接驱动固定收盘夹具」Requirement（2 Scenario）；strict 校验通过。
 - 证据：`tests/unit/test_m07_local_daily_backtest.py` 5 项（含真实 CSV 区间冒烟）。正式双引擎与 AT04/BT-003～014 仍在 2.1。
 
+## 已完成批次：M06 本地日线登记实验（2026-12-14）
+
+- `poc/research/local_daily_experiment.py` 把本地日线区间冻结成 M06 协议输入，登记协议与尝试后运行 M07 固定收盘夹具，完成结果以证据摘要写回同一登记库；重复请求幂等，参数冲突拒绝。
+- OpenSpec `m06-synthetic-experiment-register` 任务 3.3 勾选、新增「本地日线可登记为一次可复跑的研究尝试」Requirement（2 Scenario）。
+- 证据：`tests/unit/test_m06_local_daily_experiment.py` 4 项（含真实 CSV 区间冒烟）。正式研究资格与八维评价仍在后续任务。
+
 ## 下一批（未实施）
 
 按 B2.2 独立 READY 规则继续：优先 M09→M08→M10→M15 合成业务接线与 M04 回归闭合中可独立交付的薄切片，逐项核对 `MASTER_TODO`、`docs/PRD-REQUIREMENT-TRACE-INDEX.md` 与对应 OpenSpec tasks；不重复已通过的 551 单元/35 集成测试，除非受影响回归。AUT-013 三种自主运行模式（`m04-task-state-machine` 任务 9.2）与 M04-01 余额项依赖 M02 全局模式权威与受保护身份，保持开放。B02/B04/B05/B07 仍阻断正式发布与受保护身份部署，不阻断独立合成开发。

@@ -759,3 +759,9 @@
 - `poc/backtest/local_daily_close.py`：`build_close_version` 把本地日线导出转成逐日 PIT 快照（`SYNTH-<代码>`，收盘后可用的 `CloseRevision`），`run_local_close_backtest` 复用既有 `accounts_at_next_close` 记账，成交只发生在下一收盘。
 - 测试 `tests/unit/test_m07_local_daily_backtest.py` 5 项：分币刻度、逐日成交与费用/权益手算、区间过滤与最少两日校验、`600000.csv` 2025 上半年真实区间冒烟（约 120 个决策点）。
 - 边界：单标的手算夹具，不是双引擎，不替代 AT04/BT-003～014；数据授权仍属 B05。
+
+## 2026-12-14 — M06 本地日线登记实验（本地开发）
+- `poc/research/local_daily_experiment.py`：`run_registered_local_experiment` 把本地日线区间冻结为 M06 协议输入，登记协议/尝试，运行 M07 固定收盘夹具，完成结果以证据摘要写回同一 SQLite 登记库。
+- 幂等性：登记时间取最后一个冻结收盘，重复相同请求返回同一协议/尝试/证据；参数或区间不同而复用同一标识则 `RegistrationConflict`。
+- 证据：`tests/unit/test_m06_local_daily_experiment.py` 4 项（含真实 CSV 2025 年一季度区间冒烟）。
+- 边界：合成夹具实验，不替代 AT04/AT05 的正式双引擎、OOS 划分与八维评价；数据授权仍属 B05。
