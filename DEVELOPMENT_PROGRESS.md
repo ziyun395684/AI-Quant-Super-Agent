@@ -817,3 +817,7 @@
 - `poc/replay/local_daily_replay.py`：`run_local_replay` 在收盘价低于阈值且持有多头持仓时提交卖出；卖出前经 `TPlusOneInventory.sellable(day)` 检查（T+1 硬规则，关闭约束开关时仍生效）；启用约束时跌停/停牌日不卖出并在后续可卖日重试，卖出后持仓归零。
 - 测试 `tests/unit/test_m09_local_daily_replay.py` 新增 2 项（阈值上下往返买入卖出并实现正盈亏、跌停日延迟卖出受约束 9.40 vs 不受约束 9.45）；受影响测试 23 passed；全量 `pytest tests/unit -q --basetemp %TEMP%\aqs-pytest-full23 -p no:cacheprovider` → 635 passed / 52.58s（p311）；ruff 通过；OpenSpec `m09-synthetic-replay-clock` 任务 7.4 + 新 Requirement。
 - 边界：单一固定阈值策略的 1 手多空往返，日均单 tick；无止损/仓位管理，正式 M09-V 仍未通过。
+
+## 2026-12-14 — walk-forward 证据接入本地全链路 G4 工件（M07 测试接线）
+- `tests/unit/test_local_data_research_loop.py`：本地闭环增加 `run_walk_forward` 两折滚动评估，G4 工件绑定 `walk_forward_digest`，经 M10 评审与档案导出 PASS；测试 3 passed。
+- 边界：测试级接线；正式 G4 门禁与八维评价仍未验。

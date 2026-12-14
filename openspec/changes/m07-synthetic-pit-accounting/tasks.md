@@ -26,3 +26,4 @@
 
 - [x] 3.8 本地日线 walk-forward 样本外评估（BT-007/BT-008 机制切片）：`poc/backtest/local_daily_walk_forward.py` 的 `run_walk_forward` 按滚动窗口（训练 window 选阈值、随后测试 window 只用选中的阈值评分），测试窗口不与训练窗口重叠且不参与选择；`walk_forward_evidence`/`walk_forward_digest` 输出确定性规范化证据（候选 G4 工件）。测试 `tests/unit/test_m07_local_walk_forward.py` 3 项（滚动不重叠且测试收益可复算、未来 bar 不改早折、非法窗口/阈值/不足历史拒绝）；全量 `pytest tests/unit` 633 passed。边界：仅本地固定夹具与合成阈值网格，非正式 G4 门禁或八维评价。
 
+- [x] 3.9 本地全链路接入 walk-forward 证据：`tests/unit/test_local_data_research_loop.py` 在同一 CSV 上运行 `run_walk_forward(train_days=2, test_days=2, thresholds=(650,700,750))` 得到 2 折滚动评估，把 `walk_forward_digest` 作为 G4 工件随 G1–G6/G7-A 一起提交，M10 评审 PASS 并导出档案；仅证明机制接线，不构成正式 G4 门禁。

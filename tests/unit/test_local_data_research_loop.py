@@ -16,6 +16,7 @@ from poc.assets.synthetic_research_delivery import SyntheticResearchDelivery
 from poc.audit.synthetic_review import ReviewDecision, SyntheticReviewLedger
 from poc.audit.synthetic_review_service import SyntheticAuditCoordinator
 from poc.backtest.local_daily_close import run_local_close_backtest
+from poc.backtest.local_daily_walk_forward import run_walk_forward, walk_forward_digest
 from poc.backtest.synthetic_close_accounting import FixedThreshold
 from poc.data.local_daily import freeze_local_daily
 from poc.data.synthetic_ohlcv import FrozenOHLCVStore
@@ -53,7 +54,7 @@ def _csv(tmp_path):
     return path
 
 
-def _evidence(g7a, experiment):
+def _evidence(g7a, experiment, backtest):
     return tuple(
         GateEvidence(
             gate=gate,
@@ -62,6 +63,8 @@ def _evidence(g7a, experiment):
             artifact=(
                 experiment
                 if gate is Gate.G3
+                else backtest
+                if gate is Gate.G4
                 else g7a
                 if gate is Gate.G7_A
                 else sha256(gate.value.encode()).hexdigest()
@@ -122,6 +125,15 @@ def test_local_daily_bars_reach_the_delivered_dossier(tmp_path):
     assert digest is not None
     measured = run_local_close_backtest(path, store_path=database, config=CONFIG)
     assert len(measured.points) == len(CLOSES)
+    walk_forward = run_walk_forward(
+        path,
+        store_path=database,
+        config=CONFIG,
+        train_days=2,
+        test_days=2,
+        thresholds=(650, 700, 750),
+    )
+    assert len(walk_forward.folds) == 2
 
     replay = run_local_replay(
         path, database=database, run_id=RUN, account_id=ACCOUNT, threshold_ticks=700
@@ -137,7 +149,7 @@ def test_local_daily_bars_reach_the_delivered_dossier(tmp_path):
         reviewer_id="SYNTH-LOCAL-AUDITOR",
         submission_id="SYNTH-SUBMISSION",
         artifacts=ARTIFACTS,
-        evidence=_evidence(replay, digest),
+        evidence=_evidence(replay, digest, walk_forward_digest(walk_forward)),
         replay_run_id=RUN,
         lineage_id="SYNTH-LOCAL-LINEAGE",
         blind_windows=(),
