@@ -46,3 +46,5 @@
 - [x] 7.2 本地日线驱动回放：`poc/replay/local_daily_replay.py` 的 `run_local_replay` 冻结选定交易日的收盘快照、逐日 `advance_tick`（收盘价达到阈值的次日成交）、返回绑定账本的完成摘要；测试 `tests/unit/test_m09_local_daily_replay.py` 7 项（可复现、跨库一致、阈值改变账本、窗口校验、未完成拒绝、G7-A 证据可用）。
 
 - [x] 7.3 本地回放遵守 A 股买入约束：`run_local_replay` 默认 `enforce_constraints=True`，涨停或停牌日不提交买入（停牌另由撮合器零成交量拒绝兜底），正常日行为不变；新增测试 2 项（涨停日不成交且与无信号账本一致、停牌日各路径均不成交），全量 `pytest tests/unit` 626 passed。边界：M07 固定收盘夹具尚未接入约束；T+1 卖出约束在单向买入回放中无效果，接卖出策略时再启用。
+
+- [x] 7.4 本地回放双向成交与卖出约束：`run_local_replay` 在收盘价低于阈值且持有多头持仓时提交卖出（经 T+1 库存 `sellable(day)` 检查，卖出后持仓归零）；跌停或停牌日不卖出并在后续可卖日重试，`enforce_constraints=False` 时忽略涨跌停/停牌但仍遵守 T+1。新增测试 2 项（阈值上下往返买入卖出并实现正盈亏、跌停日延迟卖出：受约束 9.40 vs 不受约束 9.45），受影响测试 23 passed。

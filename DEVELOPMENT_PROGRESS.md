@@ -812,3 +812,8 @@
 - 新增 `poc/backtest/local_daily_walk_forward.py`：`run_walk_forward(csv_path, *, store_path, config, train_days, test_days, thresholds)` 按滚动窗口用训练窗口选择最优阈值、随后测试窗口原样评分；测试窗口不重叠；`walk_forward_evidence`/`walk_forward_digest` 提供确定性证据。
 - 测试 `tests/unit/test_m07_local_walk_forward.py` 3 项；受影响 `test_m07_local_daily_backtest.py` + walk-forward 共 10 passed；全量 `pytest tests/unit -q --basetemp %TEMP%\aqs-pytest-full22 -p no:cacheprovider` → 633 passed / 96.55s（p311）；ruff 通过；OpenSpec `m07-synthetic-pit-accounting` 任务 3.8 + 新 Requirement。
 - 边界：合成固定夹具与合成阈值网格的机制切片，非正式 G4 门禁、无八维评价与真实制度/成本模型。
+
+## 2026-12-14 — 本地回放双向成交与 T+1/卖出约束（M09 本地机制）
+- `poc/replay/local_daily_replay.py`：`run_local_replay` 在收盘价低于阈值且持有多头持仓时提交卖出；卖出前经 `TPlusOneInventory.sellable(day)` 检查（T+1 硬规则，关闭约束开关时仍生效）；启用约束时跌停/停牌日不卖出并在后续可卖日重试，卖出后持仓归零。
+- 测试 `tests/unit/test_m09_local_daily_replay.py` 新增 2 项（阈值上下往返买入卖出并实现正盈亏、跌停日延迟卖出受约束 9.40 vs 不受约束 9.45）；受影响测试 23 passed；全量 `pytest tests/unit -q --basetemp %TEMP%\aqs-pytest-full23 -p no:cacheprovider` → 635 passed / 52.58s（p311）；ruff 通过；OpenSpec `m09-synthetic-replay-clock` 任务 7.4 + 新 Requirement。
+- 边界：单一固定阈值策略的 1 手多空往返，日均单 tick；无止损/仓位管理，正式 M09-V 仍未通过。

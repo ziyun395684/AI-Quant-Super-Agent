@@ -11,7 +11,12 @@ from hashlib import sha256
 from pathlib import Path
 
 from poc.backtest.local_daily_close import build_close_version, close_ticks
-from poc.backtest.local_daily_constraints import Tradability, classify_day
+from poc.backtest.local_daily_constraints import (
+    TPlusOneInventory,
+    Tradability,
+    classify_day,
+    trading_date,
+)
 from poc.data.local_daily import read_daily_csv
 from poc.data.synthetic_snapshot_store import SyntheticSnapshotStore
 from poc.replay.synthetic_matching import SyntheticBar, SyntheticLimitOrder, match_limit_order
@@ -36,9 +41,11 @@ def run_local_replay(
 ) -> str:
     """Tick every selected trading day once and return the completion digest.
 
-    A fill is simulated on any day whose close is at or above ``threshold_ticks``
-    and, when ``enforce_constraints`` is set, that is buyable under A-share daily
-    rules: suspended (zero volume) and limit-up days do not fill.
+    The fixed-threshold target is long one lot when the close is at or above
+    ``threshold_ticks`` and flat below it: buys happen on buyable days and sells on
+    sellable days, retrying the target on later days. When ``enforce_constraints``
+    is set, suspended (zero volume) and limit-up days do not buy, suspended and
+    limit-down days do not sell; lots bought on a day are never sold that day.
     """
     version, schedule = build_close_version(csv_path)
     selected = [
@@ -64,27 +71,46 @@ def run_local_replay(
     runtime.clock.freeze(run_id, snapshots)
     order_run = sha256(run_id.encode("ascii")).hexdigest()[:32]
     previous: SyntheticBar | None = None
+    inventory = TPlusOneInventory()
+    position = 0
     for ordinal, (snapshot_id, (_, moment)) in enumerate(zip(snapshots, selected, strict=True), 1):
         fill = None
+        order_day = None
         bar = bars.get(moment)
-        if (
-            bar is not None
-            and previous is not None
-            and close_ticks(bar.close) >= threshold_ticks
-            and (not enforce_constraints or tradability[bar.available_at].buyable)
-        ):
-            order = SyntheticLimitOrder(
-                run_id=order_run,
-                ordinal=ordinal,
-                instrument=bar.instrument,
-                side="BUY",
-                quantity_lots=1,
-                limit_price=bar.close,
-                submitted_at=previous.event_time,
-            )
-            fill = match_limit_order(
-                order, bar, replay_time=bar.event_time, tick_size="0.01", fee_rate="0.001"
-            )
+        if bar is not None and previous is not None:
+            order_day = trading_date(bar.available_at)
+            status = tradability[bar.available_at]
+            side: str | None = None
+            if close_ticks(bar.close) >= threshold_ticks:
+                if position == 0 and (not enforce_constraints or status.buyable):
+                    side = "BUY"
+            elif (
+                position > 0
+                and (not enforce_constraints or status.sellable)
+                and inventory.sellable(order_day) > 0
+            ):
+                side = "SELL"
+            if side is not None:
+                order = SyntheticLimitOrder(
+                    run_id=order_run,
+                    ordinal=ordinal,
+                    instrument=bar.instrument,
+                    side=side,
+                    quantity_lots=1,
+                    limit_price=bar.close,
+                    submitted_at=previous.event_time,
+                )
+                fill = match_limit_order(
+                    order, bar, replay_time=bar.event_time, tick_size="0.01", fee_rate="0.001"
+                )
         runtime.advance_tick(run_id, ordinal, snapshot_id, account_id=account_id, fill=fill)
+        if fill is not None:
+            assert order_day is not None
+            if fill.side == "BUY":
+                inventory.buy(order_day, fill.quantity_lots)
+                position += fill.quantity_lots
+            else:
+                inventory.sell(order_day, fill.quantity_lots)
+                position -= fill.quantity_lots
         previous = bar
     return runtime.completion_digest(run_id, account_id=account_id)

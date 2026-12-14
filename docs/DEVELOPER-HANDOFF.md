@@ -205,3 +205,6 @@ D01–D10 优先：十 Agent、十大中心、唯一公共群聊、六类动态�
 
 ## 已完成批次（2026-12-14）：本地日线 walk-forward 样本外评估
 - `poc/backtest/local_daily_walk_forward.py`：训练窗口选阈值、测试窗口独立评分、未来 bar 不改早折、确定性证据摘要；测试 3 项，全量 `pytest tests/unit` 633 passed。下一批候选：把 walk-forward 证据作为 G4 工件接入准入/档案链路，或在本地回放增加双向成交（卖出 + T+1/跌停约束）。
+
+## 已完成批次（2026-12-14）：本地回放双向成交与 T+1/卖出约束
+- `poc/replay/local_daily_replay.py` 增加卖出：收盘低于阈值且持有多头时卖出并实现盈亏，卖出经 T+1 库存检查；跌停/停牌日不卖出并顺延；测试新增 2 项，全量 `pytest tests/unit` 635 passed。下一批候选：把 walk-forward 证据作为 G4 工件接入准入/档案链路，或把 T+1 库存接入 M07 固定收盘夹具。

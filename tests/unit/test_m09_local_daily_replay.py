@@ -1,3 +1,5 @@
+import sqlite3
+from contextlib import closing
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -6,6 +8,7 @@ import pytest
 from poc.backtest.local_daily_close import build_close_version
 from poc.data.synthetic_snapshot_store import SyntheticSnapshotStore
 from poc.replay.local_daily_replay import LocalReplayRejected, run_local_replay
+from poc.replay.synthetic_ledger import SyntheticAccountLedger
 from poc.replay.synthetic_runtime import ReplayRuntimeConflict, SyntheticReplayRuntime
 from poc.research.synthetic_admission import (
     Finding,
@@ -154,6 +157,62 @@ def test_incomplete_run_cannot_supply_evidence(tmp_path: Path) -> None:
     runtime.clock.freeze(RUN, (snapshot_id,))
     with pytest.raises(ReplayRuntimeConflict, match="not complete"):
         runtime.completion_digest(RUN, account_id=ACCOUNT)
+
+
+ROUND_TRIP_CSV = """日期,股票代码,开盘,收盘,最高,最低,成交量,成交额
+2025-01-02,600000,10.10,10.20,10.30,10.00,1000,10200
+2025-01-03,600000,10.25,10.50,10.60,10.20,1000,10500
+2025-01-06,600000,10.45,10.10,10.50,10.00,1000,10100
+"""
+
+LIMIT_DOWN_CSV = """日期,股票代码,开盘,收盘,最高,最低,成交量,成交额
+2025-01-02,600000,10.10,10.20,10.30,10.00,1000,10200
+2025-01-03,600000,10.20,10.50,10.60,10.15,1000,10500
+2025-01-06,600000,9.45,9.45,9.45,9.45,1000,9450
+2025-01-07,600000,9.40,9.30,9.50,9.20,1000,9300
+"""
+
+
+def test_round_trip_buys_above_and_sells_below_the_threshold(tmp_path: Path) -> None:
+    database = tmp_path / "round-trip.sqlite"
+    run_local_replay(
+        _write(tmp_path, "round-trip.csv", ROUND_TRIP_CSV),
+        database=database,
+        run_id=RUN,
+        account_id=ACCOUNT,
+        threshold_ticks=1050,
+    )
+    snapshot = SyntheticAccountLedger(database).snapshot(ACCOUNT)
+    assert snapshot.ledger_entries == 2
+    assert all(lots == 0 for _, lots, _ in snapshot.positions)
+    assert snapshot.realized_pnl > 0
+
+
+def test_limit_down_day_delays_a_sell(tmp_path: Path) -> None:
+    source = _write(tmp_path, "limit-down.csv", LIMIT_DOWN_CSV)
+
+    def run(name: str, enforce: bool) -> str:
+        return run_local_replay(
+            source,
+            database=tmp_path / f"{name}.sqlite",
+            run_id=RUN,
+            account_id=ACCOUNT,
+            threshold_ticks=1050,
+            enforce_constraints=enforce,
+        )
+
+    enforced, unconstrained = run("enforced", True), run("unconstrained", False)
+    assert enforced != unconstrained
+
+    def sells(name: str) -> list[tuple[str, str]]:
+        with closing(sqlite3.connect(tmp_path / f"{name}.sqlite")) as conn:
+            return conn.execute(
+                "SELECT side, price FROM synthetic_ledger_entries ORDER BY sequence"
+            ).fetchall()
+
+    # The limit-down day is skipped; the sell waits for the next sellable day.
+    assert sells("enforced") == [("BUY", "10.20000000"), ("SELL", "9.40000000")]
+    assert sells("unconstrained") == [("BUY", "10.20000000"), ("SELL", "9.45000000")]
 
 
 def test_local_replay_digest_satisfies_g7a_evidence(tmp_path: Path) -> None:
