@@ -9,6 +9,7 @@
 - [模块详细规格](modules/README.md)：本地来源副本清单及 SHA-256；DECISIONS、PRD 优先，文件不等于验收通过。
 - [验收基线](../ACCEPTANCE_CRITERIA.md)、[原始验收](ACCEPTANCE.md)、[PoC 计划](POC_PLAN.md)、[OpenSpec](../openspec/)
 - [实际进度](../DEVELOPMENT_PROGRESS.md)、[阻塞](../BLOCKERS.md)、[技术决策](../TECHNICAL_DECISIONS.md)
+- [本地仓库整合与分支布局](REPOSITORY-LAYOUT.md)：`develop` 为唯一开发线，历史线保留在 `archive/*` 与 bundle 备份。
 - [原型](../prototypes/README.md)
 
 ## 历史证据与辅助资料

@@ -674,3 +674,9 @@
 - 工程验证续补：`conda run --no-capture-output -n p311 python -m pytest tests/unit -q --tb=short --basetemp artifacts/pytest-tmp`，Python 3.11.17，525 passed / exit 0 / 30.80s。`frontend` 执行 `npm ci`、`npm run build`（含 `tsc --noEmit`）及 `npm audit --audit-level=high`，均 exit 0；构建成功、0漏洞。
 - 文档/配置静态核查：241份 Markdown/HTML，62条相对路径引用，缺失0（忽略 node_modules、缓存、artifacts；运行时根路径及外链不纳入）；8 JSON、30标准 YAML、1 TOML解析通过。唯一历史 Compose overlay 含 `!reset`，单独作为完整项目解析会报缺 base service，组合 `docker compose -p aqs-poc -f infrastructure/compose.poc.yaml -f docs/poc-reports/S1-01-evidence/tcp-proxy.compose.candidate.yaml config --quiet` exit 0；正式 Compose `infrastructure/compose.poc.yaml config --quiet` exit 0。`git diff --check`通过（仅有Git CRLF转换提示）。未找到 gitleaks/detect-secrets 工具，全面及全历史秘密扫描仍NOT_RUN。
 - 根目录另有既存未跟踪 `package-lock.json`（86字节、空 `packages`，且根目录无 `package.json`）；因其为接手前遗留未跟踪文件，未擅自删除或纳入依赖入口，待最终确认归属。
+
+## 2026-12-14 — 仓库整合到本地（GitHub 待删除）
+- 两套并行历史（本地 master 与 GitHub develop/main/source-import）无共同祖先，本次收敛为单一本地仓库：`develop` 为唯一开发线，历史线保留为 `archive/local-master` 895c33b、`archive/source-import` 2416304、`archive/github-main` d683edd；移除 `.codex` 下两个工作树，`develop` 解除上游跟踪。
+- 内容核对：93 个未提交路径全部已存在于 `develop`（7 个以 `develop` 较新版本为准，未用旧副本覆盖）；`archive/local-master` 相对 `develop` 的 118 文件差异全为新增/更新，无回退；GitHub `main` 文件树与 `develop@5e4bf13` 逐字节相同。`git fsck` 无不可达提交；`.gitignore` 凭证排除规则保持有效。整合前全历史 bundle：`../aqs-git-archive-20261214.bundle`（`git bundle verify` 通过，含全部本地与远端 refs）。
+- 验证：p311 `pytest tests/unit -q --basetemp <临时目录>` → 525 passed / exit 0（86.66s）。默认 `%TEMP%\pytest-of-hbq` 报 `PermissionError WinError 5`，属本机临时目录权限问题，与代码无关，须显式传 `--basetemp`。
+- 布局、删除 GitHub 后的命令与核对结论见 `docs/REPOSITORY-LAYOUT.md`。未向任何远端推送。
