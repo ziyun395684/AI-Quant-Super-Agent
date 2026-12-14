@@ -745,3 +745,8 @@
 - 测试 `tests/unit/test_budget_attribution.py` 3 项；全量 `pytest tests/unit`（p311，`--basetemp %TEMP%\aqs-pytest-full13`）→ 583 passed / exit 0 / 48.86s；MySQL 预算集成回归 3 passed / 100.78s。
 - 边界：仅聚合账本事实，效率评价（BUD-010）需要真实研究指标，未实现。
 
+## 2026-12-14 — M02 审批模式付费调用拦截（本地开发）
+- `poc/security/paid_call.py` 新增 `PaidResearchGate`：读取持久化全局运行模式，审批模式下要求已批准、未过期且额度覆盖的绑定批准，之后才调用 `BudgetLedger.reserve` 完成原子预留；全自主/人工指导模式直接按预算限额预留。拒绝原因：无批准、非 APPROVED、已执行、超额度、已过期；预算不足仍由账本拒绝。
+- 测试 `tests/unit/test_m02_paid_call_mode.py` 6 项；全量 `pytest tests/unit`（p311，`--basetemp %TEMP%\aqs-pytest-full14`）→ 589 passed / exit 0 / 49.71s；ruff 通过。
+- 边界：只覆盖付费调用预留这一效果；真实订单、L3 升级与运行中任务检查点迁移仍需受保护身份与 M04 任务权威（`m02-global-operation-mode` 2.1、M04 9.2）。
+

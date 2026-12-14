@@ -75,6 +75,12 @@ M04-01/CHAT-UI-11/26/AGT-008 的机制部分已实现并本地验证：`poc/sche
 - 新增 OpenSpec 任务 `m02-independent-control-budget` 5.3 与两个 Scenario；strict 校验通过。
 - 证据：`tests/unit/test_budget_attribution.py` 3 项；全量 `pytest tests/unit` 583 passed / 48.86s；MySQL 预算集成回归 3 passed / 100.78s。BUD-010 效率评价仍需真实研究指标。
 
+## 已完成批次：M02 审批模式付费调用拦截（2026-12-14）
+
+- `poc/security/paid_call.py` 的 `PaidResearchGate.authorize` 组合全局模式权威、绑定批准账本与预算账本：审批模式必须引用已批准、未过期、额度覆盖的绑定批准，随后才做原子预留。
+- OpenSpec `m02-global-operation-mode` 任务 2.2 勾选，新增「审批模式拦截付费调用」Requirement（3 Scenario）；strict 校验通过。
+- 证据：`tests/unit/test_m02_paid_call_mode.py` 6 项；全量 `pytest tests/unit` 589 passed / 49.71s。真实订单/L3 升级拦截与任务迁移仍在 2.1。
+
 ## 下一批（未实施）
 
 按 B2.2 独立 READY 规则继续：优先 M09→M08→M10→M15 合成业务接线与 M04 回归闭合中可独立交付的薄切片，逐项核对 `MASTER_TODO`、`docs/PRD-REQUIREMENT-TRACE-INDEX.md` 与对应 OpenSpec tasks；不重复已通过的 551 单元/35 集成测试，除非受影响回归。AUT-013 三种自主运行模式（`m04-task-state-machine` 任务 9.2）与 M04-01 余额项依赖 M02 全局模式权威与受保护身份，保持开放。B02/B04/B05/B07 仍阻断正式发布与受保护身份部署，不阻断独立合成开发。
