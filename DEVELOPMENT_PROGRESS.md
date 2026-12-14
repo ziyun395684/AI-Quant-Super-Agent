@@ -821,3 +821,8 @@
 ## 2026-12-14 — walk-forward 证据接入本地全链路 G4 工件（M07 测试接线）
 - `tests/unit/test_local_data_research_loop.py`：本地闭环增加 `run_walk_forward` 两折滚动评估，G4 工件绑定 `walk_forward_digest`，经 M10 评审与档案导出 PASS；测试 3 passed。
 - 边界：测试级接线；正式 G4 门禁与八维评价仍未验。
+
+## 2026-12-14 — 讨论结论登记为任务日志任务（M04 本地切片）
+- `poc/scheduler/discussion.py`：`SyntheticDiscussion` 可注入 `SyntheticTaskJournal`；`conclude` 指定任务类别时，在讨论事务提交后按类别映射七级优先级（审计/风险/总指挥/机会/研发）并以 `discussion:<session>` 幂等键创建就绪任务，返回 `journal_state`。
+- 测试 `tests/unit/test_m04_task_discussion.py` 新增 1 项（10 项通过，含优先级与就绪状态）；受讨论结论与任务日志同文件下的事务顺序约束。全量 `pytest tests/unit -q --basetemp %TEMP%\aqs-pytest-full27 -p no:cacheprovider` → 636 passed / 85.43s（p311）；ruff 通过；OpenSpec `m04-task-state-machine` 任务 8.1 保留开放并记录本地切片。
+- 边界：仍为合成机制；正式 G-B 接线（定向分发、模型费用记账、人工干预与循环检测）未验。

@@ -7,6 +7,7 @@ import sqlite3
 from datetime import UTC, datetime
 
 import pytest
+from sqlalchemy import create_engine
 
 from poc.scheduler.agent_roster import AgentId, WorkType
 from poc.scheduler.discussion import (
@@ -15,6 +16,8 @@ from poc.scheduler.discussion import (
     DiscussionStatus,
     SyntheticDiscussion,
 )
+from poc.scheduler.task_journal import SyntheticTaskJournal
+from poc.scheduler.task_state import Priority
 
 NOW = datetime(2026, 12, 14, 4, 0, tzinfo=UTC)
 PARTICIPANTS = frozenset({AgentId.A00, AgentId.A01, AgentId.A02, AgentId.A05})
@@ -172,6 +175,27 @@ def test_blocked_session_survives_restart_and_can_be_concluded(discussion, tmp_p
         assert closed["status"] is DiscussionStatus.CONCLUDED
     finally:
         reopened.engine.dispose()
+
+
+def test_conclusion_creates_a_journal_task_with_priority(tmp_path):
+    database = tmp_path / "discussion.sqlite3"
+    journal = SyntheticTaskJournal(create_engine(f"sqlite+pysqlite:///{database}"))
+    journal.initialize()
+    store = SyntheticDiscussion(database, journal=journal)
+    session = open_session(store)
+    sid = session["session_id"]
+    store.statement(sid, AgentId.A01, "Momentum works", ("artifact:a",), now=NOW)
+    closed = store.conclude(
+        sid,
+        coordinator=AgentId.A00,
+        conclusion="Pre-register one experiment",
+        work_type=WorkType.BACKTEST,
+        now=NOW,
+    )
+    task_id = closed["task"]["task_id"]
+    assert closed["task"]["journal_state"] == "ready"
+    assert journal.load(task_id).priority is Priority.ACTIVE_RESEARCH
+    store.engine.dispose()
 
 
 def test_transitions_are_published_as_ordered_events(discussion):

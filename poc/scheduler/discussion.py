@@ -25,10 +25,25 @@ from sqlalchemy import create_engine
 
 from poc.events.store import Event, OutboxStore
 from poc.scheduler.agent_roster import AgentId, WorkType, route_task
+from poc.scheduler.task_journal import SyntheticTaskJournal
+from poc.scheduler.task_state import Priority
 
 MAX_ROUNDS = 5
 MAX_STATEMENTS_PER_ROUND = 8
 MAX_EVIDENCE_REFS = 32
+
+_PRIORITY_BY_WORK = {
+    WorkType.ORCHESTRATION: Priority.HUMAN_DIRECTIVE,
+    WorkType.OPPORTUNITY_SCAN: Priority.NEW_OPPORTUNITY,
+    WorkType.HYPOTHESIS: Priority.ACTIVE_RESEARCH,
+    WorkType.DATA_RESEARCH: Priority.ACTIVE_RESEARCH,
+    WorkType.STRATEGY_IMPLEMENTATION: Priority.ACTIVE_RESEARCH,
+    WorkType.BACKTEST: Priority.ACTIVE_RESEARCH,
+    WorkType.INDEPENDENT_AUDIT: Priority.INDEPENDENT_AUDIT,
+    WorkType.RISK_REVIEW: Priority.SAFETY,
+    WorkType.HISTORICAL_REPLAY: Priority.ACTIVE_RESEARCH,
+    WorkType.ASSET_KNOWLEDGE: Priority.ACTIVE_RESEARCH,
+}
 
 
 class DiscussionRejected(ValueError):
@@ -69,9 +84,10 @@ def _refs(value: object) -> tuple[str, ...]:
 class SyntheticDiscussion:
     """Durable, restart-safe bounded discussion store."""
 
-    def __init__(self, database: Path):
+    def __init__(self, database: Path, *, journal: SyntheticTaskJournal | None = None):
         self.database = str(database)
         self.engine = create_engine(f"sqlite+pysqlite:///{self.database}")
+        self.journal = journal
         self.outbox = OutboxStore(self.engine)
         self.outbox.initialize()
         with self.engine.begin() as conn:
@@ -297,7 +313,8 @@ class SyntheticDiscussion:
             raise DiscussionRejected("typed work type required for a task draft")
         if not isinstance(dissent, (tuple, list)):
             raise DiscussionRejected("dissent must list recorded statement identifiers")
-        stamp = self._stamp(now or datetime.now(UTC))
+        moment = now or datetime.now(UTC)
+        stamp = self._stamp(moment)
         with self.engine.begin() as conn:
             session = self._session(conn, session_id)
             if session["status"] not in (DiscussionStatus.OPEN, DiscussionStatus.BLOCKED):
@@ -353,6 +370,18 @@ class SyntheticDiscussion:
             )
             result = self.load(session_id, conn=conn)
         result["task"] = task
+        if task is not None and self.journal is not None:
+            # The journal task is a durable research task, not a permission to run.
+            created = self.journal.create(
+                task["task_id"],
+                max_attempts=3,
+                lease_duration=300,
+                retry_delay=30,
+                now=int(moment.timestamp()),
+                priority=_PRIORITY_BY_WORK[work_type],
+                dedupe_key=f"discussion:{session_id}",
+            )
+            task["journal_state"] = str(created.state)
         return result
 
     def abandon(
