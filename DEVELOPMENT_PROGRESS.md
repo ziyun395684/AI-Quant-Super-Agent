@@ -785,3 +785,8 @@
 - 反例：单日窗口在 M06/M09 均在任何证据产生前拒绝；登记证据与独立 M07 复跑摘要逐字节一致。
 - 测试：`pytest tests/unit`（p311，`--basetemp %TEMP%\aqs-pytest-full17 -p no:cacheprovider`）618 passed / 93.80s；ruff check/format 通过。
 - 边界：合成固定夹具 + 本地 CSV，不构成研究资格、真实成交或 M15-V；未推送。
+
+## 2026-12-14 — A股日线交易约束切片（M07-02 本地机制）
+- 新增 `poc/backtest/local_daily_constraints.py`：`limit_band`/`limit_prices`（主板10%、创业板/科创板20%、北交所30%、ST 5%，按分 `ROUND_HALF_UP`）、`classify_day`/`classify_local_daily`（停牌/涨停/跌停/正常与可买可卖判断，首日无前收盘不限）、`TPlusOneInventory`（当日买入次日才可卖，FIFO 扣减）、`ConstraintRejected`。
+- 测试 `tests/unit/test_m07_local_daily_constraints.py` 6 项（含真实 `D:\操盘\_bt\data\600000.csv` 1199 个交易日全部分类，均为正常）；全量 `pytest tests/unit -q --basetemp %TEMP%\aqs-pytest-full18 -p no:cacheprovider` → 624 passed / 57.16s（p311）；ruff check/format 通过；`openspec validate m07-synthetic-pit-accounting --strict` → valid。
+- 边界：仅约束分类与 T+1 库存库，尚未接入撮合/回测循环；历史制度变更、ST 标记、新股无涨跌幅期与期货保证金/换月仍属 M07-02/AT04 正式验收。

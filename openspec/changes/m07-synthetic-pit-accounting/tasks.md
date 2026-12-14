@@ -20,3 +20,5 @@
 
 - [x] 3.5 本地日线驱动固定收盘夹具：`poc/backtest/local_daily_close.py` 的 `build_close_version`/`run_local_close_backtest` 把导出的日线切成逐日 PIT 快照，复用 `accounts_at_next_close` 记账。测试 `tests/unit/test_m07_local_daily_backtest.py` 5 项（含对 `D:\操盘\_bt\data\600000.csv` 2025 上半年真实区间冒烟）。边界：单标的手算夹具，不是双引擎，也不替代 AT04/BT-003～014。
 
+- [x] 3.6 A股日线交易约束切片：`poc/backtest/local_daily_constraints.py` 的 `limit_band`/`limit_prices`（主板10%、创业板/科创板20%、北交所30%、ST 5%，按分四舍五入）/`classify_day`（停牌、涨停、跌停、正常及买卖可行性）/`classify_local_daily`/`TPlusOneInventory`（当日买入次日才可卖，FIFO）。测试 `tests/unit/test_m07_local_daily_constraints.py` 6 项（含真实 CSV 1199 个交易日全部分类）。边界：仅分类与库存约束库，尚未接入撮合/回测循环；历史制度变更、ST 标记、新股无涨跌幅期仍待正式数据与 M07-02。
+

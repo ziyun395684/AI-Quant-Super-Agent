@@ -189,3 +189,7 @@ D01–D10 优先：十 Agent、十大中心、唯一公共群聊、六类动态�
 ## 已完成批次（2026-12-14）：本地日线全链路
 - `tests/unit/test_local_data_research_loop.py` 串起 CSV→M05→M06→M07→M09→M08→M10→M15；回放完成摘要作为 G7-A，登记实验证据可复现。
 - 边界：合成夹具与本地导出数据，不构成资格或真实成交。
+
+## 已完成批次（2026-12-14）：A股日线交易约束切片
+- `poc/backtest/local_daily_constraints.py` 提供涨跌停价（按板块/ST 与分币四舍五入）、交易日分类（停牌/涨停/跌停/正常，含买卖可行性）、真实 CSV 逐日分类与 T+1 库存（FIFO）；测试 `tests/unit/test_m07_local_daily_constraints.py` 6 项，全量 `pytest tests/unit` 624 passed。
+- 边界：尚未接入撮合/回测循环；历史制度、ST 标记、新股无涨跌幅期与期货规则仍属 M07-02 正式验收。
