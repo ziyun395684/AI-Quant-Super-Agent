@@ -765,3 +765,10 @@
 - 幂等性：登记时间取最后一个冻结收盘，重复相同请求返回同一协议/尝试/证据；参数或区间不同而复用同一标识则 `RegistrationConflict`。
 - 证据：`tests/unit/test_m06_local_daily_experiment.py` 4 项（含真实 CSV 2025 年一季度区间冒烟）。
 - 边界：合成夹具实验，不替代 AT04/AT05 的正式双引擎、OOS 划分与八维评价；数据授权仍属 B05。
+
+## 2026-12-14 — M06 登记证据接入 M10 准入（本地开发）
+
+- 新增 `poc/research/registered_experiment_evidence.py`：`experiment_artifact(register, *, protocol_id, attempt_id)` 只返回已完成、仍有证据载荷的尝试摘要（未完成 → "attempt has not finished"，失败/取消 → "failed or cancelled attempt cannot back a gate"，缺证据 → "completed attempt has no evidence payload"，未登记 → "attempt is not registered under the protocol"）；`gate_evidence_from_attempt(...)` 构造 PASS 门证据并拒绝早于完成时点的观察窗口。
+- 测试 `tests/unit/test_m06_m10_registered_evidence.py` 5 项：本地日线登记实验的完成摘要作为 G5 工件并参与 `prerequisite_digest`/`check_research_evidence`，替换为伪造工件时独立 R 覆盖校验失败；未完成、失败、未登记、早于完成的引用均被拒。
+- 命令与结果：`pytest tests/unit -q --basetemp %TEMP%\aqs-pytest-full17 -p no:cacheprovider` → 608 passed in 48.78s（p311）；ruff format/check 通过；`openspec validate m06-synthetic-experiment-register --strict` → valid。
+- 边界：仍为合成夹具证据，不构成真实研究资格；AT02、RES-004/009/010/012 等正式验收保持开放。

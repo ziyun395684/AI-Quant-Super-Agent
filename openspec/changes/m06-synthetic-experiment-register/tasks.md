@@ -16,3 +16,4 @@
 
 - [x] 3.3 本地日线登记实验：`poc/research/local_daily_experiment.py` 的 `run_registered_local_experiment` 冻结区间快照、登记协议、运行固定收盘夹具并把结果摘要写回登记库；重复请求幂等、参数冲突拒绝。测试 `tests/unit/test_m06_local_daily_experiment.py` 4 项（含 `D:\操盘\_bt\data\600000.csv` 2025 年一季度区间冒烟）。边界：合成夹具实验，不构成真实研究资格判定。
 
+- [x] 3.4 登记证据接入 M10 准入：`poc/research/registered_experiment_evidence.py` 的 `experiment_artifact`/`gate_evidence_from_attempt` 只接受已完成且有证据摘要的尝试，并校验观察时点不早于完成时点；测试 `tests/unit/test_m06_m10_registered_evidence.py` 5 项（含本地日线登记实验证据参与独立 R 前置摘要绑定）。
