@@ -215,6 +215,56 @@ def test_limit_down_day_delays_a_sell(tmp_path: Path) -> None:
     assert sells("unconstrained") == [("BUY", "10.20000000"), ("SELL", "9.45000000")]
 
 
+PAUSE_CSV = """日期,股票代码,开盘,收盘,最高,最低,成交量,成交额
+2025-01-02,600000,10.00,10.20,10.30,10.00,1000,10200
+2025-01-03,600000,10.25,10.50,10.60,10.20,1000,10500
+2025-01-06,600000,9.40,9.55,9.60,9.35,1000,9550
+2025-01-07,600000,10.30,10.50,10.55,10.25,1000,10500
+"""
+
+
+def test_drawdown_limit_pauses_further_orders(tmp_path: Path) -> None:
+    source = _write(tmp_path, "pause.csv", PAUSE_CSV)
+
+    def run(name: str, limit: str | None) -> tuple[str, list[tuple[str, str]]]:
+        database = tmp_path / f"{name}.sqlite"
+        digest = run_local_replay(
+            source,
+            database=database,
+            run_id=RUN,
+            account_id=ACCOUNT,
+            initial_cash="15",
+            threshold_ticks=1050,
+            max_drawdown_pct=limit,
+        )
+        with closing(sqlite3.connect(database)) as conn:
+            trades = conn.execute(
+                "SELECT side, price FROM synthetic_ledger_entries ORDER BY sequence"
+            ).fetchall()
+        return digest, trades
+
+    guarded_digest, guarded_trades = run("guarded", "0.04")
+    plain_digest, plain_trades = run("plain", None)
+    assert guarded_trades == [("BUY", "10.25000000"), ("SELL", "9.55000000")]
+    assert plain_trades == [
+        ("BUY", "10.25000000"),
+        ("SELL", "9.55000000"),
+        ("BUY", "10.30000000"),
+    ]
+    assert guarded_digest != plain_digest
+
+
+def test_drawdown_limit_must_be_positive(tmp_path: Path) -> None:
+    with pytest.raises(LocalReplayRejected, match="max_drawdown_pct must be positive"):
+        run_local_replay(
+            _csv(tmp_path),
+            database=tmp_path / "bad-limit.sqlite",
+            run_id=RUN,
+            account_id=ACCOUNT,
+            max_drawdown_pct="0",
+        )
+
+
 def test_local_replay_digest_satisfies_g7a_evidence(tmp_path: Path) -> None:
     digest = run_local_replay(
         _csv(tmp_path), database=tmp_path / "g7a.sqlite", run_id=RUN, account_id=ACCOUNT

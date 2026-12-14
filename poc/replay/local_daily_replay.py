@@ -7,6 +7,7 @@ account and its fills live in the project SQLite file, and nothing is sent anywh
 from __future__ import annotations
 
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 from pathlib import Path
 
@@ -38,6 +39,7 @@ def run_local_replay(
     start: datetime | None = None,
     end: datetime | None = None,
     enforce_constraints: bool = True,
+    max_drawdown_pct: str | Decimal | None = None,
 ) -> str:
     """Tick every selected trading day once and return the completion digest.
 
@@ -46,7 +48,18 @@ def run_local_replay(
     sellable days, retrying the target on later days. When ``enforce_constraints``
     is set, suspended (zero volume) and limit-up days do not buy, suspended and
     limit-down days do not sell; lots bought on a day are never sold that day.
+    When ``max_drawdown_pct`` is set (a positive fraction, e.g. ``0.05``), the
+    strategy pauses placing further orders once equity falls that far below its
+    running peak; open positions stay open.
     """
+    drawdown_limit: Decimal | None = None
+    if max_drawdown_pct is not None:
+        try:
+            drawdown_limit = Decimal(str(max_drawdown_pct))
+        except InvalidOperation as error:
+            raise LocalReplayRejected("max_drawdown_pct must be a decimal fraction") from error
+        if not drawdown_limit.is_finite() or drawdown_limit <= 0:
+            raise LocalReplayRejected("max_drawdown_pct must be positive")
     version, schedule = build_close_version(csv_path)
     selected = [
         (key, moment)
@@ -73,11 +86,13 @@ def run_local_replay(
     previous: SyntheticBar | None = None
     inventory = TPlusOneInventory()
     position = 0
+    peak_equity = Decimal(initial_cash)
+    paused = False
     for ordinal, (snapshot_id, (_, moment)) in enumerate(zip(snapshots, selected, strict=True), 1):
         fill = None
         order_day = None
         bar = bars.get(moment)
-        if bar is not None and previous is not None:
+        if bar is not None and previous is not None and not paused:
             order_day = trading_date(bar.available_at)
             status = tradability[bar.available_at]
             side: str | None = None
@@ -112,5 +127,12 @@ def run_local_replay(
             else:
                 inventory.sell(order_day, fill.quantity_lots)
                 position -= fill.quantity_lots
+        if drawdown_limit is not None and bar is not None:
+            snapshot = runtime.ledger.snapshot(account_id)
+            marks = {instrument: bar.close for instrument, lots, _ in snapshot.positions if lots}
+            equity = runtime.ledger.value(account_id, marks).equity
+            peak_equity = max(peak_equity, equity)
+            if (peak_equity - equity) / peak_equity >= drawdown_limit:
+                paused = True
         previous = bar
     return runtime.completion_digest(run_id, account_id=account_id)

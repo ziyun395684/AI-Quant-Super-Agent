@@ -842,3 +842,8 @@
 - 新增 `poc/scheduler/mode_migration.py`：`ModeCheckpointGate.checkpoint` 在全局安全控制处于运行状态时以当前全局模式修订号提交任务检查点，紧急停止立即以 `OperationBlocked` 阻断，不打断步骤内执行。
 - 测试 `tests/unit/test_m04_mode_checkpoint.py` 3 项；全量 `pytest tests/unit -q --basetemp %TEMP%\aqs-pytest-full30 -p no:cacheprovider` → 645 passed / 51.16s（p311）；ruff 通过；OpenSpec `m04-task-state-machine` 新增 Requirement，9.2 与 `m02-global-operation-mode` 2.1 记录本地切片。
 - 边界：本地机制；受保护身份、真实订单、L3 升级拦截与正式 AUT-013 接线仍待就绪，不勾选 9.2。
+
+## 2026-12-14 — 本地日线回放回撤自动暂停（M09/M07 本地切片）
+- `poc/replay/local_daily_replay.py`：`run_local_replay` 新增可选 `max_drawdown_pct`（正 Decimal 比例）；每日以收盘价估值、跟踪权益峰值，回撤达到阈值后暂停提交后续订单并保留持仓，`None` 保持原行为，零/负/非法阈值以 `LocalReplayRejected` 拒绝。
+- 测试 `tests/unit/test_m09_local_daily_replay.py` 新增 2 项（回撤后暂停且与无阈值路径产生不同账本、非正阈值拒绝），共 13 项；全量 `pytest tests/unit -q --basetemp %TEMP%\aqs-pytest-full31 -p no:cacheprovider` → 647 passed / 78.30s（p311）；ruff 通过；OpenSpec `m09-synthetic-replay-clock` 任务 7.5 + 新 Requirement。
+- 边界：本地合成回放机制，不替代 M09/AT06 的正式风控、实时行情与独立风险权威验收。
