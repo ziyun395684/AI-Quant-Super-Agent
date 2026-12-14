@@ -779,3 +779,9 @@
 - 测试 `tests/unit/test_m09_local_daily_replay.py` 7 项：完成摘要可复现、跨库一致、阈值改变账本与摘要、窗口校验、未完成运行拒绝、本地回放摘要可作 G7-A 工件。
 - 命令与结果：`pytest tests/unit -q --basetemp %TEMP%\aqs-pytest-full18 -p no:cacheprovider` → 615 passed in 72.12s（p311）；ruff 通过；`openspec validate m09-synthetic-replay-clock --strict` → valid。
 - 边界：合成撮合与固定账本，不构成真实成交或正式资格判定。
+
+## 2026-12-14 — 本地日线全链路贯通（本地开发）
+- 新增 `tests/unit/test_local_data_research_loop.py`（3 项）：`D:\操盘\_bt\data` 导出的日线 CSV → M05 `freeze_local_daily`/`FrozenOHLCVStore` → M06 `run_registered_local_experiment` → M07 `run_local_close_backtest`（证据摘要可复现）→ M09 `run_local_replay`（完成摘要作 G7-A）→ M08 `SyntheticAuditCoordinator`（绑定运行时）→ M10 晋升 → M15 档案导出。
+- 反例：单日窗口在 M06/M09 均在任何证据产生前拒绝；登记证据与独立 M07 复跑摘要逐字节一致。
+- 测试：`pytest tests/unit`（p311，`--basetemp %TEMP%\aqs-pytest-full17 -p no:cacheprovider`）618 passed / 93.80s；ruff check/format 通过。
+- 边界：合成固定夹具 + 本地 CSV，不构成研究资格、真实成交或 M15-V；未推送。
