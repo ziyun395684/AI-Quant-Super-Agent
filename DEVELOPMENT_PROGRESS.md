@@ -836,3 +836,9 @@
 - 新增 `poc/replay/simulated_order_gate.py`：`ApprovalGatedSimulatedOrderJournal` 包装合成订单日志；审批模式要求已批准、未执行、未过期且 target/content 精确绑定该订单意图的 `ApprovalBinding`，否则在写入前抛出 `SimulatedOrderRejected`；全自主与人工指导模式直接记录；紧急停止经底层控制仍立即拒绝。
 - 测试 `tests/unit/test_m02_order_mode_gate.py` 5 项；全量 `pytest tests/unit -q --basetemp %TEMP%\aqs-pytest-full29 -p no:cacheprovider` → 642 passed / 94.57s（p311）；ruff 通过；OpenSpec `m02-global-operation-mode` 2.1 记录本地切片并新增 Requirement，`m04-task-state-machine` 9.2 记录门禁切片；strict 校验通过。
 - 边界：合成订单本地机制，真实订单、L3 升级拦截与运行中任务检查点迁移仍未验，不替代 M02-V/M04 9.2。
+
+## 2026-12-14 — 运行中任务在安全检查点迁移全局模式（M04/M02 本地切片）
+- `poc/scheduler/task_state.py`：`Task` 新增 `mode_revision`；`write_checkpoint` 可选接收 `mode_revision` 并校验非负整数，旧快照按 0 兼容。`poc/scheduler/task_journal.py` 的 `Command` 透传 `mode_revision`。
+- 新增 `poc/scheduler/mode_migration.py`：`ModeCheckpointGate.checkpoint` 在全局安全控制处于运行状态时以当前全局模式修订号提交任务检查点，紧急停止立即以 `OperationBlocked` 阻断，不打断步骤内执行。
+- 测试 `tests/unit/test_m04_mode_checkpoint.py` 3 项；全量 `pytest tests/unit -q --basetemp %TEMP%\aqs-pytest-full30 -p no:cacheprovider` → 645 passed / 51.16s（p311）；ruff 通过；OpenSpec `m04-task-state-machine` 新增 Requirement，9.2 与 `m02-global-operation-mode` 2.1 记录本地切片。
+- 边界：本地机制；受保护身份、真实订单、L3 升级拦截与正式 AUT-013 接线仍待就绪，不勾选 9.2。

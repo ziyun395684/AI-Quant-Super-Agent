@@ -70,6 +70,7 @@ class Command:
     worker_id: str | None = None
     lease: LeaseRef | None = None
     digest: str | None = None
+    mode_revision: int | None = None
 
     def apply(self, task: Task) -> Task:
         fields = {"revision": self.revision, "now": self.now}
@@ -82,6 +83,8 @@ class Command:
                 case Action.HEARTBEAT:
                     return task.heartbeat(self.lease, **fields)
                 case Action.CHECKPOINT if self.digest is not None:
+                    if self.mode_revision is not None:
+                        fields["mode_revision"] = self.mode_revision
                     return task.write_checkpoint(self.lease, self.digest, **fields)
                 case Action.SUCCEED if self.digest is not None:
                     return task.succeed(self.lease, self.digest, **fields)

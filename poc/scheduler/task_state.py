@@ -73,6 +73,7 @@ class Task:
     checkpoint: str | None = None
     result: str | None = None
     priority: Priority = Priority.ACTIVE_RESEARCH
+    mode_revision: int = 0
 
     @classmethod
     def new(
@@ -145,9 +146,22 @@ class Task:
         self._worker(ref, revision, now)
         return self._next(now, expires_at=now + self.lease_duration)
 
-    def write_checkpoint(self, ref: LeaseRef, digest: str, *, revision: int, now: int) -> "Task":
+    def write_checkpoint(
+        self,
+        ref: LeaseRef,
+        digest: str,
+        *,
+        revision: int,
+        now: int,
+        mode_revision: int | None = None,
+    ) -> "Task":
         self._worker(ref, revision, now)
-        return self._next(now, checkpoint=_digest(digest))
+        changes: dict[str, object] = {"checkpoint": _digest(digest)}
+        if mode_revision is not None:
+            if not _uint(mode_revision):
+                raise TransitionDenied("invalid mode revision")
+            changes["mode_revision"] = mode_revision
+        return self._next(now, **changes)
 
     def succeed(self, ref: LeaseRef, digest: str, *, revision: int, now: int) -> "Task":
         self._worker(ref, revision, now)

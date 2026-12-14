@@ -21,6 +21,9 @@ M00/M01 限定 PoC 验收通过；M02–M16 仍有未完成项；M17-V 未通过
 ## 已完成批次（2026-12-14）：M02 分阶段安全恢复
 M02-01/M02-A、SEC-010/011/012、AT11/12、SAFE-UI-49/50/52 的机制部分已实现并本地验证：`control.py` 新增持久化 `RECOVERING` 与 `safety_service_release_ack`，`begin_recovery`（证据摘要入哈希链审计、推进围栏、写待释放回执）→`confirm_released`（逐服务围栏确认）→`finalize_recovery`（全部释放才 RUNNING）；`abort_recovery` 重入 STOPPING 要求新停止确认；重启保持 RECOVERING；`application.py` 支持中断续跑并三处重验授权。证据：`tests/unit/test_m02_phased_recovery.py` 6 项、`pytest tests/unit` 531 passed、MySQL 5 项、全量 `tests/integration` 35 passed、Ruff 变更文件通过、OpenSpec `m02-recovery-evidence` 严格校验通过（任务 3.5；3.2 保留 B07/真实证据源/部署部分）。仍为合成证据与本地 PoC，AT11 保持 PARTIAL。
 
+## 已完成批次（2026-12-14）：运行中任务检查点迁移动态全局模式
+- 新增 `poc/scheduler/mode_migration.py` 的 `ModeCheckpointGate`：安全检查点写入当前全局模式修订号（`Task.mode_revision`），紧急停止立即阻断；测试 `tests/unit/test_m04_mode_checkpoint.py` 3 项，全量 645 passed；OpenSpec `m04-task-state-machine` 9.2 与 `m02-global-operation-mode` 2.1 记录本地切片。受保护身份与正式 AUT-013 接线仍开放。
+
 ## 已完成批次（2026-12-14）：M04 有界研究讨论
 M04-01/CHAT-UI-11/26/AGT-008 的机制部分已实现并本地验证：`poc/scheduler/discussion.py` 提供声明议题/目标/结束条件与参与身份的讨论会话，单次上限五轮、每轮上限八条发言；每轮无新增证据或重复既有结论即阻断并交回总指挥，阻断后继续发言被拒绝；A00 闭合结论、按十身份路由生成结构化任务草稿、审计方发言保留为分歧；SQLite 四表持久化并在同事务追加 `synthetic.discussion.*` 有序事件。证据：`tests/unit/test_m04_task_discussion.py` 9 项、`pytest tests/unit` 540 passed、Ruff 变更文件通过、OpenSpec `m04-task-state-machine` 严格校验通过（任务 7.1；8.1 保留定向分发/费用记账/实际建任务/人工干预接线）。仍为纯本地合成机制。
 
