@@ -724,3 +724,9 @@
 - 验证：全量 `pytest tests/unit`（p311，`--basetemp %TEMP%\aqs-pytest-full8 -p no:cacheprovider`）→ 563 passed / exit 0 / 39.11s；ruff 通过。OpenSpec `m15-synthetic-research-handoff` 任务 4.1 与 spec 场景已登记，strict 校验通过。
 - 边界：这是合成接线证据，不写研究资格、不接真实行情或独立审计，也不代表 M15-V。
 
+## 2026-12-14 — M02 全局运行模式权威（本地开发）
+- 实现 `poc/security/control.py`：单行表 `safety_operation_mode`（mode/scope/revision/updated_at）、`operation_mode()`、`set_operation_mode(mode, *, actor, reason, human_confirmed, scope="global", now=None)`；初始化补默认全自主研发；切换须显式人工确认，真实变更追加 `MODE_CHANGE` 审计，重复提交幂等；`_chain_valid` 尾部校验跳过非状态操作，停止/恢复证据语义不变。`poc/security/application.py` 新增 `switch_global_mode`，仅 `Action.CHANGE_GLOBAL_MODE`（人工管理员）。
+- 测试：`tests/unit/test_m02_operation_mode.py` 6 项（默认值、人工确认、权限拒绝、审计与链校验、幂等、重开持久化与篡改检测）。
+- 验证：全量 `pytest tests/unit`（p311，`--basetemp %TEMP%\aqs-pytest-full9 -p no:cacheprovider`）→ 569 passed / exit 0 / 45.45s；ruff 通过；新变更 `m02-global-operation-mode` strict 校验通过。
+- 边界：仅模式权威与审计；效果级拦截（真实订单/付费采购/L3 升级按模式加审批）与运行中任务检查点迁移属任务 2.1，待受保护身份与部署就绪；M04 任务 9.2 仍开放。
+

@@ -92,13 +92,28 @@ service_release_ack = Table(
     Column("status", String(16), nullable=False),
     Column("updated_at", DateTime(timezone=True), nullable=False),
 )
+operation_mode = Table(
+    "safety_operation_mode",
+    metadata,
+    Column("singleton_id", String(16), primary_key=True),
+    Column("mode", String(16), nullable=False),
+    Column("scope", String(128), nullable=False),
+    Column("revision", BigInteger, nullable=False),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+)
 _AUDIT_GENESIS = "0" * 64
 _SERVICE_ID = re.compile(r"[a-z][a-z0-9_-]{0,127}", re.ASCII)
+# Audited records that never advance the stop/resume fence; tail checks skip them.
+_NON_TRANSITION_AUDIT = frozenset({"MODE_CHANGE"})
+_DEFAULT_MODE = "AUTONOMOUS"
+_DEFAULT_SCOPE = "global"
 _MAX_FENCE = 2**63 - 1
 _STOP_COMPLETE_REASON = "all required services confirmed stopped"
 _STOP_TIME_PREFIX = _STOP_COMPLETE_REASON + " at "
 
 Status = Literal["STOPPING", "STOPPED", "RECOVERING", "RUNNING"]
+OperationMode = Literal["AUTONOMOUS", "GUIDED", "APPROVAL"]
+_MODES = frozenset(("AUTONOMOUS", "GUIDED", "APPROVAL"))
 
 
 def _utc_now() -> datetime:
@@ -136,6 +151,16 @@ class ControlSnapshot:
     updated_at: datetime
     actor: str
     reason: str
+
+
+@dataclass(frozen=True)
+class ModeSnapshot:
+    """Authoritative global run mode and the scope it was granted for."""
+
+    mode: OperationMode
+    scope: str
+    revision: int
+    updated_at: datetime
 
 
 class SafetyControl:
@@ -263,6 +288,7 @@ class SafetyControl:
                     )
         metadata.create_all(self.engine)
         with self.engine.begin() as conn:
+            self._ensure_operation_mode(conn)
             state = self._lock_state(conn)
             configured = self._read_manifest(conn)
             if configured:
@@ -375,8 +401,15 @@ class SafetyControl:
                 return False
             previous_hash = expected
         if expected_tail is not None:
-            tail = by_id[chain_rows[-1]["audit_id"]] if chain_rows else None
             operations, token = expected_tail
+            tail = next(
+                (
+                    by_id[chain_row["audit_id"]]
+                    for chain_row in reversed(chain_rows)
+                    if by_id[chain_row["audit_id"]]["operation"] not in _NON_TRANSITION_AUDIT
+                ),
+                None,
+            )
             return (
                 tail is not None
                 and tail["operation"] in operations
@@ -494,6 +527,110 @@ class SafetyControl:
                 elif self._pending(conn, state.fencing_token):
                     raise SafetyControlUnavailable("stopped state lacks required confirmations")
             return state
+
+    def _ensure_operation_mode(self, conn: Connection) -> None:
+        """Bootstrap the default mode once; never overwrite an operator's choice."""
+        row = conn.execute(
+            select(operation_mode.c.mode)
+            .where(operation_mode.c.singleton_id == self._SINGLETON_ID)
+            .with_for_update()
+        ).first()
+        if row is None:
+            conn.execute(
+                insert(operation_mode).values(
+                    singleton_id=self._SINGLETON_ID,
+                    mode=_DEFAULT_MODE,
+                    scope=_DEFAULT_SCOPE,
+                    revision=0,
+                    updated_at=_utc_now(),
+                )
+            )
+
+    @staticmethod
+    def _mode_snapshot(row: object) -> ModeSnapshot:
+        mapping = row._mapping  # SQLAlchemy Row
+        return ModeSnapshot(
+            mode=mapping["mode"],
+            scope=mapping["scope"],
+            revision=mapping["revision"],
+            updated_at=mapping["updated_at"],
+        )
+
+    def operation_mode(self) -> ModeSnapshot:
+        """Read the durable global run mode; unset stores report the default."""
+        with self.engine.connect() as conn:
+            row = conn.execute(
+                select(operation_mode).where(operation_mode.c.singleton_id == self._SINGLETON_ID)
+            ).first()
+            if row is None:
+                raise SafetyControlUnavailable("safety control is not initialized")
+            return self._mode_snapshot(row)
+
+    def set_operation_mode(
+        self,
+        mode: OperationMode,
+        *,
+        actor: str,
+        reason: str,
+        human_confirmed: bool = False,
+        scope: str = _DEFAULT_SCOPE,
+        now: datetime | None = None,
+    ) -> ModeSnapshot:
+        """Change the global run mode; requires a human administrator confirmation.
+
+        The mode is recorded with its granted scope and an audited reason. Effect-level
+        enforcement (orders, paid spend, L3 upgrades) is wired by the modules that own
+        those effects, not by this store.
+        """
+        if type(mode) is not str or mode not in _MODES:
+            raise ValueError("invalid operation mode")
+        self._validate_actor_reason(actor, reason)
+        if not isinstance(scope, str) or not scope.strip() or len(scope) > 128:
+            raise ValueError("scope must be a non-empty string of at most 128 characters")
+        if human_confirmed is not True:
+            raise OperationBlocked("changing the global operation mode requires human confirmation")
+        combined = f"{mode} scope={scope.strip()}: {reason.strip()}"
+        if len(combined) > 512:
+            raise ValueError("mode change reason must fit 512 characters with the mode prefix")
+        timestamp = now or _utc_now()
+        with self.engine.begin() as conn:
+            self._ensure_operation_mode(conn)
+            state = self._require_state(conn)
+            row = conn.execute(
+                select(operation_mode)
+                .where(operation_mode.c.singleton_id == self._SINGLETON_ID)
+                .with_for_update()
+            ).first()
+            if row is None:
+                raise SafetyControlUnavailable("safety control is not initialized")
+            current = self._mode_snapshot(row)
+            if current.mode == mode and current.scope == scope.strip():
+                return current
+            revision = current.revision + 1
+            conn.execute(
+                update(operation_mode)
+                .where(operation_mode.c.singleton_id == self._SINGLETON_ID)
+                .values(
+                    mode=mode,
+                    scope=scope.strip(),
+                    revision=revision,
+                    updated_at=timestamp,
+                )
+            )
+            self._append_audit(
+                conn,
+                operation="MODE_CHANGE",
+                fencing_token=state.fencing_token,
+                actor=actor,
+                reason=combined,
+                created_at=timestamp,
+            )
+            return ModeSnapshot(
+                mode=mode,
+                scope=scope.strip(),
+                revision=revision,
+                updated_at=timestamp,
+            )
 
     def _start_stop_round(
         self,

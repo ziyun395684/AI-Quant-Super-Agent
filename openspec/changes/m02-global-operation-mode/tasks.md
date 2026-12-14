@@ -1,0 +1,7 @@
+## 1. 全局模式权威（本地机制）
+
+- [x] 1.1 AUT-013、SAFE 权限表「切换全局运行模式」：实现持久化全局运行模式（全自主研发/人工指导/人工审批）、生效范围与修订号；初始化默认全自主研发，重复切换幂等；切换须人工确认并经服务端授权（仅人工管理员），变更追加 `MODE_CHANGE` 审计且不使停止/恢复尾部失效。实现 `poc/security/control.py` 的 `operation_mode`/`set_operation_mode`、`poc/security/application.py` 的 `switch_global_mode`；测试 `tests/unit/test_m02_operation_mode.py` 6 项；本地全量 `pytest tests/unit`（p311）569 passed / 45.45s；ruff 通过。
+
+## 2. 正式接线（未完成）
+
+- [ ] 2.1 模式效果级拦截与运行中任务迁移：真实订单、付费采购、L3 升级按人工指导/人工审批模式要求绑定审批；运行中任务在安全检查点完成模式迁移，紧急停止立即生效。责任 M02+M04/M03；受保护身份源、真实审批链路与部署就绪后补验，不替代 M02-V 与 M04 任务 9.2。

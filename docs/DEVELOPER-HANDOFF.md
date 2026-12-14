@@ -51,6 +51,12 @@ M04-01/CHAT-UI-11/26/AGT-008 的机制部分已实现并本地验证：`poc/sche
 - 新增 `tests/unit/test_synthetic_research_loop.py`：冻结 PIT 快照驱动回放运行时（含成交）→ 完成摘要经审计协调器派生 G7-A → M10 晋升 → M15 档案导出；覆盖回放未完成、调用方摘要绕过两个反例。
 - 证据：全量 `pytest tests/unit` 563 passed（p311，39.11s）；ruff 通过；`m15-synthetic-research-handoff` 任务 4.1 + spec 场景，strict 校验通过。合成接线证据，不构成资格或 M15-V。
 
+## 已完成批次：M02 全局运行模式权威（2026-12-14）
+
+- `poc/security/control.py` 新增持久化全局模式（全自主研发/人工指导/人工审批）、生效范围、修订号与 `MODE_CHANGE` 审计；`poc/security/application.py` 的 `switch_global_mode` 仅人工管理员可调且须显式确认。
+- 新增 OpenSpec 变更 `m02-global-operation-mode`（任务 1.1 已完成，2.1 效果级拦截与任务迁移待受保护身份/部署）。
+- 证据：`tests/unit/test_m02_operation_mode.py` 6 项；全量 `pytest tests/unit` 569 passed / 45.45s；ruff 与 strict 校验通过。M04 任务 9.2 仍需在模式效果拦截与任务迁移就绪后补验。
+
 ## 下一批（未实施）
 
 按 B2.2 独立 READY 规则继续：优先 M09→M08→M10→M15 合成业务接线与 M04 回归闭合中可独立交付的薄切片，逐项核对 `MASTER_TODO`、`docs/PRD-REQUIREMENT-TRACE-INDEX.md` 与对应 OpenSpec tasks；不重复已通过的 551 单元/35 集成测试，除非受影响回归。AUT-013 三种自主运行模式（`m04-task-state-machine` 任务 9.2）与 M04-01 余额项依赖 M02 全局模式权威与受保护身份，保持开放。B02/B04/B05/B07 仍阻断正式发布与受保护身份部署，不阻断独立合成开发。

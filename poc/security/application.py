@@ -3,7 +3,13 @@
 from __future__ import annotations
 
 from poc.security.authz import Action, AuthorizationDenied, Principal, ServerAuthorizer
-from poc.security.control import ControlSnapshot, InvalidRecovery, SafetyControl
+from poc.security.control import (
+    ControlSnapshot,
+    InvalidRecovery,
+    ModeSnapshot,
+    OperationMode,
+    SafetyControl,
+)
 from poc.security.recovery import RecoveryEvidenceProvider
 
 
@@ -63,6 +69,27 @@ class SafetyControlApplication:
         if current != principal:
             raise AuthorizationDenied("recovery authorization changed before promotion")
         return self._control.finalize_recovery(actor=principal.subject_id, reason=reason)
+
+    def switch_global_mode(
+        self,
+        credential: str | None,
+        *,
+        mode: OperationMode,
+        reason: str,
+        confirmed: bool,
+        scope: str = "global",
+    ) -> ModeSnapshot:
+        """Only the human administrator may move the global run mode."""
+        principal = self._authorizer.require(credential, Action.CHANGE_GLOBAL_MODE)
+        if confirmed is not True:
+            raise InvalidRecovery("explicit human confirmation is required")
+        return self._control.set_operation_mode(
+            mode,
+            actor=principal.subject_id,
+            reason=reason,
+            human_confirmed=confirmed,
+            scope=scope,
+        )
 
     def _collect_and_begin(
         self,
