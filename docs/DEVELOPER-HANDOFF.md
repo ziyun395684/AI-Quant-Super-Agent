@@ -217,3 +217,6 @@ D01–D10 优先：十 Agent、十大中心、唯一公共群聊、六类动态�
 
 ## 已完成批次（2026-12-14）：固定收盘夹具接入 T+1 库存（M07 本地切片）
 - `accounts_at_next_close` 在启用约束时用 `TPlusOneInventory` 阻止当日卖出，未卖出单位保留至后续交易日；无约束路径不变。测试 1 项，全量 `pytest tests/unit` 637 passed。
+
+## 已完成批次（2026-12-14）：合成订单意图审批模式门禁（M02/M04 本地切片）
+- `poc/replay/simulated_order_gate.py`：`ApprovalGatedSimulatedOrderJournal` 在审批模式下校验绑定批准（目标/内容匹配订单意图、已批准未执行未过期），全自主/人工指导直接记录；紧急停止立即生效；测试 `tests/unit/test_m02_order_mode_gate.py` 5 项；全量 `pytest tests/unit` 642 passed / 94.57s；OpenSpec `m02-global-operation-mode` 2.1 本地切片、`m04-task-state-machine` 9.2 仍开放。

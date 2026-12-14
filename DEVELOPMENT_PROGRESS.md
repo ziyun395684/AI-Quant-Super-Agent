@@ -831,3 +831,8 @@
 - `poc/backtest/synthetic_close_accounting.py`：`accounts_at_next_close` 在传入 `eligibility`（启用交易约束）时维护 `TPlusOneInventory`，按上海时区交易日记账；同日买入的持仓当日卖出被截断为 0，未卖出单位保留并可在后续交易日重试；未传 `eligibility` 时路径不变。
 - 测试 `tests/unit/test_m07_synthetic_close_accounting.py` 新增 1 项（同日多事件下约束模式第 4 步卖出被 T+1 阻止、次日卖出，无约束模式当日卖出）；受影响 28 passed；全量 `pytest tests/unit -q --basetemp %TEMP%\aqs-pytest-full28 -p no:cacheprovider` → 637 passed / 103.05s（p311）；ruff 通过；OpenSpec `m07-synthetic-pit-accounting` 任务 3.10 + 新 Requirement。
 - 边界：本地日线适配器每日一个决策点，T+1 主要作为夹具不变量防线；正式 M07-02/AT04 仍未通过。
+
+## 2026-12-14 — 合成订单意图的审批模式效果级门禁（M02/M04 本地切片）
+- 新增 `poc/replay/simulated_order_gate.py`：`ApprovalGatedSimulatedOrderJournal` 包装合成订单日志；审批模式要求已批准、未执行、未过期且 target/content 精确绑定该订单意图的 `ApprovalBinding`，否则在写入前抛出 `SimulatedOrderRejected`；全自主与人工指导模式直接记录；紧急停止经底层控制仍立即拒绝。
+- 测试 `tests/unit/test_m02_order_mode_gate.py` 5 项；全量 `pytest tests/unit -q --basetemp %TEMP%\aqs-pytest-full29 -p no:cacheprovider` → 642 passed / 94.57s（p311）；ruff 通过；OpenSpec `m02-global-operation-mode` 2.1 记录本地切片并新增 Requirement，`m04-task-state-machine` 9.2 记录门禁切片；strict 校验通过。
+- 边界：合成订单本地机制，真实订单、L3 升级拦截与运行中任务检查点迁移仍未验，不替代 M02-V/M04 9.2。
