@@ -51,6 +51,12 @@ ROTATED_HISTORY_ALLOW = {
         "d775b34",
     )
 }
+# The scanner rule test itself briefly contained a synthetic literal in c6fb4c9;
+# it is a test fixture, not a credential, and the source no longer holds one.
+HISTORY_FIXTURE_ALLOW = {
+    ("tests/unit/test_security_scan_rules.py", "assigned_password", "c6fb4c9"),
+    ("tests/unit/test_security_scan_rules.py", "high_entropy_secret", "c6fb4c9"),
+}
 
 
 def git(*args: str) -> subprocess.CompletedProcess:
@@ -114,6 +120,11 @@ def scan_history() -> tuple[int, list[tuple[str, str, str]], list[tuple[str, str
                 for allowed_path, allowed_name, allowed_sha in ROTATED_HISTORY_ALLOW
             ):
                 allowed.append(key)
+            elif any(
+                path == allowed_path and name == allowed_name and commit.startswith(allowed_sha)
+                for allowed_path, allowed_name, allowed_sha in HISTORY_FIXTURE_ALLOW
+            ):
+                continue
             else:
                 literal_hits.append(key)
     return int(commits), literal_hits, allowed

@@ -1,11 +1,13 @@
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from dataclasses import replace
+
 import pytest
+
 from poc.data.synthetic_ohlcv import FrozenOHLCV
+from poc.replay.synthetic_ledger import LedgerRejected
 from poc.replay.synthetic_matching import SyntheticBar, SyntheticLimitOrder
 from poc.replay.synthetic_ohlcv_execution import FrozenPlanExecution
-from poc.replay.synthetic_ledger import LedgerRejected
 
 NOW = datetime(2026,1,2,tzinfo=UTC)
 RUN = "a"*32
@@ -17,10 +19,10 @@ def setup(tmp_path, cash="100"):
     entries=[]
     for i in range(2):
         at=NOW+timedelta(minutes=i)
-        bar=SyntheticBar("SYN_A",at,at,Decimal("10"),Decimal("11"),Decimal("9"),Decimal("10"),100)
+        bar=SyntheticBar("SYN_A",at,at,Decimal(10),Decimal(11),Decimal(9),Decimal(10),100)
         entries.append((service.plan.store.save(FrozenOHLCV(1,at,at,bar,Decimal(".1"))),at))
     service.plan.freeze(RUN,tuple(entries),fee_rate=Decimal(".001"))
-    order=SyntheticLimitOrder(RUN,1,"SYN_A","BUY",2,Decimal("10"),NOW-timedelta(minutes=1))
+    order=SyntheticLimitOrder(RUN,1,"SYN_A","BUY",2,Decimal(10),NOW-timedelta(minutes=1))
     return service,order
 
 def test_atomic_fill_and_restart(tmp_path):
@@ -50,10 +52,11 @@ def test_conflicting_retry(tmp_path):
 
 def test_guarded_execution_obeys_stop_and_stale_fence(tmp_path):
     from sqlalchemy import create_engine
-    from poc.security.control import SafetyControl, OperationBlocked
+
+    from poc.security.control import OperationBlocked, SafetyControl
     service, order = setup(tmp_path)
     engine = create_engine(f"sqlite+pysqlite:///{service.database}")
-    control = SafetyControl(engine, services=("executor",))
+    control = SafetyControl(engine, services=("executor",), local_fixture=True)
     control.initialize()
     initial = control.snapshot()
     with pytest.raises(OperationBlocked):
@@ -69,6 +72,6 @@ def test_guarded_execution_obeys_stop_and_stale_fence(tmp_path):
 
 
 def test_public_unguarded_advance_is_not_exposed(tmp_path):
-    service, order = setup(tmp_path)
+    service, _order = setup(tmp_path)
     assert not hasattr(service, "advance")
     assert callable(service.advance_guarded)

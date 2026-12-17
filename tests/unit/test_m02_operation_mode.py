@@ -19,7 +19,7 @@ from poc.security.control import (
 
 def build_application() -> tuple[SafetyControlApplication, SafetyControl]:
     engine = create_engine("sqlite+pysqlite:///:memory:")
-    control = SafetyControl(engine, services=("executor", "scheduler"))
+    control = SafetyControl(engine, services=("executor", "scheduler"), local_fixture=True)
     control.initialize()
     principals = {
         "admin": Principal("human-admin-01", Role.HUMAN_ADMIN, "credential-1"),
@@ -95,7 +95,7 @@ def test_repeating_the_current_mode_is_idempotent() -> None:
 def test_mode_survives_reopen_and_tampering_is_detected(tmp_path) -> None:
     database = tmp_path / "mode.sqlite"
     engine = create_engine(f"sqlite+pysqlite:///{database}")
-    control = SafetyControl(engine, services=("executor", "scheduler"))
+    control = SafetyControl(engine, services=("executor", "scheduler"), local_fixture=True)
     control.initialize()
     control.set_operation_mode(
         "APPROVAL", actor="human-admin-01", reason="manual gate", human_confirmed=True
@@ -103,8 +103,7 @@ def test_mode_survives_reopen_and_tampering_is_detected(tmp_path) -> None:
     engine.dispose()
 
     reopened = SafetyControl(
-        create_engine(f"sqlite+pysqlite:///{database}"), services=("executor", "scheduler")
-    )
+        create_engine(f"sqlite+pysqlite:///{database}"), services=("executor", "scheduler"), local_fixture=True)
     reopened.initialize()
     assert reopened.operation_mode().mode == "APPROVAL"
 
@@ -116,8 +115,7 @@ def test_mode_survives_reopen_and_tampering_is_detected(tmp_path) -> None:
         )
     assert reopened.verify_audit_chain() is False
     tampered = SafetyControl(
-        create_engine(f"sqlite+pysqlite:///{database}"), services=("executor", "scheduler")
-    )
+        create_engine(f"sqlite+pysqlite:///{database}"), services=("executor", "scheduler"), local_fixture=True)
     with pytest.raises(AuditIntegrityError):
         tampered.initialize()
 

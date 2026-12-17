@@ -1,0 +1,168 @@
+"""Write digest-verified local experiment results into the local memory store.
+
+This is a local fixture bridge: the A06 fixture reviewer marks the recorded memory
+VALID at the attempt's finish time. It is not a production identity provider or a
+formal independent review, and keyword search is a local SQLite scan, not a vector
+index.
+"""
+
+from __future__ import annotations
+
+import json
+from datetime import UTC, datetime
+from fractions import Fraction
+from hashlib import sha256
+from pathlib import Path
+
+from poc.memory.synthetic_store import (
+    MemoryRecord,
+    MemoryType,
+    MemoryVisibility,
+    SyntheticMemoryStore,
+)
+from poc.research.local_daily_experiment import RESULT_FORMAT
+from poc.research.synthetic_experiment_register import (
+    OutcomeKind,
+    SyntheticExperimentRegister,
+)
+
+# ponytail: fixed conservative local confidence; make it configurable only when a
+# formal confidence calibration model exists.
+LOCAL_CONFIDENCE = 0.5
+
+
+class ResearchMemoryRejected(ValueError):
+    """The experiment register cannot supply a faithful memory record."""
+
+
+def _key(prefix: str, *parts: str) -> str:
+    return prefix + sha256("|".join(parts).encode()).hexdigest()[:12].upper()
+
+
+def _protocol_digest(protocol) -> str:
+    payload = json.dumps(
+        [
+            protocol.protocol_id,
+            protocol.frozen_at.isoformat(timespec="microseconds"),
+            protocol.hypothesis_ref,
+            protocol.evaluation_ref,
+            protocol.strategy_ref,
+            protocol.parameters_ref,
+            list(protocol.snapshot_ids),
+        ],
+        separators=(",", ":"),
+    )
+    return sha256(payload.encode()).hexdigest()
+
+
+def _percent_text(value: object) -> str:
+    if (
+        type(value) is not list
+        or len(value) != 2
+        or any(type(part) is not int for part in value)
+        or value[1] == 0
+    ):
+        raise ResearchMemoryRejected("return fraction is malformed")
+    fraction = Fraction(value[0], value[1])
+    return f"{float(fraction):.2%} ({fraction.numerator}/{fraction.denominator})"
+
+
+def _completed_summary(evidence: bytes) -> str:
+    try:
+        document = json.loads(evidence)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ResearchMemoryRejected("experiment evidence is not JSON") from exc
+    if not isinstance(document, list) or len(document) != 7 or document[0] != RESULT_FORMAT:
+        raise ResearchMemoryRejected("unsupported experiment evidence format")
+    _, dataset_version, config, points, total_fees, total_return, max_drawdown = document
+    if (
+        type(config) is not list
+        or len(config) != 3
+        or type(points) is not list
+        or not points
+        or any(type(point) is not list or len(point) != 8 for point in points)
+        or type(dataset_version) is not int
+        or type(total_fees) is not int
+    ):
+        raise ResearchMemoryRejected("experiment evidence fields are malformed")
+    return (
+        f"本地研究实验完成：数据版本 {dataset_version}，"
+        f"收盘价节点 {len(points)}，累计手续费 {total_fees}，"
+        f"总收益率 {_percent_text(total_return)}，"
+        f"最大回撤 {_percent_text(max_drawdown)}，"
+        f"期末权益 {points[-1][7]}。"
+    )
+
+
+def record_local_experiment_memories(
+    register_path: Path,
+    memory_database: Path,
+    protocol_id: str,
+    *,
+    verify: bool = True,
+) -> tuple[MemoryRecord, ...]:
+    if type(verify) is not bool:
+        raise ResearchMemoryRejected("verify must be a boolean")
+    register = SyntheticExperimentRegister(register_path)
+    protocol = register.protocol(protocol_id)
+    finished = [
+        attempt for attempt in register.attempts(protocol_id) if attempt.outcome is not None
+    ]
+    if not finished:
+        raise ResearchMemoryRejected("protocol has no finished attempts to remember")
+    source_digest = _protocol_digest(protocol)
+    store = SyntheticMemoryStore(memory_database)
+    remembered: list[MemoryRecord] = []
+    for attempt in finished:
+        outcome = attempt.outcome
+        if outcome.kind is OutcomeKind.COMPLETED:
+            summary = _completed_summary(register.evidence(outcome.detail))
+            experiment_digest = outcome.detail
+        else:
+            summary = f"本地研究实验未完成：结果 {outcome.kind.value}（{outcome.detail}）。"
+            reference = json.dumps(
+                [protocol.protocol_id, attempt.attempt_id, outcome.kind.value, outcome.detail],
+                separators=(",", ":"),
+            )
+            experiment_digest = sha256(reference.encode()).hexdigest()
+        memory_id = _key("MEM-", protocol.protocol_id, attempt.attempt_id)
+        record = store.add(
+            memory_id,
+            MemoryType.EXPERIMENT,
+            "A00",
+            MemoryVisibility.SHARED,
+            f"本地研究实验 {protocol.protocol_id}/{attempt.attempt_id}：{summary}",
+            source_digest,
+            experiment_digest=experiment_digest,
+            created_at=outcome.finished_at,
+            confidence=LOCAL_CONFIDENCE,
+            event_id=_key("EVT-", memory_id),
+        )
+        if verify:
+            record = store.verify(
+                memory_id,
+                reviewer_agent="A06",
+                verified_at=outcome.finished_at,
+                accepted=True,
+                event_id=_key("VFY-", memory_id),
+            )
+        remembered.append(record)
+    return tuple(remembered)
+
+
+def search_local_memories(
+    memory_database: Path,
+    *,
+    query: str,
+    actor: str = "A00",
+    as_of: datetime | None = None,
+    memory_type: MemoryType | None = None,
+    limit: int = 50,
+) -> tuple[MemoryRecord, ...]:
+    return SyntheticMemoryStore(memory_database).search_visible(
+        actor=actor,
+        as_of=as_of if as_of is not None else datetime.now(UTC),
+        query=query,
+        memory_type=memory_type,
+        limit=limit,
+    )

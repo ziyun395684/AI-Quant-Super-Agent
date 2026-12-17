@@ -25,7 +25,7 @@ from poc.security.control import (
 
 def build_control():
     engine = create_engine("sqlite+pysqlite:///:memory:")
-    control = SafetyControl(engine, services=("executor", "scheduler"))
+    control = SafetyControl(engine, services=("executor", "scheduler"), local_fixture=True)
     control.initialize()
     with engine.begin() as conn:
         conn.execute(text("CREATE TABLE effects (id INTEGER PRIMARY KEY, value TEXT NOT NULL)"))
@@ -62,7 +62,7 @@ def test_new_installation_fails_closed_and_restart_preserves_stopped_state():
     database = Path.cwd() / ".pytest_cache" / f"safety-control-{uuid4().hex}.sqlite3"
     try:
         engine = create_engine(f"sqlite+pysqlite:///{database}")
-        control = SafetyControl(engine, services=("executor", "scheduler"))
+        control = SafetyControl(engine, services=("executor", "scheduler"), local_fixture=True)
         control.initialize()
         first = control.snapshot()
         assert (first.status, first.fencing_token) == ("STOPPING", 0)
@@ -78,7 +78,9 @@ def test_new_installation_fails_closed_and_restart_preserves_stopped_state():
 
         # A new engine instance models process restart against the same durable store.
         restarted_engine = create_engine(f"sqlite+pysqlite:///{database}")
-        restarted_control = SafetyControl(restarted_engine, services=("executor", "scheduler"))
+        restarted_control = SafetyControl(
+            restarted_engine, services=("executor", "scheduler"), local_fixture=True
+        )
         restarted_control.initialize()
         after_restart = restarted_control.snapshot()
         assert (after_restart.status, after_restart.fencing_token) == ("STOPPED", 1)
@@ -160,7 +162,9 @@ def test_guard_must_share_side_effect_transaction_and_fail_closed_if_uninitializ
     engine.dispose()
 
     uninitialized_engine = create_engine("sqlite+pysqlite:///:memory:")
-    uninitialized_control = SafetyControl(uninitialized_engine, services=("executor",))
+    uninitialized_control = SafetyControl(
+        uninitialized_engine, services=("executor",), local_fixture=True
+    )
     with uninitialized_engine.begin() as conn, pytest.raises(SafetyControlUnavailable):
         uninitialized_control.assert_allowed(conn, 0)
     uninitialized_engine.dispose()
@@ -244,7 +248,7 @@ def test_first_initialization_backfills_legacy_audit_and_normalizes_new_timestam
             )
         )
 
-    control = SafetyControl(engine, services=("executor", "scheduler"))
+    control = SafetyControl(engine, services=("executor", "scheduler"), local_fixture=True)
     with pytest.raises(SafetyControlUnavailable, match="review explicit fenced migration"):
         control.initialize()
     control.initialize(migrate_legacy=True)
@@ -278,12 +282,12 @@ def test_first_initialization_backfills_legacy_audit_and_normalizes_new_timestam
 )
 def test_service_configuration_rejects_invalid_or_collation_sensitive_ids(services):
     with pytest.raises(ValueError):
-        SafetyControl(None, services=services)
+        SafetyControl(None, services=services, local_fixture=True)
 
 
 def test_service_config_rejects_a_single_string():
     with pytest.raises(TypeError):
-        SafetyControl(None, services="executor")
+        SafetyControl(None, services="executor", local_fixture=True)
 
 
 def test_partial_round_persists_no_old_receipts_and_duplicates_do_not_audit_twice():
@@ -291,7 +295,7 @@ def test_partial_round_persists_no_old_receipts_and_duplicates_do_not_audit_twic
     first = control.snapshot()
     partial = control.acknowledge_stopped(service_id="executor", fencing_token=first.fencing_token)
     assert partial.status == "STOPPING"
-    restarted = SafetyControl(engine, services=("scheduler", "executor"))
+    restarted = SafetyControl(engine, services=("scheduler", "executor"), local_fixture=True)
     restarted.initialize()
     assert restarted.pending_stop_services() == ("scheduler",)
     assert restarted.acknowledge_stopped(service_id="executor", fencing_token=0) == partial
@@ -359,7 +363,7 @@ def test_manifest_drift_closes_guard_before_emergency_stop_and_is_not_overwritte
     engine, control = build_control()
     confirm_all_stopped(control, control.snapshot())
     running = control.recover(actor="operator", reason="ready", human_confirmed=True)
-    misconfigured = SafetyControl(engine, services=("executor",))
+    misconfigured = SafetyControl(engine, services=("executor",), local_fixture=True)
     with pytest.raises(SafetyControlUnavailable, match="manifest"):
         misconfigured.initialize()
     with engine.begin() as conn, pytest.raises(SafetyControlUnavailable, match="manifest"):
@@ -407,7 +411,7 @@ def test_legacy_running_gate_cannot_allow_effects_and_migration_advances_fence()
                 reason="legacy recovery",
             )
         )
-    control = SafetyControl(engine, services=("executor", "scheduler"))
+    control = SafetyControl(engine, services=("executor", "scheduler"), local_fixture=True)
     with engine.begin() as conn, pytest.raises(SafetyControlUnavailable):
         control.assert_allowed(conn, 3)
     with pytest.raises(SafetyControlUnavailable, match="explicit fenced migration"):

@@ -3,17 +3,18 @@
 The store is a deterministic local fixture. It is not a production identity provider,
 vector database, or substitute for server-side authorization.
 """
+
 from __future__ import annotations
 
+import json
+import re
+import sqlite3
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 from hashlib import sha256
-import json
 from pathlib import Path
-import re
-import sqlite3
-from contextlib import closing
 
 
 class MemoryType(StrEnum):
@@ -99,12 +100,22 @@ class SyntheticMemoryStore:
         return conn
 
     def add(
-        self, memory_id: str, memory_type: MemoryType, owner_agent: str,
-        visibility: MemoryVisibility, content: str, source_digest: str, *,
-        experiment_digest: str | None, created_at: datetime, confidence: float,
+        self,
+        memory_id: str,
+        memory_type: MemoryType,
+        owner_agent: str,
+        visibility: MemoryVisibility,
+        content: str,
+        source_digest: str,
+        *,
+        experiment_digest: str | None,
+        created_at: datetime,
+        confidence: float,
         event_id: str,
     ) -> MemoryRecord:
-        _id(memory_id, "memory ID"); _id(owner_agent, "owner agent"); _id(event_id, "event ID")
+        _id(memory_id, "memory ID")
+        _id(owner_agent, "owner agent")
+        _id(event_id, "event ID")
         if type(memory_type) is not MemoryType or type(visibility) is not MemoryVisibility:
             raise MemoryRejected("typed memory class and visibility required")
         if not isinstance(content, str) or not 1 <= len(content.encode("utf-8")) <= 8192:
@@ -113,41 +124,77 @@ class SyntheticMemoryStore:
         if experiment_digest is not None:
             _digest(experiment_digest)
         timestamp = _utc(created_at, "created_at")
-        if isinstance(confidence, bool) or not isinstance(confidence, (float, int)) or not 0 <= confidence <= 1:
+        if (
+            isinstance(confidence, bool)
+            or not isinstance(confidence, (float, int))
+            or not 0 <= confidence <= 1
+        ):
             raise MemoryRejected("confidence must be between zero and one")
         status = MemoryStatus.PENDING
         payload = {
-            "memory_id": memory_id, "memory_type": memory_type.value, "owner_agent": owner_agent,
-            "visibility": visibility.value, "content_digest": sha256(content.encode()).hexdigest(),
-            "source_digest": source_digest, "experiment_digest": experiment_digest,
+            "memory_id": memory_id,
+            "memory_type": memory_type.value,
+            "owner_agent": owner_agent,
+            "visibility": visibility.value,
+            "content_digest": sha256(content.encode()).hexdigest(),
+            "source_digest": source_digest,
+            "experiment_digest": experiment_digest,
             "created_at": timestamp.isoformat(timespec="microseconds"),
-            "confidence": float(confidence), "status": status.value,
+            "confidence": float(confidence),
+            "status": status.value,
         }
-        digest = sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        digest = sha256(
+            json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
         with closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
             prior = conn.execute(
                 "SELECT memory_type, owner_agent, visibility, content, source_digest, experiment_digest, "
-                "created_at, confidence FROM synthetic_memories WHERE memory_id=?", (memory_id,)
+                "created_at, confidence FROM synthetic_memories WHERE memory_id=?",
+                (memory_id,),
             ).fetchone()
             expected = (
-                memory_type.value, owner_agent, visibility.value, content, source_digest,
-                experiment_digest, timestamp.isoformat(timespec="microseconds"), float(confidence),
+                memory_type.value,
+                owner_agent,
+                visibility.value,
+                content,
+                source_digest,
+                experiment_digest,
+                timestamp.isoformat(timespec="microseconds"),
+                float(confidence),
             )
             if prior is not None:
                 conn.rollback()
                 if prior != expected:
                     raise MemoryRejected("memory ID already exists with different content")
                 return MemoryRecord(
-                    memory_id, memory_type, owner_agent, visibility, content, source_digest,
-                    experiment_digest, timestamp, float(confidence), MemoryStatus.PENDING,
+                    memory_id,
+                    memory_type,
+                    owner_agent,
+                    visibility,
+                    content,
+                    source_digest,
+                    experiment_digest,
+                    timestamp,
+                    float(confidence),
+                    MemoryStatus.PENDING,
                 )
             conn.execute(
                 "INSERT INTO synthetic_memories(memory_id, memory_type, owner_agent, visibility, "
                 "content, source_digest, experiment_digest, created_at, confidence, status) "
                 "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (memory_id, memory_type.value, owner_agent, visibility.value, content, source_digest,
-                 experiment_digest, timestamp.isoformat(timespec="microseconds"), float(confidence), status.value),
+                (
+                    memory_id,
+                    memory_type.value,
+                    owner_agent,
+                    visibility.value,
+                    content,
+                    source_digest,
+                    experiment_digest,
+                    timestamp.isoformat(timespec="microseconds"),
+                    float(confidence),
+                    status.value,
+                ),
             )
             conn.execute(
                 "INSERT INTO synthetic_memory_events(event_id, memory_id, event_type, payload_digest, created_at) "
@@ -156,13 +203,30 @@ class SyntheticMemoryStore:
             )
             conn.commit()
         return MemoryRecord(
-            memory_id, memory_type, owner_agent, visibility, content, source_digest,
-            experiment_digest, timestamp, float(confidence), MemoryStatus.PENDING,
+            memory_id,
+            memory_type,
+            owner_agent,
+            visibility,
+            content,
+            source_digest,
+            experiment_digest,
+            timestamp,
+            float(confidence),
+            MemoryStatus.PENDING,
         )
 
-    def verify(self, memory_id: str, *, reviewer_agent: str, verified_at: datetime,
-               accepted: bool, event_id: str) -> MemoryRecord:
-        _id(memory_id, "memory ID"); _id(reviewer_agent, "reviewer agent"); _id(event_id, "event ID")
+    def verify(
+        self,
+        memory_id: str,
+        *,
+        reviewer_agent: str,
+        verified_at: datetime,
+        accepted: bool,
+        event_id: str,
+    ) -> MemoryRecord:
+        _id(memory_id, "memory ID")
+        _id(reviewer_agent, "reviewer agent")
+        _id(event_id, "event ID")
         if reviewer_agent != "A06":
             raise MemoryRejected("independent fixture reviewer required")
         if type(accepted) is not bool:
@@ -171,7 +235,8 @@ class SyntheticMemoryStore:
         with closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
-                "SELECT status, created_at, verified_at FROM synthetic_memories WHERE memory_id=?", (memory_id,)
+                "SELECT status, created_at, verified_at FROM synthetic_memories WHERE memory_id=?",
+                (memory_id,),
             ).fetchone()
             if row is None:
                 raise KeyError(memory_id)
@@ -182,11 +247,17 @@ class SyntheticMemoryStore:
             if row[2] is not None and timestamp.isoformat(timespec="microseconds") < row[2]:
                 raise MemoryRejected("verification clock moved backwards")
             status = MemoryStatus.VALID if accepted else MemoryStatus.REVIEW
-            payload = {"status": status.value, "reviewer": reviewer_agent,
-                       "verified_at": timestamp.isoformat(timespec="microseconds")}
-            digest = sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+            payload = {
+                "status": status.value,
+                "reviewer": reviewer_agent,
+                "verified_at": timestamp.isoformat(timespec="microseconds"),
+            }
+            digest = sha256(
+                json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+            ).hexdigest()
             prior = conn.execute(
-                "SELECT payload_digest, memory_id FROM synthetic_memory_events WHERE event_id=?", (event_id,)
+                "SELECT payload_digest, memory_id FROM synthetic_memory_events WHERE event_id=?",
+                (event_id,),
             ).fetchone()
             if prior is not None:
                 if prior != (digest, memory_id):
@@ -195,12 +266,20 @@ class SyntheticMemoryStore:
                 stored = conn.execute(
                     "SELECT memory_id, memory_type, owner_agent, visibility, content, source_digest, "
                     "experiment_digest, created_at, confidence, status FROM synthetic_memories "
-                    "WHERE memory_id=?", (memory_id,)
+                    "WHERE memory_id=?",
+                    (memory_id,),
                 ).fetchone()
                 return MemoryRecord(
-                    stored[0], MemoryType(stored[1]), stored[2], MemoryVisibility(stored[3]),
-                    stored[4], stored[5], stored[6], datetime.fromisoformat(stored[7]),
-                    stored[8], MemoryStatus(stored[9]),
+                    stored[0],
+                    MemoryType(stored[1]),
+                    stored[2],
+                    MemoryVisibility(stored[3]),
+                    stored[4],
+                    stored[5],
+                    stored[6],
+                    datetime.fromisoformat(stored[7]),
+                    stored[8],
+                    MemoryStatus(stored[9]),
                 )
             conn.execute(
                 "UPDATE synthetic_memories SET status=?, verified_at=?, revision=revision+1 WHERE memory_id=?",
@@ -216,30 +295,49 @@ class SyntheticMemoryStore:
             stored = conn.execute(
                 "SELECT memory_id, memory_type, owner_agent, visibility, content, source_digest, "
                 "experiment_digest, created_at, confidence, status FROM synthetic_memories "
-                "WHERE memory_id=?", (memory_id,)
+                "WHERE memory_id=?",
+                (memory_id,),
             ).fetchone()
         return MemoryRecord(
-            stored[0], MemoryType(stored[1]), stored[2], MemoryVisibility(stored[3]),
-            stored[4], stored[5], stored[6], datetime.fromisoformat(stored[7]),
-            stored[8], MemoryStatus(stored[9]),
+            stored[0],
+            MemoryType(stored[1]),
+            stored[2],
+            MemoryVisibility(stored[3]),
+            stored[4],
+            stored[5],
+            stored[6],
+            datetime.fromisoformat(stored[7]),
+            stored[8],
+            MemoryStatus(stored[9]),
         )
 
-    def invalidate(self, memory_id: str, *, reason_digest: str, at: datetime, event_id: str) -> None:
-        _id(memory_id, "memory ID"); _id(event_id, "event ID"); _digest(reason_digest)
+    def invalidate(
+        self, memory_id: str, *, reason_digest: str, at: datetime, event_id: str
+    ) -> None:
+        _id(memory_id, "memory ID")
+        _id(event_id, "event ID")
+        _digest(reason_digest)
         timestamp = _utc(at, "invalidation time")
-        payload = {"reason_digest": reason_digest, "at": timestamp.isoformat(timespec="microseconds")}
-        digest = sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        payload = {
+            "reason_digest": reason_digest,
+            "at": timestamp.isoformat(timespec="microseconds"),
+        }
+        digest = sha256(
+            json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
         with closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
-                "SELECT created_at, status, invalidated_at FROM synthetic_memories WHERE memory_id=?", (memory_id,)
+                "SELECT created_at, status, invalidated_at FROM synthetic_memories WHERE memory_id=?",
+                (memory_id,),
             ).fetchone()
             if row is None:
                 raise KeyError(memory_id)
             if timestamp.isoformat(timespec="microseconds") < row[0]:
                 raise MemoryRejected("invalidation cannot precede memory creation")
             prior = conn.execute(
-                "SELECT payload_digest, memory_id FROM synthetic_memory_events WHERE event_id=?", (event_id,)
+                "SELECT payload_digest, memory_id FROM synthetic_memory_events WHERE event_id=?",
+                (event_id,),
             ).fetchone()
             if prior is not None:
                 if prior != (digest, memory_id):
@@ -261,13 +359,15 @@ class SyntheticMemoryStore:
             conn.commit()
 
     def get(self, memory_id: str, *, actor: str, as_of: datetime) -> MemoryRecord:
-        _id(memory_id, "memory ID"); _id(actor, "actor")
+        _id(memory_id, "memory ID")
+        _id(actor, "actor")
         timestamp = _utc(as_of, "as_of")
         with closing(self._connect()) as conn:
             row = conn.execute(
                 "SELECT memory_id, memory_type, owner_agent, visibility, content, source_digest, "
                 "experiment_digest, created_at, confidence, status, verified_at, invalidated_at "
-                "FROM synthetic_memories WHERE memory_id=? AND created_at<=?", (memory_id, timestamp.isoformat(timespec="microseconds"))
+                "FROM synthetic_memories WHERE memory_id=? AND created_at<=?",
+                (memory_id, timestamp.isoformat(timespec="microseconds")),
             ).fetchone()
         if row is None:
             raise KeyError(memory_id)
@@ -287,11 +387,21 @@ class SyntheticMemoryStore:
         if row[10] is None or row[10] > timestamp.isoformat(timespec="microseconds"):
             raise MemoryRejected("memory verification is unavailable at this time")
         return MemoryRecord(
-            row[0], MemoryType(row[1]), row[2], visibility, row[4], row[5], row[6],
-            datetime.fromisoformat(row[7]), row[8], MemoryStatus(effective_status),
+            row[0],
+            MemoryType(row[1]),
+            row[2],
+            visibility,
+            row[4],
+            row[5],
+            row[6],
+            datetime.fromisoformat(row[7]),
+            row[8],
+            MemoryStatus(effective_status),
         )
 
-    def list_visible(self, *, actor: str, as_of: datetime, memory_type: MemoryType | None = None) -> tuple[MemoryRecord, ...]:
+    def list_visible(
+        self, *, actor: str, as_of: datetime, memory_type: MemoryType | None = None
+    ) -> tuple[MemoryRecord, ...]:
         _id(actor, "actor")
         timestamp = _utc(as_of, "as_of")
         with closing(self._connect()) as conn:
@@ -308,3 +418,26 @@ class SyntheticMemoryStore:
             if memory_type is None or item.memory_type is memory_type:
                 visible.append(item)
         return tuple(visible)
+
+    def search_visible(
+        self,
+        *,
+        actor: str,
+        as_of: datetime,
+        query: str,
+        memory_type: MemoryType | None = None,
+        limit: int = 50,
+    ) -> tuple[MemoryRecord, ...]:
+        if not isinstance(query, str) or not 1 <= len(query.strip()) <= 200:
+            raise MemoryRejected("search query must be 1 to 200 characters")
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 500:
+            raise MemoryRejected("search limit must be between 1 and 500")
+        if memory_type is not None and type(memory_type) is not MemoryType:
+            raise MemoryRejected("typed memory class required")
+        needle = query.strip().casefold()
+        records = self.list_visible(actor=actor, as_of=as_of, memory_type=memory_type)
+        return tuple(
+            record
+            for record in records
+            if needle in record.content.casefold() or needle in record.memory_id.casefold()
+        )[:limit]

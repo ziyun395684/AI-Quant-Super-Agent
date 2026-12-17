@@ -39,7 +39,7 @@ def build(tmp_path):
         return {HUMAN.credential_id: HUMAN, COMMANDER.credential_id: COMMANDER}.get(token)
 
     authorizer = ServerAuthorizer(authenticate)
-    control = SafetyControl(engine, services=(SERVICE,))
+    control = SafetyControl(engine, services=(SERVICE,), local_fixture=True)
     control.initialize()
     approvals = BoundApprovalLedger(
         engine,

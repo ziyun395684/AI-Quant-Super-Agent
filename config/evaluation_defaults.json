@@ -1,0 +1,29 @@
+{
+  "strategy": {
+    "min_total_return_pct": "0",
+    "max_drawdown_pct": "20",
+    "min_completed_trades": 1
+  },
+  "weights": {
+    "completeness": "20",
+    "accuracy": "20",
+    "consistency": "15",
+    "time_accuracy": "15",
+    "timeliness": "10",
+    "uniqueness": "5",
+    "traceability": "10",
+    "rule_compliance": "5"
+  },
+  "data_quality": {
+    "admission_candidate": "95",
+    "exploratory": "85"
+  },
+  "return_normalization": {
+    "worst": "0",
+    "best": "20"
+  },
+  "drawdown_normalization": {
+    "worst": "20",
+    "best": "0"
+  }
+}

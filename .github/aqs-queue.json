@@ -174,6 +174,7 @@
       ]
     }
   ],
-  "review_note": "2026-12-13: HISTORICAL PLAN, NOT CURRENT ACCEPTANCE. Some M09/M08/M10/M11 queued synthetic slices overlap later implemented code. Queue must be manually reconciled against MASTER_TODO, OpenSpec and actual test evidence before plan execution.",
+  "management_baseline": "MASTER_TODO_V2.md",
+  "review_note": "2026-12-13: HISTORICAL PLAN, NOT CURRENT ACCEPTANCE. Some M09/M08/M10/M11 queued synthetic slices overlap later implemented code. Queue must be manually reconciled against MASTER_TODO, OpenSpec and actual test evidence before plan execution. 2026-12-14: current development management baseline is MASTER_TODO_V2.md plus AGENTS.md phase scope (Phase 1 = personal use + development + multi-agent collaboration; enterprise governance/formal acceptance deferred to Phase 2); this queue remains a historical, non-authoritative planner fixture and its tasks stay blocked until explicitly reconciled with V2.",
   "review_baseline_commit": "94801d825dfd70d3fd6a672c42409b034ba73521"
 }

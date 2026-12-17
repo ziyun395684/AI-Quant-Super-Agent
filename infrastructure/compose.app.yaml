@@ -1,0 +1,60 @@
+# Local personal-use console, published on loopback only. No authentication yet
+# (B07 is deferred to phase two), so never change the port mapping to 0.0.0.0.
+name: aqs-app
+
+services:
+  console:
+    build:
+      context: ..
+      dockerfile: infrastructure/app/Dockerfile
+    image: aqs-local-console:local
+    container_name: aqs-local-console
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${AQS_CONSOLE_PORT:-8770}:8770"
+    volumes:
+      - aqs_app_data:/data
+      - "${AQS_TDX_FUTURES_DIR:-D:/tongdaxin/vipdoc/ds/lday}:/data/tdx-futures/lday:ro"
+      - "${AQS_STOCK_CSV_DIR:-D:/操盘/_bt/data}:/data/stocks:ro"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    cpus: 1.0
+    pids_limit: 128
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONUNBUFFERED: "1"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - >-
+          import urllib.request;
+          urllib.request.urlopen(
+          'http://127.0.0.1:8770/api/v1/dashboard/overview', timeout=3).read()
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - aqs-app-network
+
+networks:
+  aqs-app-network:
+    name: aqs-app-network
+    internal: false
+
+volumes:
+  aqs_app_data:
+    name: aqs-local-console-data

@@ -35,7 +35,7 @@ def build_control(database: Path | None = None) -> tuple[Engine, SafetyControl]:
         if database is not None
         else create_engine("sqlite+pysqlite:///:memory:")
     )
-    control = SafetyControl(engine, services=SERVICES)
+    control = SafetyControl(engine, services=SERVICES, local_fixture=True)
     control.initialize()
     with engine.begin() as conn:
         conn.execute(

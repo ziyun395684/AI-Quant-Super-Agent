@@ -2,18 +2,25 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 from hashlib import sha256
+from pathlib import Path
 
 import pytest
 
 from poc.backtest.local_daily_close import run_local_close_backtest
 from poc.backtest.local_daily_walk_forward import (
     WalkForwardRejected,
+    render_walk_forward_markdown,
     run_walk_forward,
     walk_forward_digest,
     walk_forward_evidence,
 )
 from poc.backtest.synthetic_close_accounting import FixedThreshold
+
+ROOT = Path(__file__).resolve().parents[2]
 
 CONFIG = FixedThreshold(initial_cash=1_000_000, threshold_ticks=700, fee_per_change=100)
 THRESHOLDS = (650, 700, 750)
@@ -149,3 +156,72 @@ def test_walk_forward_rejects_invalid_windows_and_thresholds(tmp_path):
             test_days=9,
             thresholds=THRESHOLDS,
         )
+
+
+def test_render_walk_forward_markdown_lists_folds_and_oos_summary(tmp_path):
+    result = run_walk_forward(
+        _csv(tmp_path),
+        store_path=tmp_path / "wf.sqlite",
+        config=CONFIG,
+        train_days=4,
+        test_days=3,
+        thresholds=THRESHOLDS,
+    )
+    text = render_walk_forward_markdown(result)
+    assert text.startswith("## 样本外 Walk-Forward（本地合成夹具）")
+    assert "训练 / 测试交易日：4 / 3；候选阈值（跳）：650、700、750" in text
+    assert "2026-01-" in text
+    assert "样本外测试折数：3" in text
+    assert walk_forward_digest(result) in text
+    assert "不是正式 BT-007/BT-008 验收" in text
+
+
+def test_cli_walk_forward_flag_appends_section(tmp_path):
+    csv = _csv(tmp_path)
+    database = tmp_path / "cli.sqlite"
+    report_path = tmp_path / "reports" / "cli.md"
+    env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-X",
+            "utf8",
+            str(ROOT / "scripts" / "run_local_research.py"),
+            "--csv",
+            str(csv),
+            "--database",
+            str(database),
+            "--protocol-id",
+            "SYNTH-WF-1",
+            "--attempt-id",
+            "SYNTH-WF-ATTEMPT-1",
+            "--initial-cash",
+            "1000000",
+            "--threshold-ticks",
+            "700",
+            "--fee-per-change",
+            "100",
+            "--report",
+            str(report_path),
+            "--walk-forward",
+            "--train-days",
+            "4",
+            "--test-days",
+            "3",
+            "--thresholds",
+            "650,700,750",
+        ],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=60,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert "结果：COMPLETED" in completed.stdout
+    assert "样本外证据摘要：" in completed.stdout
+    text = report_path.read_text(encoding="utf-8")
+    assert "## 样本外 Walk-Forward（本地合成夹具）" in text
+    assert "SYNTH-WF-1" in text

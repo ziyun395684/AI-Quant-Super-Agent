@@ -75,7 +75,7 @@ def _authority(path: Path, operator: Connection, exporter: Connection) -> None:
     def begin_immediate(conn):
         conn.exec_driver_sql("BEGIN IMMEDIATE")
 
-    gate = SafetyControl(engine, services=(_SERVICE,))
+    gate = SafetyControl(engine, services=(_SERVICE,), local_fixture=True)
     worker = None
     fixture = None
     try:

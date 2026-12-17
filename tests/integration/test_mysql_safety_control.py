@@ -29,7 +29,7 @@ effects = Table(
 
 
 def _start_running(engine):
-    control = SafetyControl(engine, services=SERVICES)
+    control = SafetyControl(engine, services=SERVICES, local_fixture=True)
     control.initialize()
     initial = control.snapshot()
     for service in SERVICES:
@@ -145,7 +145,7 @@ def test_mysql_stop_round_blocks_prefetched_guard_and_merges_concurrent_receipts
             job.result(timeout=10) for job in [pool.submit(acknowledge, s) for s in contenders]
         ]
     assert any(result.status == "STOPPED" for result in results)
-    restarted = SafetyControl(engine, services=reversed(SERVICES))
+    restarted = SafetyControl(engine, services=reversed(SERVICES), local_fixture=True)
     restarted.initialize()
     assert restarted.snapshot().status == "STOPPED"
     assert restarted.pending_stop_services() == ()

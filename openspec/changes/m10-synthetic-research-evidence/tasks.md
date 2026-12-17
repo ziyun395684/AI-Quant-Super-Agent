@@ -33,3 +33,17 @@
 - [x] 7.1 Add dossier consumer-side verification: exact asset identity, canonical JSON, payload SHA-256, mandatory no-blind-data/no-live-trading limitations. Reject tampered/forged dossier before M15 delivery. Tests added; CI pending. Hash is integrity checksum, not issuer signature.
 
 - [x] 7.2 Serialize new memory links against invalidation intent; reject competing invalidation events and count only successful DONE transitions. 资产提交后崩溃恢复回归已加并通过本地验证：本地验证 2026-12-14（pytest tests/unit，525 passed，p311）。
+
+## 8. 独立 R 准入本地 G-A 切片（2026-12-14）
+
+- [x] 8.1 AT07 / D03/D10（本地切片）：`poc/research/synthetic_r_admission.py` 的 `SyntheticRAdmissionAuthority` 读取 `SyntheticReviewLedger` 的复核记录，仅当复核为 PASS、绑定精确 G1–G6/G7-A 前置摘要且晚于最新前置证据、处于有效期时生成 R 证据并追加哈希链准入记录；否决、缺证、过期、版本不符、非 PASS/缺失/错绑复核及篡改均记录零合格拒绝或抛出完整性错误；测试 `tests/unit/test_m10_independent_r_admission.py` 16 项通过。正式独立身份、可信证据来源与正式资格仍开放（任务 2.1）。
+- [x] 8.2 M15 交付与档案绑定独立 R 证据（本地切片）：`SyntheticResearchDelivery`（可选注入 `SyntheticRAdmissionAuthority`）在复核 PASS 后使用同一冻结证据生成 R 准入记录，R 证据绑定复核清单摘要与前置摘要；档案导出要求该复核存在 PASS 准入记录并写入 `independent_r`，消费者校验其 `prerequisite_digest` 与 `asset.review.evidence_digest` 一致、门为 R 且结论 PASS，篡改或不匹配拒绝；`tests/unit/test_m15_synthetic_research_delivery.py` 新增 2 项（共 23 项含 R 准入测试通过）。正式独立审计部署与正式资格仍开放。
+
+## 9. 待决策评价参数的非最终默认值提案（2026-12-15，一期）
+
+- [x] 9.1 为 TBD-006/007/009/016 提供本地合成研究用的非最终默认参数集：新增 `poc/research/provisional_evaluation_defaults.py`，以 `PROVISIONAL=True` / `IS_FINAL=False` 显式标注；TBD-007 八维权重与 TBD-009 准入/探索阈值复用 `poc/data/synthetic_quality.py` 作为单一事实来源，TBD-006 策略评价门槛（总收益≥0/回撤≤20/交易≥1，可覆盖）与 TBD-016 归一化方法（线性 min-max 截断至 0–100 + 八维加权）为独立可测实现；提供确定性摘要与提案报告节。测试 `tests/unit/test_provisional_evaluation_defaults.py` 17 项通过，PRD 对账 4 项通过；本地全量单测见 DEVELOPMENT_PROGRESS。正式阈值/权重/方法仍待人工决策，状态保持待决策，不构成正式评价口径、资格或验收结论。
+- [x] 9.2 评价配置可配置化（2026-12-15，一期）：`config/evaluation_defaults.json` 提供四项默认参数（后期改配置即可覆盖，缺字段用内建默认、未知字段拒绝）；`EvaluationConfig`/ `load_evaluation_config`/`config_digest` 支持 JSON 加载与确定性摘要；`evaluate_quality`/`evaluate_local_daily` 支持注入权重与阈值；`scripts/run_local_research.py --eval-config`/`--quality` 端到端生效并在报告标注来源与摘要；`tests/unit/test_evaluation_config.py` 15 项、`tests/unit/test_provisional_evaluation_defaults.py` 17 项通过。正式决策仍待人工确认，状态保持待决策。
+
+## 10. 本地研究端到端 runbook（2026-12-15，一期）
+
+- [x] 10.1 本地研究端到端 runbook（2026-12-15，一期口径 A 收尾）：新增 `scripts/run_local_runbook.py` 编排器（预检 → 主研究链全开关 → 协议横向对比 → 失败归档 → 逐步产物核验 → 运行清单报告），支持 `--dry-run`/`--verify-only`/`--out-dir`/`--eval-config`，输出确定性运行清单摘要与边界声明；新增 `docs/LOCAL-RESEARCH-RUNBOOK.md` 从零跑通手册（分步可复制命令、产物清单、故障排查、多 Agent 协作/控制台手工章节）；`tests/unit/test_local_research_runbook.py` 17 项通过，含从空目录端到端跑通与文档/命令对账。PRD 无对应需求编号，trace/audit 状态与统计不变；不构成正式验收或实盘能力。

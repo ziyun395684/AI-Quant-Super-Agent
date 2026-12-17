@@ -26,7 +26,7 @@ def test_mysql_audit_rejects_valid_prefix_without_current_stop_confirmation(
     retained_control_schema,
 ):
     engine = retained_control_schema
-    control = SafetyControl(engine, services=("executor",))
+    control = SafetyControl(engine, services=("executor",), local_fixture=True)
     control.initialize()
     stopped = control.acknowledge_stopped(service_id="executor", fencing_token=0)
     assert stopped.status == "STOPPED"
@@ -48,7 +48,7 @@ def test_mysql_verified_recovery_commits_state_and_both_audit_entries_atomically
     engine = retained_control_schema
     exact_stop = datetime(2026, 1, 2, 3, 4, 5, 750000, tzinfo=UTC)
     monkeypatch.setattr(control_module, "_utc_now", lambda: exact_stop)
-    control = SafetyControl(engine, services=("executor",))
+    control = SafetyControl(engine, services=("executor",), local_fixture=True)
     control.initialize()
     control.acknowledge_stopped(service_id="executor", fencing_token=0)
     principal = Principal("mysql-test-admin", Role.HUMAN_ADMIN, "synthetic")

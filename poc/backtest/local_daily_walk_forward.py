@@ -163,3 +163,47 @@ def run_walk_forward(
 
 def walk_forward_digest(result: WalkForwardResult) -> str:
     return sha256(walk_forward_evidence(result)).hexdigest()
+
+
+def _percent(value: Fraction) -> str:
+    return f"{float(value):.2%} ({value.numerator}/{value.denominator})"
+
+
+def render_walk_forward_markdown(result: WalkForwardResult) -> str:
+    lines = [
+        "## 样本外 Walk-Forward（本地合成夹具）",
+        "",
+        (
+            "在每个训练窗口只用训练段选择阈值，再原样应用到紧接的测试段；测试段互不重叠。"
+            "结果为本地合成机制证据，不是正式 BT-007/BT-008 验收，也不自动判定合格阈值。"
+        ),
+        "",
+        (
+            f"训练 / 测试交易日：{result.train_days} / {result.test_days}；候选阈值（跳）："
+            + "、".join(str(threshold) for threshold in result.thresholds)
+        ),
+        "",
+        "| 训练起 | 训练止 | 测试起 | 测试止 | 选定阈值(跳) | 训练收益 | 测试收益 |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    for fold in result.folds:
+        lines.append(
+            f"| {fold.train_start.date()} | {fold.train_end.date()} | {fold.test_start.date()} | "
+            f"{fold.test_end.date()} | {fold.selected_threshold_ticks} | "
+            f"{_percent(fold.train_return)} | {_percent(fold.test_return)} |"
+        )
+    oos = result.oos_returns
+    mean = sum(oos, Fraction(0)) / len(oos)
+    positive = sum(1 for value in oos if value > 0)
+    lines.extend(
+        [
+            "",
+            (
+                f"- 样本外测试折数：{len(oos)}；平均测试收益：{_percent(mean)}；"
+                f"正收益折数：{positive}/{len(oos)}"
+            ),
+            f"- 样本外证据摘要：`{walk_forward_digest(result)}`",
+            "",
+        ]
+    )
+    return "\n".join(lines)

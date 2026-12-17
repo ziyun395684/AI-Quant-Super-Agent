@@ -23,7 +23,7 @@ def build():
         return {HUMAN.credential_id: HUMAN, AGENT.credential_id: AGENT}.get(token)
 
     authorizer = ServerAuthorizer(authenticate)
-    control = SafetyControl(engine, services=SERVICES)
+    control = SafetyControl(engine, services=SERVICES, local_fixture=True)
     control.initialize()
     approvals = BoundApprovalLedger(
         engine,

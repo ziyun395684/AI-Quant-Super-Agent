@@ -19,7 +19,7 @@ from poc.security.recovery import CheckEvidence, RecoveryCheck, RecoveryEvidence
 
 def build_application(recovery_evidence=None) -> tuple[SafetyControlApplication, SafetyControl]:
     engine = create_engine("sqlite+pysqlite:///:memory:")
-    control = SafetyControl(engine, services=("executor", "scheduler"))
+    control = SafetyControl(engine, services=("executor", "scheduler"), local_fixture=True)
     control.initialize()
     principals = {
         "admin": Principal("human-admin-01", Role.HUMAN_ADMIN, "credential-1"),
@@ -143,8 +143,7 @@ def test_new_stop_in_the_provider_window_invalidates_old_proof():
 @pytest.mark.parametrize("change", ["revoke", "demote", "replace"])
 def test_recovery_rechecks_same_authorized_principal_after_waiting_for_evidence(change):
     control = SafetyControl(
-        create_engine("sqlite+pysqlite:///:memory:"), services=("executor", "scheduler")
-    )
+        create_engine("sqlite+pysqlite:///:memory:"), services=("executor", "scheduler"), local_fixture=True)
     control.initialize()
     current: Principal | None = Principal("synthetic-admin", Role.HUMAN_ADMIN, "current-credential")
 

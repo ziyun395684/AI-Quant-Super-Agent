@@ -193,8 +193,12 @@ class SyntheticExperimentRegister:
             )
 
     def finish(
-        self, attempt_id: str, outcome: AttemptOutcome, *, evidence: bytes | None = None,
-        diagnostic: bytes | None = None
+        self,
+        attempt_id: str,
+        outcome: AttemptOutcome,
+        *,
+        evidence: bytes | None = None,
+        diagnostic: bytes | None = None,
     ) -> None:
         _identifier(attempt_id)
         with closing(self._connect()) as conn, conn:
@@ -213,7 +217,8 @@ class SyntheticExperimentRegister:
             existing = conn.execute(
                 "SELECT o.attempt_id, d.digest FROM synthetic_attempt_outcomes o "
                 "LEFT JOIN synthetic_failure_diagnostics d ON d.attempt_id = o.attempt_id "
-                "WHERE o.attempt_id = ?", (attempt_id,),
+                "WHERE o.attempt_id = ?",
+                (attempt_id,),
             ).fetchone()
             diagnostic_digest = sha256(diagnostic).hexdigest() if diagnostic is not None else None
             if existing is not None and existing[1] != diagnostic_digest:
@@ -292,6 +297,16 @@ class SyntheticExperimentRegister:
             digest,
             (payload,),
         )
+
+    def protocol(self, protocol_id: str) -> FrozenProtocol:
+        _identifier(protocol_id)
+        with closing(self._connect()) as conn:
+            return self._protocol(conn, protocol_id)
+
+    def protocol_ids(self) -> tuple[str, ...]:
+        with closing(self._connect()) as conn:
+            rows = conn.execute("SELECT id FROM synthetic_protocols ORDER BY id").fetchall()
+        return tuple(row[0] for row in rows)
 
     def attempts(self, protocol_id: str) -> tuple[AttemptRecord, ...]:
         _identifier(protocol_id)

@@ -9,6 +9,11 @@ from hashlib import sha256
 
 from poc.assets.synthetic_registry import AssetConflict, AssetRejected, SyntheticAssetRegistry
 from poc.audit.synthetic_review import SyntheticReviewLedger
+from poc.research.synthetic_r_admission import (
+    AdmissionIntegrityError,
+    AdmissionRejected,
+    SyntheticRAdmissionAuthority,
+)
 
 
 class DossierRejected(ValueError):
@@ -26,9 +31,15 @@ class ResearchDossier:
 class SyntheticDossierExporter:
     """Export only provenance digests and lifecycle metadata, never blind raw data."""
 
-    def __init__(self, assets: SyntheticAssetRegistry, reviews: SyntheticReviewLedger) -> None:
+    def __init__(
+        self,
+        assets: SyntheticAssetRegistry,
+        reviews: SyntheticReviewLedger,
+        r_admissions: SyntheticRAdmissionAuthority | None = None,
+    ) -> None:
         self._assets = assets
         self._reviews = reviews
+        self._r_admissions = r_admissions
 
     def verify(self, dossier: ResearchDossier, *, expected_asset_id: str) -> None:
         if type(dossier) is not ResearchDossier or dossier.asset_id != expected_asset_id:
@@ -51,6 +62,22 @@ class SyntheticDossierExporter:
         ).encode("ascii")
         if canonical != dossier.payload:
             raise DossierRejected("dossier payload is not canonical")
+        independent_r = document.get("independent_r")
+        if independent_r is not None:
+            if not isinstance(independent_r, dict):
+                raise DossierRejected("dossier independent R record is invalid")
+            r_evidence = independent_r.get("r_evidence")
+            review = document.get("asset", {}).get("review")
+            if (
+                independent_r.get("finding") != "PASS"
+                or not isinstance(r_evidence, dict)
+                or r_evidence.get("gate") != "R"
+                or r_evidence.get("finding") != "PASS"
+                or not isinstance(review, dict)
+                or r_evidence.get("prerequisites") != review.get("evidence_digest")
+                or independent_r.get("prerequisite_digest") != review.get("evidence_digest")
+            ):
+                raise DossierRejected("dossier independent R evidence is not bound to review")
 
     def verify_replay(self, dossier: ResearchDossier, *, expected_asset_id: str) -> None:
         """Re-derive the dossier from recorded ledgers and require an exact match."""
@@ -88,6 +115,35 @@ class SyntheticDossierExporter:
                 "reason_code": record.reason_code,
                 "hard_failures": list(record.hard_failures),
             }
+        independent_r = None
+        if self._r_admissions is not None:
+            if asset.review_id is None or review is None:
+                raise DossierRejected("passing independent R admission requires a review record")
+            try:
+                admission = self._r_admissions.pass_for_review(asset.review_id)
+            except (AdmissionRejected, AdmissionIntegrityError) as exc:
+                raise DossierRejected(
+                    "independent R admission evidence failed integrity verification"
+                ) from exc
+            if admission is None or admission.r_evidence is None:
+                raise DossierRejected("passing independent R admission is required")
+            evidence = admission.r_evidence
+            independent_r = {
+                "admission_id": admission.admission_id,
+                "finding": admission.finding.value,
+                "reason_code": admission.reason_code,
+                "prerequisite_digest": admission.prerequisite_digest,
+                "admission_digest": sha256(admission.manifest()).hexdigest(),
+                "r_evidence": {
+                    "gate": evidence.gate.value,
+                    "finding": evidence.finding.value,
+                    "version": evidence.version,
+                    "artifact": evidence.artifact,
+                    "observed_at": evidence.observed_at.isoformat(timespec="microseconds"),
+                    "expires_at": evidence.expires_at.isoformat(timespec="microseconds"),
+                    "prerequisites": evidence.prerequisites,
+                },
+            }
         document = {
             "schema_version": 1,
             "exported_at": timestamp.isoformat(timespec="microseconds"),
@@ -111,6 +167,8 @@ class SyntheticDossierExporter:
                 "no_live_trading_permission",
             ],
         }
+        if self._r_admissions is not None:
+            document["independent_r"] = independent_r
         payload = json.dumps(
             document, sort_keys=True, separators=(",", ":"), ensure_ascii=True
         ).encode("ascii")

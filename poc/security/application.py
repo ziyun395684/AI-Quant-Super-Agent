@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from poc.security.authz import Action, AuthorizationDenied, Principal, ServerAuthorizer
 from poc.security.control import (
+    _APPLICATION_AUTHORITY,
     ControlSnapshot,
     InvalidRecovery,
     ModeSnapshot,
@@ -35,7 +36,9 @@ class SafetyControlApplication:
     def request_emergency_stop(self, credential: str | None, *, reason: str) -> ControlSnapshot:
         """Return STOPPING on acceptance, not proof all services have stopped."""
         principal = self._authorizer.require(credential, Action.EMERGENCY_STOP)
-        return self._control.stop(actor=principal.subject_id, reason=reason)
+        return self._control.stop(
+            actor=principal.subject_id, reason=reason, _authority=_APPLICATION_AUTHORITY
+        )
 
     def recover_global_run(
         self, credential: str | None, *, reason: str, confirmed: bool
@@ -53,6 +56,7 @@ class SafetyControlApplication:
                 reason=reason,
                 human_confirmed=confirmed,
                 proof=None,
+                _authority=_APPLICATION_AUTHORITY,
             )
         elif current.status == "STOPPED":
             recovering = self._collect_and_begin(principal, credential, current, reason, confirmed)
@@ -62,13 +66,17 @@ class SafetyControlApplication:
         # Real deployments have each service confirm its own release independently.
         for service_id in self._control.pending_release_services():
             self._control.confirm_released(
-                service_id=service_id, fencing_token=recovering.fencing_token
+                service_id=service_id,
+                fencing_token=recovering.fencing_token,
+                _authority=_APPLICATION_AUTHORITY,
             )
         # Re-check the administrator and grant immediately before promoting to RUNNING.
         current = self._authorizer.require(credential, Action.RECOVER_GLOBAL_RUN)
         if current != principal:
             raise AuthorizationDenied("recovery authorization changed before promotion")
-        return self._control.finalize_recovery(actor=principal.subject_id, reason=reason)
+        return self._control.finalize_recovery(
+            actor=principal.subject_id, reason=reason, _authority=_APPLICATION_AUTHORITY
+        )
 
     def switch_global_mode(
         self,
@@ -89,6 +97,7 @@ class SafetyControlApplication:
             reason=reason,
             human_confirmed=confirmed,
             scope=scope,
+            _authority=_APPLICATION_AUTHORITY,
         )
 
     def _collect_and_begin(
@@ -116,4 +125,5 @@ class SafetyControlApplication:
             reason=reason,
             human_confirmed=confirmed,
             proof=proof,
+            _authority=_APPLICATION_AUTHORITY,
         )

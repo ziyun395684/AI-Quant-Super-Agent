@@ -1,3 +1,33 @@
+## 2026-12-15 一期：SIM-011 模拟盘自动评价报告（本地合成）
+- 范围：`openspec/changes/m09-synthetic-replay-clock` 任务 9.1 + spec Requirement；原始需求 SIM-011。
+- 代码：新增 `poc/replay/local_replay_evaluation.py`（从回放账本汇总成交/费用/净值与估值，复用 TBD-006 非最终门槛，缺回撤为 UNEVALUATED，确定性摘要与 Markdown 报告）；`scripts/run_local_research.py --replay-evaluation`/`--replay-max-drawdown-pct`；`scripts/run_local_runbook.py` 研究链同步；`docs/LOCAL-RESEARCH-RUNBOOK.md` 更新。
+- 测试：`tests/unit/test_local_replay_evaluation.py` 15 项通过；CLI 冒烟（UNEVALUATED/NOT_SATISFIED、回放库缺失与回撤越界退出码 2、runbook 含评价节）；ruff format/check 通过；PRD 对账通过；`openspec validate m09-synthetic-replay-clock --strict` valid。
+- 全量单测：859 passed（844→859，exit 0）。
+- 文档：PRD trace/audit SIM-011 改为「已验证（本地合成）」、统计 30/96/52/2/16 → 31/95/52/2/16；m09 spec/tasks（group 9）、MASTER_TODO_V2、BLOCKERS、DEVELOPER-HANDOFF、AGENTS 同步。
+- 边界：仅本地合成回放账本自动评价与非最终门槛，不是正式 SIM-011 验收、真实账户对账或收益保证；未 commit/push。
+
+## 2026-12-15 一期：本地研究端到端 runbook（口径 A 收尾）
+- 范围：`openspec/changes/m10-synthetic-research-evidence` 任务 10.1 + spec Requirement；MASTER_TODO_V2 M15-01；无对应 PRD 需求编号（trace/audit 状态与统计不变）。
+- 代码：新增 `scripts/run_local_runbook.py` 编排器（预检、三步命令序列、逐步产物核验、`runbook_digest` 确定性摘要、`--dry-run`/`--verify-only`/`--out-dir`/`--eval-config`、边界声明）；新增 `docs/LOCAL-RESEARCH-RUNBOOK.md` 从零跑通手册。
+- 测试：`tests/unit/test_local_research_runbook.py` 17 项通过（从空目录端到端跑通、文档/命令对账、失败传播、摘要稳定与产物敏感）；CLI 冒烟验证 dry-run/执行/verify-only/空目录失败/CSV 缺失/非法配置；ruff format/check 通过；PRD 对账 4 项通过；`openspec validate m10-synthetic-research-evidence --strict` valid。
+- 全量单测：844 passed（827→844，exit 0）。
+- 文档：MASTER_TODO_V2（M15 段落）、BLOCKERS（无新增/解除阻塞）、DEVELOPER-HANDOFF、AGENTS、OpenSpec m10（含修正上批 spec 中被吞掉的 `--eval-config`）同步；PRD trace/audit 无对应编号，保持 30/96/52/2/16。
+- 边界：仅本地合成/本地日线研究链路，不接真实订单/资金/费用，不构成 Mxx-V / AT01–13 正式验收；未 commit/push。
+
+## 2026-12-15 一期：TBD 评价参数可配置化（默认值已写好，后期改配置）
+- 范围：`openspec/changes/m10-synthetic-research-evidence` 任务 9.2 + spec Scenario；原始需求 TBD-006/007/009/016；MASTER_TODO_V2 M05-01/M15。
+- 代码：`config/evaluation_defaults.json` 提供四项默认参数（后期改配置即可）；`poc/research/provisional_evaluation_defaults.py` 新增 `EvaluationConfig`/`load_evaluation_config`/`config_digest`（JSON 加载、缺字段回退默认、未知字段拒绝、范围校验、确定性摘要）；`poc/data/synthetic_quality.py` 的 `evaluate_quality` 与 `poc/data/local_daily.py` 的 `evaluate_local_daily` 支持注入权重/阈值（默认 None 用原常量，向后兼容，`QualityReport.exploratory_threshold` 仅校验不进 manifest 保持 report_id 稳定）；`scripts/run_local_research.py --eval-config`/`--quality` 端到端生效并标注来源。
+- 测试：`tests/unit/test_evaluation_config.py` 15 项 + `tests/unit/test_provisional_evaluation_defaults.py` 17 项 + 数据质量回归 32 项通过；CLI 冒烟验证（默认/自定义/非法配置退出码 2）；PRD 对账 4 项通过；ruff format/check 全通过；`openspec validate m10-synthetic-research-evidence --strict` valid。
+- 全量单测：827 passed（812→827，exit 0）。
+- 文档：trace/audit 四个 TBD 行补「可配置」说明（状态仍待决策、6 列结构保持、统计 30/96/52/2/16 不变）；MASTER_TODO_V2、BLOCKERS（B05 不因此解除）、DEVELOPER-HANDOFF、AGENTS 同步；修正 OpenSpec 任务 9.2 测试项数 12→15。
+- 边界：默认值为本地合成占位，正式阈值/权重/方法仍待人工决策；TBD 状态保持待决策，不构成正式评价口径、资格或验收结论；未 commit/push。
+
+## 2026-12-15 一期：TBD 待决策评价参数非最终默认值提案（本地合成）
+- 范围：`openspec/changes/m10-synthetic-research-evidence` 任务 9.1 + spec Requirement；原始需求 TBD-006/007/009/016；MASTER_TODO_V2 M05-01/M15。
+- 代码：新增 `poc/research/provisional_evaluation_defaults.py`，以 `PROVISIONAL=True` / `IS_FINAL=False` 显式标注非最终、可覆盖、确定性摘要（`provisional_defaults_digest`）；TBD-006 策略评价门槛（总收益≥0 / 回撤≤20 / 完成交易≥1，`evaluate_strategy_metrics`）、TBD-016 线性 min-max 截断归一化（`CompositeNormalization.normalize` + `weighted_composite`）为独立可测实现；TBD-007 八维权重与 TBD-009 准入/探索阈值复用 `poc/data/synthetic_quality.py` 单一来源；提供 `render_provisional_defaults_markdown` 提案报告节。
+- 测试：`tests/unit/test_provisional_evaluation_defaults.py` 17 项通过；PRD 对账 `test_prd_evidence_audit.py` 4 项通过；ruff format/check 全通过（37 项 FURB157/I001 + 4 项 ISC004 自动修复后复查）；`openspec validate m10-synthetic-research-evidence --strict` valid。
+- 文档：trace index 四个 TBD 行在「待决策」状态内补非最终默认提案引用；evidence audit 四行 6 列结构保持、evidence 列仍含「待定」、统计 30/96/52/2/16 不变；MASTER_TODO_V2、BLOCKERS（B05 不因此解除）、DEVELOPER-HANDOFF、AGENTS 同步。
+- 边界：均为本地合成研究占位默认值，正式阈值/权重/方法仍待人工决策；TBD 状态保持待决策，不构成正式评价口径、资格或验收结论；未 commit/push。
 # 开发进度（B2执行检查点）
 
 ## M00 工程接管 — PASS（2026-12-12，Asia/Shanghai）
@@ -861,3 +891,433 @@
 - 供应链：`.tools/openspec` 固定 CLI 2.4.0 + `tar` override 8.1.8，`npm audit --json --prefix .tools\openspec` 0 漏洞（high 0）；`frontend` `npm audit --json --prefix frontend` 0 漏洞；`uv lock --check` 退出 0（Resolved 6 packages）。B09 维持 RESOLVED（本地工具树范围）；B02 正式 SBOM/CVE/许可审查仍 OPEN（M16 1.3e/2.1 开放）。
 - 验证：`pytest tests/unit/test_security_scan_rules.py -q --basetemp %TEMP%\aqs-pytest-secscan -p no:cacheprovider` → 3 passed / 10.54s；全量 `pytest tests/unit -q --basetemp %TEMP%\aqs-pytest-full33 -p no:cacheprovider` → 654 passed / 66.93s（p311）；`.tools/uv/bin/uvx.exe ruff check` 与 `ruff format --check` 通过（新脚本与测试）。
 - 边界：静态扫描与配置核查，不等于 B02/M16 正式供应链验收；不审计宿主/Docker daemon 及 `.secrets/` 内容。
+## 2026-12-14（晚）— MASTER_TODO V2 本地开发基线落地与 M02-A 底层写入口封闭（本地切片）
+- 基线整合：以新增 `MASTER_TODO_V2.md` 作为本地开发管理基线并核对 57 条 M-tasks 与旧 TODO 一致；`AGENTS.md` 更新 V2 四层结构、状态集、关键路径顺序、批末更新与汇报规则、纯本地默认不自动 commit/push；`.github/aqs-queue.json` 标注 `management_baseline=MASTER_TODO_V2.md` 并明确队列为历史非权威计划（`scripts/dev_controller.py validate` 通过：9 tasks / 4 batches）。
+- M02-A 本地切片（原始需求 SAFE-UI-49/50/52、AT11 2.2c；OpenSpec `m02-recovery-evidence` 任务 3.6，3.2 保持开放）：`poc/security/control.py` 默认封闭全部低层写入口（stop/acknowledge_stopped/begin_recovery/confirm_released/finalize_recovery/abort_recovery/recover/recover_with_evidence/set_operation_mode），仅 `SafetyControlApplication` 内部授权标记或显式 `local_fixture=True` 夹具可写；`poc/security/application.py` 成为默认唯一写入边界并传递授权标记；既有单元/MySQL 测试与脚本夹具显式 `local_fixture=True`。新增 `tests/unit/test_m02_control_write_closure.py` 3 项（默认拒绝且状态/审计不变、夹具路径保留、应用接口完成模式切换/停机/恢复）。
+- 安全扫描回归修复：`tests/unit/test_security_scan_rules.py` 自身含一处伪造字面量导致离线扫描失败，改为运行期拼接；`scripts/validate_security_scan.py` 增加 c6fb4c9 历史测试夹具例外（非凭证）。`pytest tests/unit/test_security_scan_rules.py -q --basetemp %TEMP%\aqs-pytest-secscan35 -p no:cacheprovider` → 3 passed / 12.55s。
+- 更新记录：`MASTER_TODO_V2.md`（M02-A 行保留未勾选并注明切片与阻塞）、`BLOCKERS.md`（B07 备注本地边界完成、正式身份仍 OPEN）、`openspec/changes/m02-recovery-evidence/tasks.md` 3.6、`AGENTS.md`。未执行 git commit/push（按 V2 用户默认要求）。
+- 验证：`pytest tests/unit -q --basetemp %TEMP%\aqs-pytest-full35 -p no:cacheprovider` → 657 passed / 91.15s；受影响回归 `pytest tests/unit/test_m02_control_write_closure.py tests/unit/test_safety_control.py tests/unit/test_safety_control_authz.py tests/unit/test_m02_phased_recovery.py tests/unit/test_m02_operation_mode.py -q` → 49 passed / 2.86s；`.tools\uv\bin\uvx.exe ruff check` 与 `ruff format --check`（变更文件）通过；`.tools\openspec\node_modules\.bin\openspec.cmd validate --all --strict` → 27 passed / 0 failed。
+- 边界：本地合成/夹具机制证明，不替代 M02-A 正式验收；受保护身份、正式独立证据源与受保护部署仍受 B07 等阻塞；本批未提交，工作区含未提交改动。
+
+## 2026-12-14 — M05 合成批次八维质量评价与硬性否决隔离（本地 G-A 切片）
+- `poc/data/synthetic_quality.py`：新增 `evaluate_quality(bars, context, batch_id=..., report_version=1)`，按完整性 20/准确性 20/一致性 15/时间准确性 15/时效性 10/唯一性 5/可追溯性 10/规则合规性 5 计算百分制加权分与 95/85 两档处置（ADMISSION_CANDIDATE/EXPLORATORY_ONLY/QUARANTINED，`formal_use_allowed` 恒为 False）；未来泄漏、未授权来源、摘要不符及声明重大缺陷独立否决并隔离；缺失交易日不填充、修复仅接受同批次更高报告版本且旧报告不可变（`SyntheticQualityStore` 内容寻址保存报告与隔离记录）。
+- 原始需求：DATA-01–09 质量维度/质量报告相关（模块设计 `docs/modules/data.md` 八维评价与清洗隔离），OpenSpec `m05-synthetic-pit-snapshots` 任务 1.3、spec 新增 Requirement「合成批次八维质量评价与硬性否决隔离」+4 Scenarios；任务 2.1（正式授权与正式准入，B05）保持 OPEN。
+- 测试：`tests/unit/test_m05_synthetic_quality.py` 7 项通过（0.26s，p311）；全量 `pytest tests/unit -q --basetemp %TEMP%\aqs-pytest-full36 -p no:cacheprovider` → 664 passed / 86.78s（p311）；ruff check/format 通过（变更文件）；OpenSpec `validate --all --strict` 27 passed。
+- 边界：合成快照与调用方声明的质量上下文，只证明本地质量评分、否决、隔离与版本化重评机制；不接真实授权数据、可信源注册、历史成分/退市、真实期货合约映射，不替代 M05 正式 G-A/G-B 验收；本批未 commit/push。
+
+## 2026-12-14 — 本地腾讯日线质量适配（M05 本地切片，用户确认数据源）
+- 用户确认 `D:\操盘\_bt\data` 日线来自腾讯证券，本地开发先用该数据、整系统完成后再按需补充数据源；据此更新 `docs/DATA-SOURCES.md` 与 `BLOCKERS.md` B05 说明（本地开发不再因数据源缺失阻塞，正式授权/再分发与多源补充仍待后续，2.1 保持 OPEN）。
+- `poc/data/local_daily.py` 新增 `evaluate_local_daily`：读取本地腾讯日线 CSV，按每根日线收盘可用性冻结为 PIT 快照并调用 `evaluate_quality`，来源 `TENCENT_DAILY_CSV`、血缘为文件 sha256、`formal_use_allowed` 恒为否；缺省按各日线收盘计摄取时点，缺失交易日不填充，来源未授权硬性否决隔离。
+- 测试 `tests/unit/test_m05_local_daily_ingestion.py` 新增 3 项（真实 `600000.csv` 本地质量冒烟、缺失交易日完整性降至 60、未授权来源隔离），共 8 项通过（0.58s，p311）；全量 `pytest tests/unit -q --basetemp %TEMP%\aqs-pytest-full37 -p no:cacheprovider` → 667 passed / 80.87s（p311）；ruff check/format 通过（变更文件）；OpenSpec `validate --all --strict` 27 passed；OpenSpec `m05-synthetic-pit-snapshots` 任务 1.4 + spec 新增 Requirement「本地腾讯日线导出适配与质量报告」。边界：本地真实行情输入与质量报告，不替代正式数据授权、D1–D7 或 2.1 正式验收；本批未 commit/push。
+### 一期范围决定：受保护身份不作为一期约束（2026-12-14）
+- 用户明确「一期不用这样，当前并不进行实盘自动化交易，可以不考虑身份问题」。范围：一期不进行实盘自动化交易、不开放真实订单/资金/对外生产 API，因此不实现受保护身份源、凭证生命周期、MFA/强认证与受保护部署身份接线。
+- 更新 `BLOCKERS.md` B07 为 DEFERRED（一期范围外，用户 2026-12-14 决定），`MASTER_TODO_V2.md` 对应优先级/阻塞规则/M02-A 备注同步；依赖真实身份源的正式验收保持 NOT_RUN/PARTIAL 不冒充通过，本地合成/模拟开发不再因身份阻塞。若后续进入实盘自动化、真实订单/资金、生产部署或对外 API，须重新激活 B07 并补齐身份方案。本批为文档/范围记录，未改代码、未运行测试、未 commit/push。
+
+## 2026-12-14 — 本地独立 R 准入权威（M10 局部 G-A 切片）
+- `poc/research/synthetic_r_admission.py`：新增 `SyntheticRAdmissionAuthority` 与 `RAdmissionRecord`，基于 `SyntheticReviewLedger` 的复核记录执行独立 R 准入：仅当复核为 PASS、`evidence_digest` 精确等于当前 G1–G6/G7-A 前置摘要、复核时间不早于最新前置证据且不晚于准入时点、全部前置证据 PASS 且当前有效时，生成绑定复核清单摘要与前置摘要的 R `GateEvidence`；其余否决、缺证、失败、过期、版本不符、非 PASS/缺失/错绑/未来复核均追加记录 FAIL 零合格拒绝及规范原因码，不生成 R 证据。
+- 准入记录使用 SQLite 追加式哈希链（`synthetic_r_admissions` / `synthetic_r_admission_chain`），支持幂等重复提交、冲突拒绝、`get` 与 `verify` 完整性校验；索引或链篡改抛出 `AdmissionIntegrityError`；不验证真实复核人身份，不授予正式资格。
+- 测试 `tests/unit/test_m10_independent_r_admission.py` 16 项通过（1.44s，p311）；全量 `pytest tests/unit -q --basetemp %TEMP%\aqs-pytest-full40 -p no:cacheprovider` → 683 passed / 87.58s（p311）；ruff check/format
+
+## 2026-12-14 — 独立 R 证据接入本地研究交付与档案（M10/M15 局部切片）
+- `poc/research/synthetic_r_admission.py`：新增 `SyntheticRAdmissionAuthority.pass_for_review(review_id)`，校验哈希链后按复核 ID 查找 PASS 准入记录（多条冲突拒绝）。
+- `poc/assets/synthetic_research_delivery.py`：`SyntheticResearchDelivery` 支持注入 R 准入权威；复核 PASS 后使用同一冻结 G1–G6/G7-A 证据调用准入，记录以 `RADM-` 前缀确定性生成，失败抛出 `DeliveryRejected`；`ResearchDelivery` 返回 `r_evidence`。
+- `poc/assets/synthetic_dossier.py`：`SyntheticDossierExporter` 支持注入 R 准入权威；导出 PASS 资产时要求存在对应 PASS 准入记录并写入 `independent_r`（含 R 证据、准入摘要与前置摘要绑定）；消费者校验新增 R 门、PASS、前置摘要与复核 `evidence_digest` 一致性检查，篡改或不匹配抛 `DossierRejected`；未配置 R 权威时保持原档案载荷兼容。
+- 测试 `tests/unit/test_m15_synthetic_research_delivery.py` 新增 2 项（共 7 项；连同 `test_m10_independent_r_admission.py` 16 项，定向 23 项通过 3.17s）；全量 `pytest tests/unit -q --basetemp %TEMP%\aqs-pytest-full41 -p no:cacheprovider` → 685 passed / 90.53s（p311）；4 个变更文件 ruff check/format 通过；本批未 commit/push。
+- 原始需求：D03/D10、AT07（M10-02 独立 R 准入/证据包导出，M15 交付链路绑定）；OpenSpec `m10-synthetic-research-evidence` 任务 8.2、spec 新增「交付与档案绑定独立 R 证据」Requirement+2 Scenarios。
+- 边界：本地合成机制，不验证真实复核人身份、不授予正式研究级资格；正式独立审计部署与正式验收仍开放。
+
+## 2026-12-14 — 一期/二期范围调整（用户决定）
+- 用户明确：一期先按个人使用来做，完整版放二期；一期要求能进行开发和多 Agent 交流协作；治理相关的企业级要求都放二期。
+- 文档修改：`AGENTS.md` 新增「一期 / 二期范围」并重写关键路径收敛（一期优先多 Agent 交流协作与个人量化研究主线）；`MASTER_TODO_V2.md` 顶部新增范围与一期调度顺序，企业级治理项统一标记 `DEFERRED（二期）`；`BLOCKERS.md` 顶部新增范围说明，B02/B10 标为 `DEFERRED（二期范围）`，B05 标注正式授权/再分发部分为二期，M02 延后验收索引统一移至二期；`docs/DEVELOPER-HANDOFF.md` 顶部新增一期/二期范围决定。
+- 一期重点从“治理与正式验收机制”转向：多 Agent 交流协作（M04/M14/M12/M13）与个人量化研究可用能力（M05→M06→M07→M09→M11→M15 报告/导出），以及本地工具链与模型接入（预算 0，不自动付费）。
+- 仅文档变更，未运行测试；按 V2 规则未 commit/push。 通过（新增/变更文件）；OpenSpec `m10-synthetic-research-evidence` 新增 spec Requirement「本地合成独立 R 准入记录」与任务 8.1；`MASTER_TODO_V2.md` M10 局部已记录，正式任务 2.1/2.2 保持 OPEN。边界：本地合成机制切片，不替代正式独立审计部署、可信证据来源与正式研究级资格；本批未 commit/push。
+
+## 2026-12-15 — M14 唯一公共群聊本地核心（一期）
+
+- 新增 `poc/chat/public_chat.py`：单房间 `QUANT-PUBLIC` 公共群聊核心（SQLAlchemy Core + SQLite），种子十名 Agent 与 SYSTEM；宿主解析 `Sender`（agent/human/system），成员加入/校验；消息按房间序号持久化，支持 text 与十一类结构化卡片（最小字段校验，text 禁止带卡片）、对象引用（`(object_type, object_id, strategy_version)` 去重）、@指定与 @所有 提及解析（`@A00`–`@A09`/`@all`/`@所有`，未知目标拒绝，发送者不自发）、定向分发与确认、研究议题与消息计数/状态、已读状态与未读、按关键词/发送者/被提及/项目/策略版本/实验/消息类型/议题/执行状态/重要程度/时间窗口组合检索；写消息与提及/引用/卡片/分发/Outbox 事件同事务，事件 `chat.message.posted`（聚合 `chat-room:QUANT-PUBLIC`，版本单调）。
+- 测试 `tests/unit/test_m14_public_chat.py` 8 项通过（2.91s，p311）；全量 `pytest tests/unit -q --basetemp %TEMP%\aqs-pytest-full43 -p no:cacheprovider` → 693 passed / 97.47s / exit 0；ruff check/format 通过（修 RUF022 `__all__` 排序）；OpenSpec `m14-public-chat-core` 严格校验通过（任务 1.1 勾选，1.2/1.3 开放）。
+- 文档：`docs/PRD-REQUIREMENT-TRACE-INDEX.md` CHAT-001/002/003/011 → 已验证（本地合成），CHAT-012 → 部分（本地合成），并同步 `docs/PRD-REQUIREMENT-EVIDENCE-AUDIT.md` 对应行；`MASTER_TODO_V2.md` M14-01 增本地 G-A 行；`AGENTS.md` 当前接管入口（一期）同步。
+- 边界：本地 SQLite 机制，不调用模型、不执行工具、不授予权限、不涉及真实身份源/真实部署/真实订单；发送者身份由宿主解析传入，前端窗口、WS 事件网关、权限过滤与真实后台任务联验见任务 1.2/1.3（二期受保护身份与正式验收仍 DEFERRED）。
+- 本批未 commit/push（按 MASTER_TODO_V2 纯本地开发规则）。
+
+## 2026-12-15 — M14 本地 Chat Service 与 WS 事件网关（一期）
+
+- 新增 `poc/chat/public_chat_service.py`：`create_app(database, *, human_id="HUMAN-LOCAL", human_name="本地用户", poll_seconds=0.25)` 包装 `PublicChat`，提供 `GET /api/chat/room|members|messages|topics|topics/{id}|search|unread`、`POST /api/chat/messages|read-state`；`ChatRejected` 统一转 400；发送者由服务端固定为本地人类成员 `HUMAN-LOCAL`，请求模型 `extra="forbid"` 拒绝自报 `sender_id`；`/ws/events` 建立时发送 `chat.room.ready`（当前聚合游标），随后按 `aggregate_version` 从 `aqs_outbox_events` 增量推送 `chat.message.posted`，重连不重放历史。
+- 新增 `scripts/run_chat_service.py`：本机回环地址启动网关（默认 `artifacts/public-chat.sqlite3`，127.0.0.1:8765），启动前将仓库根加入 `sys.path`。
+- 测试 `tests/unit/test_m14_public_chat_service.py` 6 项通过（5.00s，p311）；连同 `tests/unit/test_m14_public_chat.py` 定向 14 项通过（7.91s）；全量 `pytest tests/unit -q --basetemp %TEMP%\aqs-pytest-full44 -p no:cacheprovider` → 699 passed / 97.11s / exit 0；ruff check/format 通过。
+- 依赖说明：网关使用 p311 已安装的 FastAPI 0.163.2（MIT）、uvicorn 0.54.0（BSD-3-Clause）、websockets 17.4（BSD-3-Clause）与 starlette 1.10.0（BSD-3-Clause），未新装包、未改共享 p311；因离线未更新 `pyproject.toml`/`uv.lock`，在远端环境同步前补声明并锁定上述版本与许可。
+- 文档：`openspec/changes/m14-public-chat-core/` 新增任务 1.4（已勾选）+ spec Requirement「本地 Chat Service 与 WS 事件网关」（2 Scenario）+ design/proposal 补充；`MASTER_TODO_V2.md` M14-01 增本地 G-A 行；`docs/DEVELOPER-HANDOFF.md` 与 `AGENTS.md` 当前接管入口（一期）同步。
+- 边界：本地机制与合成测试，不调用模型、不执行真实命令、不授予权限、不涉及真实身份源/真实部署/真实订单；前端群聊窗口、权限过滤、重连去重与命令执行回执仍属任务 1.2。
+- 本批未 commit/push（按 MASTER_TODO_V2 纯本地开发规则）。
+
+## 2026-12-15 — M14 前端公共群聊窗口与 M04 结论入群（一期）
+
+- 后端分页与单条读取：`poc/chat/public_chat.py` 新增 `message(message_id)` 与 `messages(latest=True)`/`before_sequence` 分页（互斥校验），`poc/chat/public_chat_service.py` 透传参数。`poc/scheduler/discussion_chat.py` 的 `publish_conclusion` 把闭合讨论由总指挥发布为 task_card（discussion/task 引用、@ 参与者、按引用幂等；无任务草稿发文本+discussion 引用）。
+- 前端：`frontend/src/chat.ts`、`useChat.ts`、`ChatPanel.tsx` 悬浮公共群聊（跨中心保持打开与草稿、最新页/加载更早、WS 事件按序号补拉去重、卡片字段展示、只提交正文由服务端定身份）；`main.tsx`、`style.css` 接入；`frontend/test/fixture-server.mjs` 扩展合成聊天 HTTP/WS 夹具，`frontend/test/chat.spec.ts` 4 项。
+- 测试 `tests/unit/test_m04_discussion_chat.py` 5 项与 `tests/unit/test_m14_public_chat_service.py` 分页断言通过；全量 `pytest tests/unit -q --basetemp %TEMP%\aqs-pytest-full45 -p no:cacheprovider` → 703 passed / 95.97s / exit 0；`npm run build` 通过（dist `index-_ovgONlp.js`），`npx playwright test` 20 passed（45.8s）；ruff format/check 通过。
+- 文档：`openspec/changes/m14-public-chat-core/` 新增任务 1.5（已勾选）+ spec Requirement「前端公共群聊窗口与增量同步」（3 Scenario），1.2 缩窄为权限过滤/命令执行回执/盲测不可见；`m04-task-state-machine` 新增任务 10.1（已勾选）；`MASTER_TODO_V2.md`、`docs/DEVELOPER-HANDOFF.md`、`AGENTS.md` 同步。
+- 边界：本地合成机制与浏览器 E2E（合成夹具），不调用模型、不执行真实命令、不授予权限；前端检索/FTS、命令执行回执与真实任务联验仍开放。
+- 本批未 commit/push（按 MASTER_TODO_V2 纯本地开发规则）。
+
+## 2026-12-15 — M14 聊天管理指令到类型化任务操作（一期）
+
+- 新增 `poc/chat/command_gateway.py`：`parse_commands` 确定性解析 `创建任务/调整任务/暂停任务/查询任务`（支持 `P0–P6` 与中文优先级名，`；`/`;`/换行分隔复合指令先全量解析，任一失败整体拒绝且不执行）；`LocalChatCommandGateway.handle` 只接受宿主验证的人类消息，逐操作调用范围回调并在本地 M04 任务日志执行创建/调优先级/暂停/查询，回写 `SYSTEM` 的 `control_card`（命令 ID、操作 ID、风险 `CMD-L0/L1`、任务与来源消息引用、执行状态）；`所有/全部任务` 批量指令返回 `pending` 待人工确认且不改动任务。
+- `poc/chat/public_chat_service.py`：`create_app(..., tasks_database=...)` 可选接入本地任务日志，人类文本消息提交后自动执行管理指令并回写卡片；未配置时行为不变。
+- 测试 `tests/unit/test_m14_chat_commands.py` 7 项通过（6.72s，p311）；全量 `pytest tests/unit -q --basetemp %TEMP%\aqs-pytest-full46 -p no:cacheprovider` → 710 passed / 105.55s / exit 0；ruff format/check 通过。
+- 文档：`openspec/changes/m14-public-chat-core/` 新增任务 1.6（已勾选），1.3 缩窄为审批与真实执行回执联验保留开放；spec 新增 Requirement「聊天管理指令到类型化任务操作」+2 Scenario；`docs/PRD-REQUIREMENT-TRACE-INDEX.md` 与 `docs/PRD-REQUIREMENT-EVIDENCE-AUDIT.md` 的 CHAT-006 更新为部分（本地合成）；`MASTER_TODO_V2.md`、`docs/DEVELOPER-HANDOFF.md`、`AGENTS.md` 同步。
+- 边界：确定性规则解析（非模型自由语义）、本地任务日志合成执行；审批绑定、真实后台执行回执与盲测权限过滤仍开放（任务 1.2/1.3）。
+- 本批未 commit/push（按 MASTER_TODO_V2 纯本地开发规则）。
+
+## 2026-12-15 — M12 本地只读总览网关（一期）
+
+- 新增 `poc/dashboard/overview_service.py`：`create_app(database, poll_seconds, chat_database, tasks_database, dist)`；`GET /api/v1/dashboard/overview` 直接从本地研究 SQLite 返回 `revision`（协议+尝试+结果+Outbox 事件数之和，仅追加单调）与 `researchProjects`（冻结协议数）、`activeExperiments`（未完成尝试数）；数据库缺失返回全零且不创建文件；`WS /api/v1/dashboard/events` 在修订号变化时推送 `{"type":"overview.invalidated","revision":N}`，断开即停止。
+- `scripts/run_dashboard_service.py` 默认 loopback 127.0.0.1:8766，可同源挂载聊天 API（`--chat-database`，可选 `--tasks-database`）与构建后的前端静态文件（`--dist`，默认 `frontend/dist`）。
+- 测试 `tests/unit/test_m12_dashboard_service.py` 4 项通过（5.48s）：真实计数/空结果与不创建文件、尝试结束后修订号推进、WS 推送新修订号、同源聊天 API + 静态页。
+- 文档：`openspec/changes/m12-readonly-console/` 任务 1.6 勾选、2.1 缩窄保留；spec 新增 Requirement「本地研究总览网关」+3 Scenario；`MASTER_TODO_V2.md` M12-01 局部 G-A；`docs/PRD-REQUIREMENT-TRACE-INDEX.md` UI-01 部分（本地合成）；`docs/DEVELOPER-HANDOFF.md` 与 `AGENTS.md` 同步。
+- 边界：仅本地 loopback、无鉴权（一期范围）；其余中心页面仍为导航壳，未接真实 API。
+- 本批未 commit/push。
+
+## 2026-12-15 — 本地研究复盘报告与 CLI（一期）
+
+- 代码：`poc/research/synthetic_experiment_register.py` 增加只读 `protocol()` 查询；新增 `poc/research/local_research_report.py`（`render_local_research_report`）只读取登记库冻结协议、尝试终态与摘要校验后的结果证据，输出确定性 Markdown（协议引用、尝试列表；完成尝试含数据版本、配置、节点数、期间、手续费、总收益率、最大回撤、期末现金/持仓/权益与交易事件表；失败尝试含原因及诊断摘要；未结束尝试不补指标），未知协议、损坏或不支持证据拒绝生成。新增 `scripts/run_local_research.py` 从本地腾讯日线 CSV 运行登记实验并写出报告（默认 `artifacts/reports/<protocol_id>.md`）。
+- 测试：`tests/unit/test_local_research_report.py` 5 passed（p311）；全量 `pytest tests/unit -q --basetemp %TEMP%\aqs-pytest-full50 -p no:cacheprovider`（p311）→ 719 passed / 103.63s / exit 0；ruff format/check 通过；`openspec validate m15-synthetic-research-handoff --strict` valid；PRD 证据审计 4 passed。
+- 边界：本地个人使用复盘报告，合成夹具与本地 CSV，不构成正式资格、完整稳健性与压力测试报告或 M15-V；自动触发与完整交付报告未实现。
+
+## 2026-12-15 — 本地稳健性与费用压力重跑切片（一期）
+
+- 代码：新增 `poc/backtest/local_daily_robustness.py`（`run_local_robustness` 在固定收盘夹具上重跑基准/阈值减半/阈值加倍/费用 ×2/费用 ×5 场景；`robustness_evidence`/`robustness_digest` 确定性证据；`render_local_robustness_markdown` 输出声明本地边界的 Markdown 表；非法网格拒绝，历史不足沿用夹具拒绝）。`scripts/run_local_research.py` 新增 `--robustness`，把稳健性节追加到复盘报告并打印稳健性摘要。
+- 测试：`tests/unit/test_local_robustness.py` 5 项、`tests/unit/test_local_research_report.py` 5 项、PRD 证据审计 4 项均通过；全量 `pytest tests/unit -q --basetemp %TEMP%\aqs-pytest-full52 -p no:cacheprovider`（p311）→ 724 passed / 112.26s / exit 0；ruff format/check 通过；`openspec validate m07-synthetic-pit-accounting --strict` valid。
+- 文档：`openspec/changes/m07-synthetic-pit-accounting/` 新增 Requirement 与任务 3.11；`docs/PRD-REQUIREMENT-TRACE-INDEX.md` 与 `docs/PRD-REQUIREMENT-EVIDENCE-AUDIT.md` 的 DEL-006 更新为部分（本地合成）；`MASTER_TODO_V2.md` M07-03 局部 G-A 备注；`docs/DEVELOPER-HANDOFF.md` 与 `AGENTS.md` 同步。
+- 边界：本地合成机制证据，不是正式 DEL-006 稳健性/压力验收，不自动判定合格阈值；本批未 commit/push。
+
+## 2026-12-15 M14 批量管理指令人工确认与执行回执（本地切片）
+- 范围：`openspec/changes/m14-public-chat-core` 任务 1.7（任务 1.3 缩窄保留开放）；原始需求 CHAT-006 / CHAT-009 / CHAT-012 本地合成部分；MASTER_TODO_V2 M14-01。
+- 实现：`poc/chat/command_gateway.py` 新增 `chat_pending_commands` 持久化、批量指令解析（暂停/查询/调整 `所有/全部任务`）、`确认命令/取消命令` 处理、按范围回调过滤并逐任务展开操作、逐操作 `control_card` 回执与失败/已取消卡片；`poc/scheduler/task_journal.py` 新增 `list_tasks`。
+- 测试：`tests/unit/test_m14_chat_commands.py` 10 passed（3.63s）；全量 `pytest tests/unit -q --basetemp %TEMP%\aqs-pytest-full53 -p no:cacheprovider` → 727 passed（63.82s，exit 0）；`ruff format/check` 通过；`openspec validate m14-public-chat-core --strict` 通过；`tests/unit/test_prd_evidence_audit.py` 4 passed。
+- 未 commit/push（按 V2 本地开发规则）。
+
+## 2026-12-15 M13 工作台中心本地只读接入（一期本地切片）
+- 范围：`openspec/changes/m12-readonly-console` 任务 1.7；原始需求 UI-05 本地合成部分；MASTER_TODO_V2 M12-01/M13-01。
+- 实现：`poc/dashboard/overview_service.py` 新增只读 `/api/v1/dashboard/research`（冻结协议、尝试、开始时间与结果；缺失库返回空且不创建文件）；前端新增 `frontend/src/useResearch.ts`、`contract.ts` 的 `parseResearchSnapshot`、`main.tsx` 研究工作台页（加载/空/不可用/无权/就绪状态与重新读取）。
+- 测试：`tests/unit/test_m12_dashboard_service.py` 5 passed（2.61s）；`frontend/test/research.spec.ts` 2 项 + 既有 console/chat 2 项共 Playwright 22 passed（29.1s）；`npm run build` 通过（tsc + vite）；`ruff format/check` 通过；`openspec validate m12-readonly-console --strict` 通过。
+- 未 commit/push（按 V2 本地开发规则）。
+
+## 2026-12-15 M13 记忆与进化中心本地只读接入（一期本地切片）
+- 范围：`openspec/changes/m12-readonly-console` 任务 1.8；原始需求 UI-11 本地合成部分；MASTER_TODO_V2 M12-01/M13-01。
+- 实现：`poc/dashboard/overview_service.py` 新增只读 `/api/v1/dashboard/memory`（复用 `SyntheticMemoryStore.list_visible`，本地人类 actor 仅见已验证共享记忆；缺失库返回空且不创建文件）；前端新增 `frontend/src/useMemory.ts`、`contract.ts` 的 `parseMemorySnapshot`、`main.tsx` 记忆与进化页。
+- 测试：`tests/unit/test_m12_dashboard_service.py` 6 passed（2.51s）；Playwright 24 passed（32.2s，`memory.spec.ts` 2 项 + 既有 22 项）；`npm run build` 通过；`ruff format/check` 通过；`openspec validate m12-readonly-console --strict` 通过。
+- 未 commit/push（按 V2 本地开发规则）。
+
+## 2026-12-15 M13 数据中心本地只读接入（一期本地切片）
+- 范围：`openspec/changes/m12-readonly-console` 任务 1.9；原始需求 UI-10 本地合成部分；MASTER_TODO_V2 M12-01/M13-01。
+- 实现：`poc/dashboard/overview_service.py` 新增只读 `/api/v1/dashboard/data`（读取 `synthetic_snapshots`，校验 SHA-256 内容 ID 与清单格式；缺失库返回空且不建文件，损坏返回 503）；前端新增 `frontend/src/useData.ts`、`contract.ts` 的 `parseDataSnapshot`、`main.tsx` 数据中心页。
+- 测试：`tests/unit/test_m12_dashboard_service.py` 7 passed（2.86s）；Playwright 26 passed（32.1s，`data.spec.ts` 2 项 + 既有 24 项）；`npm run build` 通过；`ruff format/check` 通过；`openspec validate m12-readonly-console --strict` 通过。
+- 未 commit/push（按 V2 本地开发规则）。
+
+## 2026-12-15 M13 策略资产中心本地只读接入（一期本地切片）
+- 范围：`openspec/changes/m12-readonly-console` 任务 1.10；原始需求 UI-09 本地合成部分；MASTER_TODO_V2 M12-01/M13-01。
+- 实现：`poc/dashboard/overview_service.py` 新增只读 `/api/v1/dashboard/assets`（读取 `synthetic_assets` 当前状态、候选/代码摘要、复核 ID、更新时间；缺失库空且不建文件）；前端新增 `frontend/src/useAssets.ts`、`contract.ts` 的 `parseAssetSnapshot`、`main.tsx` 策略资产页。
+- 测试：`tests/unit/test_m12_dashboard_service.py` 8 passed（2.49s）；Playwright 28 passed（33.4s，`assets.spec.ts` 2 项 + 既有 26 项）；`npm run build` 通过；`ruff format/check` 通过；`openspec validate m12-readonly-console --strict` 通过。
+- 未 commit/push（按 V2 本地开发规则）。
+
+## 2026-12-15 一期：M13 独立审计中心本地只读接入（本地合成）
+- 范围：`openspec/changes/m12-readonly-console` 任务 1.11；原始需求 UI-07 本地合成部分；MASTER_TODO_V2 M12-01/M13-01。
+- 实现：`poc/dashboard/overview_service.py` 新增只读 `/api/v1/dashboard/audit`（读取 `synthetic_reviews`/`synthetic_review_chain`，按链顺序校验 `previous_hash` 与 `sha256(previous + manifest)`，链损坏或清单无效返回 503；缺失库/缺失表返回空且不建文件）；前端新增 `frontend/src/useAudit.ts`、`contract.ts` 的 `parseAuditSnapshot`、`main.tsx` 独立审计页（结论中文标签、硬失败列表、加载/空/不可用/无权/就绪并重新读取）。
+- 测试：`tests/unit/test_m12_dashboard_service.py` 9 passed（2.61s）；Playwright 30 passed（34.5s，`audit.spec.ts` 2 项 + 既有 28 项）；`npm run build` 通过；`ruff format/check` 通过；`openspec validate m12-readonly-console --strict` 通过；全量本地单测 732 passed（68.89s）。
+- 未 commit/push（按 V2 本地开发规则）。
+
+## 2026-12-15 一期：M13 历史回放中心本地只读接入（本地合成）
+- 范围：`openspec/changes/m12-readonly-console` 任务 1.12；原始需求 UI-08 本地合成部分；MASTER_TODO_V2 M12-01/M13-01。
+- 实现：`poc/dashboard/overview_service.py` 新增只读 `/api/v1/dashboard/replay`（读取 `synthetic_accounts` 与 `synthetic_ledger_entries`，校验金额 Decimal 可解析、方向为 BUY/SELL、数量为整数；非法行返回 503；缺失库/表返回空且不建文件）；前端新增 `frontend/src/useReplay.ts`、`contract.ts` 的 `parseReplaySnapshot`、`main.tsx` 历史回放页（账户现金/盈亏汇总、买入/卖出成交明细、加载/空/不可用/无权/就绪并重新读取）。
+- 测试：`tests/unit/test_m12_dashboard_service.py` 10 passed（2.57s）；Playwright 32 passed（34.5s，`replay.spec.ts` 2 项 + 既有 30 项）；`npm run build` 通过；`ruff format/check` 通过；`openspec validate m12-readonly-console --strict` 通过。
+- 未 commit/push（按 V2 本地开发规则）。
+
+## 2026-12-15 一期：M13 资源与预算中心本地只读接入（本地合成）
+- 范围：`openspec/changes/m12-readonly-console` 任务 1.13；原始需求 UI-12 本地合成部分；MASTER_TODO_V2 M12-01/M13-01。
+- 实现：`poc/dashboard/overview_service.py` 新增只读 `/api/v1/dashboard/resources`（读取 `aqs_budget_accounts` 四级预算账户与 `aqs_budget_circuits` 熔断记录，校验层级/范围/金额/版本；非法行返回 503；缺失库/表返回空且不建文件）；前端新增 `frontend/src/useResources.ts`、`contract.ts` 的 `parseResourcesSnapshot`、`main.tsx` 资源与预算页（以元展示限额/已用/预留、熔断告警、加载/空/不可用/无权/就绪并重新读取）。
+- 测试：`tests/unit/test_m12_dashboard_service.py` 11 passed（2.74s）；Playwright 34 passed（37.8s）；`npm run build` 通过；`ruff format/check` 通过；`openspec validate m12-readonly-console --strict` 通过。
+- 未 commit/push（按 V2 本地开发规则）。
+
+## 2026-12-15 一期：M13 独立安全中心本地只读接入（本地合成）
+- 范围：`openspec/changes/m12-readonly-console` 任务 1.14；原始需求 UI-14 本地合成部分；MASTER_TODO_V2 M12-01/M13-01。
+- 实现：`poc/dashboard/overview_service.py` 新增只读 `/api/v1/dashboard/safety`（读取 `safety_control_state`、`safety_operation_mode` 与最近 50 条 `safety_control_audit`，校验枚举/令牌/修订/文本；非法行返回 503；缺失库/表返回空且不建文件）；前端新增 `frontend/src/useSafety.ts`、`contract.ts` 的 `parseSafetySnapshot`、`main.tsx` 独立安全页（控制状态、运行模式、审计记录、未初始化/不可用/无权/就绪并重新读取）。
+- 测试：`tests/unit/test_m12_dashboard_service.py` 12 passed（2.96s）；Playwright 36 passed（36.0s）；`npm run build` 通过；`ruff format/check` 通过；`openspec validate m12-readonly-console --strict` 通过。
+- 未 commit/push（按 V2 本地开发规则）。
+
+## 2026-12-15 一期：M13 回测评价中心本地只读接入（本地合成）
+- 范围：`openspec/changes/m12-readonly-console` 任务 1.15；原始需求 UI-06 本地合成部分；MASTER_TODO_V2 M12-01/M13-01。
+- 实现：`poc/dashboard/overview_service.py` 新增只读 `/api/v1/dashboard/evaluation`（校验结果证据摘要与字节一致、解析指标并按总收益率降序排名；缺失库/表返回空且不建文件，非法/损坏证据返回 503）；前端新增 `frontend/src/useEvaluation.ts`、`contract.ts` 的 `parseEvaluationSnapshot`、`main.tsx` 回测评价页。
+- 测试：`tests/unit/test_m12_dashboard_service.py` 13 passed（3.03s）；Playwright 38 passed（38.5s）；`npm run build` 通过；`ruff format/check` 通过；`openspec validate m12-readonly-console --strict` 通过。
+- 未 commit/push（按 V2 本地开发规则）。
+
+## 2026-12-15 一期：M07 walk-forward CLI 与复盘报告节（本地合成）
+- 范围：`openspec/changes/m07-synthetic-pit-accounting` 任务 3.12；原始需求 BT-007/BT-008 本地合成部分；MASTER_TODO_V2 M07-03。
+- 实现：`poc/backtest/local_daily_walk_forward.py` 新增 `render_walk_forward_markdown`；`scripts/run_local_research.py` 新增 `--walk-forward/--train-days/--test-days/--thresholds`，报告追加折表、平均测试收益、正收益折数与样本外证据摘要。
+- 测试：`tests/unit/test_m07_local_walk_forward.py` 5 passed（1.55s）；`ruff format/check` 通过；`openspec validate m07-synthetic-pit-accounting --strict` 通过。
+- 未 commit/push（按 V2 本地开发规则）。
+
+## 2026-12-15 一期：M11 本地实验入记忆与关键词检索（本地合成）
+- 范围：`openspec/changes/m11-synthetic-knowledge-lineage` 任务 6.1/6.2；原始需求 MEM-002、AUT-003 本地合成部分；MASTER_TODO_V2 M11-01/M11-03。
+- 实现：`poc/memory/synthetic_store.py` 新增 `search_visible`（query/limit/类型校验 + 不区分大小写子串匹配，仅经 `list_visible` 可见性/时点/VALID 过滤）；新增 `poc/memory/local_research_memory.py`（成功/失败尝试幂等写入 EXPERIMENT 记忆、协议与实验证据摘要血缘、A06 本地夹具复验、`search_local_memories`）；新增 `scripts/run_local_memory.py`（remember/search 子命令）。
+- 测试：`tests/unit/test_m11_local_research_memory.py` 6 passed（2.14s）；M11 定向 27 passed（3.04s）；`ruff format/check` 通过；`openspec validate m11-synthetic-knowledge-lineage --strict` 通过；全量 pytest tests/unit -q 744 passed（66.96s，2026-12-15）。
+- 未 commit/push（按 V2 本地开发规则）。
+
+## 2026-12-15 一期：M15 本地多协议实验横向对比（本地合成）
+- 范围：`openspec/changes/m15-synthetic-research-handoff` 任务 4.5；原始需求 RES-013 本地合成部分；MASTER_TODO_V2 M15-01。
+- 实现：`poc/research/local_research_report.py` 新增 `render_local_research_comparison`（校验协议列表与未知协议、复用结果证据解析，完成尝试按总收益率降序，失败/取消/未结束单独列出且不补指标）；`scripts/run_local_research.py` 新增 `--compare`、`--csv` 仅在实验模式下必填、错误退出码 2。
+- 测试：`tests/unit/test_local_research_comparison.py` 4 passed；定向 9 passed（2.68s）；`ruff format/check` 通过；`openspec validate m15-synthetic-research-handoff --strict` 通过；全量 `pytest tests/unit -q` 748 passed（73.26s，2026-12-15）。
+- 未 commit/push（按 V2 本地开发规则）。
+
+## 2026-12-15 一期：M15/M06 本地失败研究归档报告（本地合成）
+- 范围：`openspec/changes/m15-synthetic-research-handoff` 任务 4.6、`m06-synthetic-experiment-register` 任务 3.5；原始需求 RES-012 本地合成部分；MASTER_TODO_V2 M15-01。
+- 实现：`poc/research/synthetic_experiment_register.py` 新增只读 `protocol_ids()`；`poc/research/local_research_report.py` 新增 `render_local_failure_archive_report`（失败/取消尝试、起止时间、原因、诊断摘要与 UTF-8 诊断文本，无诊断/二进制如实标注，完成与未结束不归档，非法列表/未知协议拒绝）；`scripts/run_local_research.py` 新增 `--failures`（全部协议或指定协议，错误退出码 2）。
+- 测试：`tests/unit/test_local_failure_archive.py` 4 passed；定向 13 passed（4.13s）；`ruff format/check` 通过；全量 `pytest tests/unit -q` 752 passed（69.93s，2026-12-15）。
+- 未 commit/push（按 V2 本地开发规则）。
+
+## 2026-12-15 一期：M14 聊天自然语言只读查询（本地合成）
+- 范围：`openspec/changes/m14-public-chat-core` 任务 1.8；原始需求 CHAT-007/CHAT-008 本地合成部分；MASTER_TODO_V2 M14-01。
+- 实现：`poc/chat/command_gateway.py` 新增确定性只读查询 `查询进度`/`查看进度`/`查询研发进度` 与 `查看实验`/`查询实验`/`查看策略及历史实验`（只读、不修改任务、不建库文件、缺失时明确提示；回执 `SYSTEM` `CMD-L0` 控制卡片）；`LocalChatCommandGateway` 增加 `research_database` 并统计/列示本地 `SyntheticExperimentRegister` 协议与尝试终态；`poc/chat/public_chat_service.py` 增加 `research_database` 参数；`scripts/run_chat_service.py` 增加 `--tasks-database`/`--research-database`。
+- 测试：`tests/unit/test_m14_chat_commands.py` 13 passed（5.12s）；ruff format/check 通过；`openspec validate m14-public-chat-core --strict` 通过；全量 `pytest tests/unit -q` 755 passed（72.70s，退出码 0，2026-12-15）。
+- 未 commit/push（按 V2 本地开发规则）。
+
+## 2026-12-15 一期：M14 聊天任务恢复与取消指令（本地合成）
+- 范围：`openspec/changes/m14-public-chat-core` 任务 1.9；原始需求 AUT-011/CHAT-006 本地合成部分；MASTER_TODO_V2 M14-01。
+- 实现：`poc/chat/command_gateway.py` 新增确定性 `恢复任务 <任务ID>`（`Action.RESUME`）与 `取消任务 <任务ID>`（`Action.CANCEL`），风险级别 `CMD-L1`，范围回调校验后写本地 M04 任务日志并回写 `SYSTEM` 控制卡片；终态/非法状态返回失败卡片且不修改任务。
+- 测试：`tests/unit/test_m14_chat_commands.py` 14 passed（5.45s）；ruff format/check 通过；定向与全量通过；`openspec validate m14-public-chat-core --strict` 通过；全量 `pytest tests/unit -q` 756 passed（75.95s，退出码 0，2026-12-15）。
+- 未 commit/push（按 V2 本地开发规则）。
+
+## 2026-12-15 一期：M04 本地研究计划自动生成与任务依赖（本地合成）
+- 范围：`openspec/changes/m04-task-state-machine` 任务 11.1；原始需求 AUT-004；MASTER_TODO_V2 M04-01。
+- 实现：`poc/research/local_research_plan.py`（`build_local_research_plan`/`create_local_research_plan`/`render_local_research_plan`）按研究主题确定性生成七步顺序计划并写入本地 M04 任务日志（不可变依赖边、幂等复用、可挂接既有前置任务）；`scripts/run_local_plan.py` 提供 CLI；非法主题/时间/依赖被拒绝。
+- 测试：`tests/unit/test_local_research_plan.py` 10 passed（2.88s）；`ruff format/check` 通过；`openspec validate m04-task-state-machine --strict` 通过；PRD 证据对账测试 4 passed；全量 `pytest tests/unit -q --basetemp %TEMP%\aqs-pytest-full82 -p no:cacheprovider` → 766 passed（80.18s，exit 0）。
+- 未 commit/push（按 V2 本地开发规则）。
+
+## 2026-12-15 一期：M04 立项前自动检索历史研究经验（本地合成）
+- 范围：`openspec/changes/m04-task-state-machine` 任务 11.2；原始需求 AUT-003；MASTER_TODO_V2 M04-01。
+- 实现：`poc/research/local_research_plan.py` 新增 `prior_research_memories` 与 `render_prior_research`，按研究主题检索已验证本地实验记忆（使用 `search_local_memories`，仅 EXPERIMENT 类型与合法可见性，未验证/不可见不返回；记忆库不存在返回空且不建文件）；`scripts/run_local_plan.py` 新增 `--memory-database`，创建计划前输出相关历史研究。
+- 测试：`tests/unit/test_local_research_plan.py` 13 passed（4.80s）；`ruff format/check` 通过；`openspec validate m04-task-state-machine --strict` valid；PRD 证据对账测试 4 passed；全量 `pytest tests/unit -q --basetemp %TEMP%\aqs-pytest-full83 -p no:cacheprovider` → 769 passed（78.11s，exit 0）。
+- 未 commit/push（按 V2 本地开发规则）。
+
+## 2026-12-15 一期：M09/M07 回测与模拟盘表现并列对比（本地合成）
+- 范围：`openspec/changes/m09-synthetic-replay-clock` 任务 8.1；原始需求 SIM-010 本地合成部分；MASTER_TODO_V2 M09-01/M07-03；一期个人量化研究主线关键路径。
+- 代码：新增 `poc/replay/local_backtest_replay_comparison.py` 的 `compare_local_backtest_replay`（同一本地日线 CSV 分别运行 M07 固定收盘夹具与 M09 回放账本，并列提取成交数/费用/收益/权益/持仓）、`comparison_evidence`/`comparison_digest`（确定性摘要）、`render_comparison_markdown`（显式声明两口径不同、不作一致性断言、不是正式 SIM-010 验收）；配置不一致/非法阈值/资金/标识拒绝；`scripts/run_local_research.py --backtest-replay` 及 `--replay-database`/`--replay-run-id`/`--replay-account-id` 追加报告节与摘要打印。
+- 测试：`tests/unit/test_local_backtest_replay_comparison.py` 12 项通过；定向 16 项（对比+PRD 对账）通过；ruff format/check 通过；`openspec validate m09-synthetic-replay-clock --strict` valid、`m07` 同通过；全量 `pytest tests/unit -q --basetemp %TEMP%\aqs-pytest-sim010full -p no:cacheprovider` → **795 passed**（exit 0，2026-12-15）。`tests/unit/test_prd_evidence_audit.py` 4 passed（统计 30/96/52/2/16）。
+- 文档：`m09` spec 新增 Requirement「本地回测与模拟盘表现并列对比」+3 Scenarios、tasks 新建 group 8 任务 8.1；trace index/audit SIM-010 改为已验证（本地合成）、统计 29/97 → 30/96；MASTER_TODO_V2 M09-01、DEVELOPER-HANDOFF、AGENTS 同步。
+- 边界：回测为整数分币固定费用、回放为 NET_V2 十进制费率撮合，数值不可直接对等或相减解释；本地合成机制证据，不构成收益预测、绩效保证、正式 SIM-010 一致性验收或真实账户对账。`git diff --check` 仅既有 `frontend/src/style.css:53` EOF 空行（前批 M14 前端遗留，本批未触碰），无新增空白错误；未 commit/push。
+
+## 2026-12-15 一期：M07 本地参数搜索与蒙特卡洛重采样（收尾完成）
+- 范围：`openspec/changes/m07-synthetic-pit-accounting` 任务 3.13（BT-009）/3.14（BT-011）；MASTER_TODO_V2 M07-03；一期个人量化研究主线。承接“用户要求暂停，晚上继续”检查点并完成收尾。
+- 代码：`poc/backtest/local_daily_analysis.py` 的 `run_local_parameter_search`（阈值网格逐点重跑、机械排序、确定性证据/摘要、超限拒绝）与 `run_local_bootstrap`（固定种子日收益重采样、5/50/95 分位、正收益样本、确定性证据/摘要、种子/样本数校验）；`scripts/run_local_research.py` 新增 `--parameter-search`/`--bootstrap`/`--bootstrap-seed`/`--bootstrap-samples`，报告追加两节并打印证据摘要。
+- 测试：`tests/unit/test_local_parameter_bootstrap.py` 14 项；本批 `test_prd_evidence_audit.py`+`test_local_parameter_bootstrap.py` 18 passed（1.29s）；ruff format/check 3 文件通过；`openspec validate m07-synthetic-pit-accounting --strict` valid；全量 `pytest tests/unit -q --basetemp %TEMP%\aqs-pytest-m07full -p no:cacheprovider` → **783 passed**（exit 0，2026-12-15）。
+- 文档：`m07` spec 新增 Requirement「本地参数搜索与蒙特卡洛重采样」+3 Scenarios、tasks 3.13/3.14 勾选；trace index/evidence audit BT-009、BT-011 改为已验证（本地合成）、统计 27/99/52/2/16 → 29/97/52/2/16（审计表保持 6 列）；MASTER_TODO_V2 M07-03、DEVELOPER-HANDOFF、AGENTS 同步。
+- 边界：本地合成机制证据，机械首位阈值不自动采纳、非正式 BT-009/BT-011 验收或收益预测；未 commit/push。
+
+## 2026-12-15 一期：PRD 证据审计统计行纠偏（一致性修复）
+- 问题：`docs/PRD-REQUIREMENT-EVIDENCE-AUDIT.md` 顶部统计仍为旧值 31/95/52，表内 196 行实际为已验证 35、部分 102、未实现 41、阻塞 2、待决策 16；`tests/unit/test_prd_evidence_audit.py` 原先未校验统计行。
+- 修复：统计行按实际行数更正；新增 `test_audit_summary_counts_match_rows` 防止统计与明细再次漂移（测试 5 项）。
+- 验证：`pytest tests/unit/test_prd_evidence_audit.py -q` → 5 passed；ruff check/format 通过；未 commit/push。
+
+## 2026-12-15 一期：M14 执行回执、异常通知与定期研发报告（V2 优先第 1 项）
+- 范围：`openspec/changes/m14-public-chat-core` 任务 1.10/1.11/1.12；MASTER_TODO_V2 M14-01.h/i/j；PRD CHAT-010（未实现→部分）、CHAT-012 证据补充；按 V2 一期调度入口第 1 优先级多 Agent 协作实施。
+- 代码：
+  - `poc/chat/task_receipts.py` 新增 `sync_task_receipts` / `record_task_link` / `task_link`：只读取本地任务日志中真实到达 `succeeded`/`failed` 的任务，幂等发布 `SYSTEM` `control_card`（结果/状态/尝试次数/修订号/任务引用），按 `chat_task_links` 关联来源命令消息与负责 Agent；`poc/chat/command_gateway.py` 在 `create_task` 成功后记录来源消息与命令/操作 ID；`poc/chat/public_chat_service.py` 新增 `POST /api/chat/tasks/sync`。
+  - `poc/chat/task_notifications.py` 新增 `notify_task_anomalies`：对 `failed` 任务与依赖失败受阻的在途任务幂等发布 `SYSTEM` `incident_card`（severity/summary/任务与来源消息引用），不修改任务。
+  - `poc/chat/periodic_report.py` 新增 `build_periodic_report` / `render_periodic_report` / `post_periodic_report` / `day_period`：按显式 UTC 时间窗确定性汇总任务状态、活跃/终态计数、窗口更新与失败任务，以 `A00` 文本消息按窗口幂等发帖；`poc/chat/command_gateway.py` 新增聊天指令 `生成定期报告`/`查看报告`/`定期报告`（`CMD-L0` 控制卡片并引用报告消息）。
+- 测试：`tests/unit/test_m14_task_receipts.py` 6 项、`test_m14_task_notifications.py` 5 项、`test_m14_periodic_report.py` 5 项；定向 49 项通过；全量 `pytest tests/unit -q --basetemp %TEMP%\aqs-pytest-m14receiptfull -p no:cacheprovider` → **876 passed**（144.72s，exit 0，2026-12-15）；`ruff format/check` 通过；`openspec validate m14-public-chat-core --strict` valid；`tests/unit/test_prd_evidence_audit.py` 5 passed（统计 35/103/40/2/16）。
+- 文档：`m14-public-chat-core` tasks 1.10–1.12、spec 新增 3 个 Requirement；PRD 追踪/审计 CHAT-010 改部分（本地合成）、CHAT-012 补回执证据；MASTER_TODO_V2 M14 增补稳定子任务编号 M14-01.a–k 与局部 G-A 证据；BLOCKERS 增加 M14-V 延后验收行；DEVELOPER-HANDOFF、AGENTS 同步。
+- 边界：本地任务日志/群聊机制证据，不表示真实后台 Worker 执行、真实审批入口或盲测隔离联验通过；通知仅写群聊，不接外部渠道；报告不调用模型；未 commit/push。
+
+## 2026-12-15 一期：M14 聊天内本地审批入口闭环（V2 优先第 1 项）
+- 范围：`openspec/changes/m14-public-chat-core` 任务 1.13；MASTER_TODO_V2 M14-01.k（原真实审批项顺延为 M14-01.l）；PRD CHAT-009 证据补充（保持部分（本地合成），统计 35/103/40/2/16 不变）。
+- 代码：
+  - 新增 `poc/chat/approval_inbox.py`：本地审批台账 `chat_approval_requests`（SQLite），`submit_approval` 持久化待审批请求并发布 `SYSTEM` `approval_card`（审批 ID/状态/绑定指令/申请者/来源消息引用），`resolve_approval` 原子批准或拒绝、过期自动置 `expired` 且不执行、重复决定返回冲突，`record_execution` 记录执行结果，`describe_approval` 输出确定性详情。
+  - `poc/chat/command_gateway.py`：新增指令 `提交审批 <管理指令>`、`批准审批 APV-xxx [备注]`、`拒绝审批 APV-xxx [备注]`、`查看审批 APV-xxx`；提交时仅接受可直接执行的受支持管理指令（嵌套审批、批量待确认、确认/取消命令、只读查询均拒绝）；批准后执行绑定指令、逐操作回写控制卡片并记录 `chat_task_links` 来源消息；重复/过期/被篡改绑定均拒绝且不修改任务。
+- 测试：新增 `tests/unit/test_m14_approval_inbox.py` 18 项（提交不发任务、批准执行且不可重复、拒绝/过期不执行、查看与缺失、非法提交拒绝、失败执行与篡改绑定、辅助校验、Chat Service 消息端点集成）；定向 54 passed；`ruff format/check` 通过；`openspec validate m14-public-chat-core --strict` valid；PRD 对账测试通过。
+- 边界：本地机制证据，不表示真实身份认证、外部审批后端或盲测隔离联验通过；审批对象仅限本地确定性管理指令，不涉及真实订单/资金；未 commit/push。
+
+## 2026-12-15 一期：M04 异常任务隔离与自动重新分配（V2 优先第 1 项）
+- 范围：`openspec/changes/m04-task-state-machine` 任务 12.1；MASTER_TODO_V2 M04-01 补齐稳定子编号 a–j，M04-01.i 勾选；PRD AGT-009 部分→已验证（本地合成），统计 36/102/40/2/16；NFR-010 补本地证据（保持部分）。
+- 代码：新增 `poc/scheduler/task_recovery.py`（`SyntheticTaskRecovery`、`RecoverySummary`、`TaskRecoveryRejected`）：`scan_expired` 扫描租约过期运行任务，未达阈值经 `EXPIRE` 回到 `retry_wait`/`failed`，累计 `lease_expired` 达到 `max_expiries` 时 `PAUSED` 隔离并记录原因；`quarantine`/`release`/`is_quarantined`/`quarantine_record` 提供隔离台账（`aqs_synthetic_task_quarantine`）与恢复事件（`aqs_synthetic_task_recovery_events`）；`reassign` 校验隔离/状态/延迟/依赖/持久分配后调用 `recover_claim`；`recover` 综合 tick 自动重新分配，分配与角色策略不符时隔离，重复 tick 幂等；`poc/scheduler/task_journal.py` 暴露只读 `engine` 属性。
+- 测试：新增 `tests/unit/test_m04_task_recovery.py` 11 项（过期重试后自动重分配、连续过期隔离与释放恢复、尝试耗尽终态、隔离幂等与非法输入、分配篡改隔离、无分配任务跳过与失败重试重分配、非法时间戳与阈值）；定向 M04 相关 59 passed；`ruff format/check` 本批文件通过；`openspec validate m04-task-state-machine --strict` valid；PRD 对账测试通过。
+- 边界：本地合成调度机制与 SQLite 台账证据，不表示真实 Worker 进程故障隔离、跨进程互斥或正式授权接线；未 commit/push。
+
+## 2026-12-15 一期：本地后台 Worker 执行器与执行回执触发（V2 优先第 1 项）
+- 范围：`openspec/changes/m04-task-state-machine` 任务 13.1、`openspec/changes/m14-public-chat-core` 任务 1.14；MASTER_TODO_V2 M04-01.j 与 M14-01.l（真实 Worker/真实审批项顺延为 M04-01.k / M14-01.m）；PRD CHAT-012 补本地执行链证据（保持部分（本地合成），统计 36/102/40/2/16 不变）。
+- 代码：
+  - 新增 `poc/scheduler/local_worker.py`：`LocalSyntheticWorker` 按 `(priority, ready_at, task_id)` 认领就绪/重试任务（已有持久分配沿用原工作类型，新任务用默认 `WorkType` 路由），执行确定性合成步骤并写入 SHA-256 结果摘要，或按 `simulated_failures` 注入合成失败按尝试额度进入 `retry_wait`/`failed`；tick 先扫描过期租约、接管恢复模块已重新分配的运行中任务、跳过隔离/暂停/依赖未满足任务，受 `max_tasks` 限制且重复 tick 幂等；持久分配被篡改任务被隔离不执行。
+  - 新增 `poc/chat/task_execution.py`：`LocalTaskRunner` 在一次 Worker tick 后调用 `sync_task_receipts` 与 `notify_task_anomalies`，返回 `TaskExecutionTick`（执行结果 + 回执/通知消息 ID）。
+  - `poc/chat/public_chat_service.py`：`create_app` 支持 `worker_work_type`，任务库配置时创建 `LocalTaskRunner`，新增 `POST /api/chat/tasks/run`（可选 `task_now`/`max_tasks`）；`scripts/run_chat_service.py` 新增 `--worker-work-type`。
+- 测试：`tests/unit/test_m04_local_worker.py` 16 项（确定性摘要、失败重试与耗尽、依赖链与预算、父任务重试不执行子任务、隔离跳过与释放、接管恢复运行任务、过期租约扫描、篡改分配隔离、优先级顺序、沿用持久工作类型、tick 预算与幂等、时间/预算校验、构造与摘要校验）；`tests/unit/test_m14_task_execution.py` 5 项（成功回执关联来源消息、终态失败回执+异常通知、重试不发布、参数校验、服务端点端到端）；定向 49 passed；`ruff format/check` 本批文件通过；`openspec validate m04-task-state-machine --strict`、`openspec validate m14-public-chat-core --strict` valid；PRD 对账测试通过。
+- 边界：确定性本地合成执行证据，不表示真实模型调用、工具执行、真实 Worker 进程或交易/资金副作用；未 commit/push。
+
+## 2026-12-15 一期：M13 控制台中心级失效事件与前端自动刷新（V2 优先第 1 项）
+- 范围：`openspec/changes/m12-readonly-console` 任务 1.16；MASTER_TODO_V2 M13-01 补齐稳定子编号 a–c 并勾选 a/b；PRD 追踪 UI-01 补证据（PRD 审计表 196 项统计保持 36/102/40/2/16）。
+- 后端：`poc/dashboard/overview_service.py` 新增 `_center_digests`（九个中心快照忽略 `revision` 后规范化 JSON 的 SHA-256，读取异常按 `{"unavailable": true}` 参与摘要）；事件通道在 `overview.invalidated` 之外，对摘要变化的中心推送 `center.invalidated`（`center`、`digest`）。
+- 前端：`frontend/src/contract.ts` 增加 `centerIds` 与 `centerInvalidation` 解析；新增 `frontend/src/useCenterSnapshot.ts` 统一加载、401/403 无权、不可用、断线退避重连、仅本中心摘要变化自动重拉、重拉失败清旧数据、撤权关闭隐藏并停止刷新；九个中心 hook 改为薄封装；`frontend/test/fixture-server.mjs` 增加 `center.invalidated` 推送与 5 个控制命令；新增 `frontend/test/center-events.spec.ts` 3 项。
+- 测试：`tests/unit/test_m12_dashboard_service.py` 15 项通过；全量 `pytest tests/unit -q` → **928 passed**（254.22s，exit 0，2026-12-15）；前端 `npx tsc --noEmit` 通过；Playwright 全量 41 passed（临时输出目录，避免清理产物目录）；`openspec validate m12-readonly-console --strict` valid；`tests/unit/test_prd_evidence_audit.py` 5 passed；ruff 通过。
+- 边界：本地只读控制台与测试夹具证据，不表示正式授权事件服务、六类真实动态流或 M12-V/M13-V 验收通过；未 commit/push。
+
+## 2026-12-15 一期：M04/M14 本地后台 Worker 定时循环入口（V2 优先第 1 项）
+- 范围：`openspec/changes/m04-task-state-machine` 任务 14.1、`openspec/changes/m14-public-chat-core` 任务 1.15；MASTER_TODO_V2 新增 M04-01.l、M14-01.n（原真实 Worker/真实审批项编号保持 k/m）；PRD 审计 CHAT-012 补定时循环证据，196 项统计保持 36/102/40/2/16。
+- 代码：
+  - 新增 `poc/scheduler/worker_loop.py`：`LocalTaskLoop`/`LoopStatus`/`LocalTaskLoopRejected` 周期调用现有 `LocalTaskRunner.tick`；`tick` 单次执行并聚合计数；`run_ticks` 支持显式时间戳按间隔推进、可控 sleep 与 stop_event 中断；`start`/`stop` 管理 daemon 线程（重复启动拒绝、停止等待退出、单次 tick 异常记入 errors/last_error 且不终止后续 tick）。
+  - `poc/chat/public_chat_service.py`：配置任务库时创建循环，`worker_loop_interval` 经 FastAPI lifespan 自动启停；新增 `GET /api/chat/tasks/loop`、`POST /api/chat/tasks/loop/start`（重复启动 409）、`POST /api/chat/tasks/loop/stop`（未运行返回 stopped=false）；未配置任务库或未传任务库时统一 400/ValueError。
+  - 新增 `scripts/run_task_loop.py` CLI（chat/tasks 库、工作类型、间隔、max_tasks、max_expiries、`--ticks`（0 持续）、`--simulate-failure`）；`scripts/run_chat_service.py` 增加 `--worker-loop-interval`。
+- 测试：新增 `tests/unit/test_m04_worker_loop.py` 9 项、`tests/unit/test_m14_worker_loop.py` 3 项；相关回归 53 passed；全量 `pytest tests/unit -q` → **940 passed**（209.73s，exit 0，2026-12-15）；本批文件 ruff format/check 通过；`openspec validate m04-task-state-machine --strict` 与 `m14-public-chat-core --strict` 均 valid；PRD 对账测试 5 passed。
+- 边界：本地合成调度入口与线程证据，不表示真实后台 Worker 进程、MySQL/Redis、真实模型/工具或正式身份审批接线；循环同步调用 SQLite 任务日志，适用于本地个人使用；未 commit/push。
+
+## 2026-12-15 一期：本地研究结果自动分析（RES-011，V2 第 2 优先级）
+- 范围：`openspec/changes/m15-synthetic-research-handoff` 任务 4.7；MASTER_TODO_V2 M15-01 本地切片记录；PRD RES-011 未实现→已验证（本地合成），统计 37/102/39/2/16；`docs/LOCAL-RESEARCH-RUNBOOK.md` 同步四步编排。
+- 代码：
+  - 新增 `poc/research/local_result_analysis.py`：`analyze_local_results` 只读冻结协议与摘要校验后的结果证据，先校验权益点算术（权益=现金+持仓×收盘价）、成交合计、费用合计、总收益率与最大回撤自洽，再按生效评价配置的 TBD-006 占位门槛调用 `evaluate_strategy_metrics` 输出 `PASS_PROVISIONAL`/`FAIL_PROVISIONAL` 与未通过门槛；基于已记录点计算总收益率、最大回撤、累计手续费/费用拖累、费用前账面权益变动、期末权益、买卖事件/平仓笔数、持仓节点占比；失败/取消/未结束尝试标记 `NOT_COMPLETED` 且不补写指标；`result_analysis_digest` 对配置摘要、门槛、协议引用、尝试事实做确定性 SHA-256；`render_local_result_analysis_markdown` 输出判定、归因、统计与确定性下一步建议，并标注 PROVISIONAL/非最终边界。
+  - `scripts/run_local_research.py`：新增 `--analyze <ids>`（只读独立分析，无需 `--csv`，非法/未知协议退出码 2）与 `--analysis`（主报告追加「本地研究结果自动分析」节并打印分析证据摘要）；评价配置解析提前到独立模式之前，独立分析同样支持 `--eval-config`。
+  - `scripts/run_local_runbook.py`：主研究链加入 `--analysis`，新增第 4 步 `result-analysis` 生成 `analysis.md`；`docs/LOCAL-RESEARCH-RUNBOOK.md` 更新为四步并补充 4.4 分析命令与产物说明。
+- 测试：新增 `tests/unit/test_local_result_analysis.py` 9 项（指标与归因及未通过门槛、覆盖占位门槛后才通过、失败/取消/未结束不补指标、篡改/结构损坏/费用不自洽证据拒绝、非法协议列表与配置、摘要确定性与事实/配置敏感、空库、CLI 独立分析与错误退出、CLI 主报告分析节）；`tests/unit/test_local_research_runbook.py` 更新为四步并校验 `analysis.md`；定向 44 passed；全量 `pytest tests/unit -q --basetemp %TEMP%\aqs-pytest-res11-full -p no:cacheprovider` → **949 passed**（193.76s，exit 0，2026-12-15）；`ruff format/check` 本批文件通过；`openspec validate m15-synthetic-research-handoff --strict` valid；`tests/unit/test_prd_evidence_audit.py` 5 passed。
+- 边界：本地实验登记库/本地日线或合成夹具 + TBD-006 占位门槛的确定性分析与算术归因，不调用模型、不补充未记录数据，不构成正式评价口径、研究级资格或 M15-V；未 commit/push。
+
+## 2026-12-15 一期：本地研究课题与假设登记及重复性检查（RES-002/RES-003，V2 第 2 优先级）
+- 范围：`openspec/changes/m06-synthetic-experiment-register` 任务 3.6；MASTER_TODO_V2 M06-01 本地切片；PRD RES-002 未实现→已验证（本地合成）、RES-003 部分→已验证（本地合成），统计 39/101/38/2/16；`docs/LOCAL-RESEARCH-RUNBOOK.md` 手工章节补 `run_local_topic.py`。
+- 代码：
+  - 新增 `poc/research/local_research_topic.py`：`LocalResearchTopicStore`（SQLite `local_research_topics` 追加式登记）；`register_human_topic` 对课题/假设做空白折叠与 NFKC/大小写/标点规范化，以 `sha256([topic_key, symbol, timeframe, hypothesis_key])` 生成确定性 `HYP-<12位>` ID 幂等登记（同 ID 同义重复返回既有记录，同 ID 内容冲突拒绝）；`check_topic_duplicates` 在同一标的与周期内返回重复假设（同规范化假设）与相关课题（同课题不同假设），登记时拒绝重复假设（`DuplicateResearchHypothesis`）但允许相关课题；校验空值/控制字符/长度/代码格式/无时区时间；提供确定性 Markdown 列表与重复检查文本渲染。
+  - 新增 `scripts/run_local_topic.py`：`--database` 下提供登记、`--check-only` 只做重复检查、`--list` 列出登记、可选 `--plan-database`/`--now` 在登记后调用 `create_local_research_plan` 创建或复用该课题七步依赖计划（AT-002 本地链路）；错误退出码 2。
+- 测试：新增 `tests/unit/test_local_research_topic.py` 23 项（登记与幂等、标点/空白规范化等价、跨课题重复假设拒绝、同假设跨标的/跨周期允许、同课题不同假设作为相关课题允许、非法字段与冲突载荷拒绝、重复检查校验与渲染、CLI 登记/列表/检查/重复拒绝、CLI 计划联动幂等）；定向 36 passed（含本地计划测试）；全量 `pytest tests/unit -q --basetemp %TEMP%\aqs-pytest-topic-full -p no:cacheprovider` → **972 passed**（207.81s，exit 0，2026-12-15）；`ruff format/check` 本批文件通过；`openspec validate m06-synthetic-experiment-register --strict` valid；PRD 对账 5 passed。
+- 边界：本地人工课题登记、规范化重复检查与本地计划联动，不调用模型、不做语义相似度或跨库去重，不代表正式立项、真实研究方向生成或研究级资格；未 commit/push。
+
+## 2026-12-15 一期：本地策略代码版本、可复用组件与研究迭代登记（RES-008/RES-009/RES-014，V2 第 2 优先级）
+- 范围：`openspec/changes/m11-synthetic-evolution` 任务 3.1 与 spec 新增 Requirement；MASTER_TODO_V2 M11 本地切片；PRD RES-008/RES-009 未实现→部分（本地合成）、RES-014 补证据，统计 39/103/36/2/16；`docs/LOCAL-RESEARCH-RUNBOOK.md` 手工章节补 `run_local_strategy.py`。
+- 代码：
+  - 新增 `poc/research/local_strategy_registry.py`：`validate_strategy_code` 做 AST 静态守卫（导入白名单 `collections/dataclasses/datetime/decimal/fractions/functools/itertools/math/statistics/typing`，拒绝 `open`/`eval`/`exec`/`__import__`/`getattr` 等禁用调用、dunder 名称/属性、NUL 与 >200,000 字节，规范化 CRLF/CR 为 LF，返回 SHA-256 摘要；完整策略要求 `PARAMETERS`/`generate_signal`/`manage_position`/`check_risk`，组件不要求接口）；`LocalStrategyRegistry` 三张 SQLite 表（版本/组件/迭代）；`register_strategy_version` 线性版本链 `v1..vn`、父版本须等于最新版本、同代码同备注幂等、同代码异备注拒绝；`register_strategy_component` 生成 `CMP-<12位>` 并按名称+摘要递增版本；`record_strategy_iteration` 生成 `ITR-<12位>`、仅允许相邻版本、校验父版本、可关联 `HYP-` 假设 ID；`render_strategy_markdown`/`render_components_markdown` 输出确定性历史与组件列表。
+  - 新增 `scripts/run_local_strategy.py`：`--database` 下动作标志（模板/登记版本/查看历史/登记组件/列出组件/记录迭代）恰选其一，错误退出码 2。
+- 测试：新增 `tests/unit/test_local_strategy_registry.py` 20 项（模板校验与换行规范化、不安全/不完整代码参数化拒绝、超长/非文本拒绝、版本链与幂等/冲突、首版父版本与坏输入、组件版本与幂等、迭代校验与幂等、历史与迭代渲染、CLI 版本/历史/迭代/模板、CLI 坏代码与动作错误）；定向 20 passed；全量 `pytest tests/unit -q --basetemp %TEMP%\aqs-pytest-strategy-full -p no:cacheprovider` → **992 passed**（185.93s，exit 0，2026-12-15）；`ruff format/check` 本批文件通过；`openspec validate m11-synthetic-evolution --strict` valid；PRD 对账 5 passed。
+- 边界：本地静态守卫与不可变代码/组件/迭代快照登记，不含策略执行沙箱、自动测试修复、自动迭代流水线或正式评审；未 commit/push。
+
+## 2026-12-15 一期：本地多数据源统一接入、主/备配置与交叉校验（DAT-001–004，V2 第 2 优先级）
+- 范围：`openspec/changes/m05-synthetic-pit-snapshots` 任务 2.0a 与 spec 新增 Requirement；MASTER_TODO_V2 M05-01 本地切片；PRD DAT-001 未实现→部分（本地合成）、DAT-002–004 未实现→已验证（本地合成），统计 42/104/32/2/16；`docs/DATA-SOURCES.md` 增加本地多数据源配置章节、`docs/LOCAL-RESEARCH-RUNBOOK.md` 手工章节补 `run_local_data_sources.py`。
+- 代码：
+  - 新增 `poc/data/local_data_sources.py`：`aqs-local-data-sources-v1` JSON 配置模型（`DataSourceSpec`/`DataSourceConfig`/`parse_data_source_config`/`load_data_source_config`/`config_digest`，拒绝未知字段、不支持格式、重复 `source_id`、空/NUL/超长路径，路径摘要用 POSIX 形式保持跨平台一致）；适配器注册表 `load_daily_source` 统一解析 `tencent_zh_csv`（复用 `read_daily_csv`）与 `standard_en_csv`（英文列名、六位代码取自文件名、成交量非负整数且容差 1e-6 处理浮点尾差、OHLC 校验），返回日线、文件 SHA-256 与数量；`load_with_fallback` 按主源→备用顺序回退、`SourceFailure` 记录每次失败、全部失败抛 `AllDataSourcesFailed`；`cross_check_sources` 逐日逐字段比对主源与各交叉校验源，报告价格/成交量差异、两侧缺失、加载失败与重复 bar；`render_config_summary`/`render_fallback_load`/`render_cross_check` 输出确定性中文摘要。
+  - 新增 `scripts/run_local_data_sources.py`：`--config` 与 `--validate`/`--load`/`--cross-check`/`--print-template` 动作恰选其一；配置/加载错误或交叉校验不一致退出码 2。
+- 测试：新增 `tests/unit/test_m05_local_data_sources.py` 33 项（模板往返、默认角色与摘要敏感、14 组非法配置参数化、配置文件错误、统一加载与摘要、英文方言代码推断与浮点成交量尾差、非法英文 CSV 拒绝、未知格式/缺文件、主源成功、备用有序回退、全部失败、交叉校验一致/字段差异/两侧缺失/加载失败/无配置/重复 bar 与预加载主源、CLI 模板与参数错误、CLI 校验/加载/回退/交叉校验退出码、真实 `raw_300534.csv` 冒烟）；定向 33 passed；全量 `pytest tests/unit -q --basetemp %TEMP%\aqs-pytest-datasrc-full -p no:cacheprovider` → **1025 passed**（308.89s，exit 0，2026-12-15）；`ruff format/check` 本批文件通过；`openspec validate m05-synthetic-pit-snapshots --strict` valid；PRD 对账 5 passed。
+- 边界：本地配置与两种本地 CSV 方言统一加载、回退与交叉校验；不含真实供应商采集、Bronze/Silver/Gold 分层、正式数据授权/再分发或 DAT-008 完整故障切换验收；未 commit/push。
+
+## 2026-12-15 一期：本地交易成本压力测试（BT-010，V2 第 2 优先级）
+- 范围：`openspec/changes/m07-synthetic-pit-accounting` 任务 3.15 与 spec 新增 Requirement；MASTER_TODO_V2 M07 本地切片；PRD BT-010 未实现→已验证（本地合成），统计 43/104/31/2/16；`docs/LOCAL-RESEARCH-RUNBOOK.md` 配置变体补 `--cost-stress` 示例。
+- 代码：
+  - 新增 `poc/backtest/local_cost_stress.py`：`run_local_cost_stress` 对同一本地日线导出的固定收盘夹具按手续费倍数（默认 `0,1,2,3,5,10`，含零费用反事实）逐点重跑，校验配置为 `FixedThreshold`、倍数为非空非负整数元组并去重排序；每档记录单次费用、成交节点、累计手续费、总收益率、最大回撤与相对 ×1 基准收益变化；`profitable_multipliers`/`max_profitable_multiplier`/`first_unprofitable_multiplier` 汇总盈亏临界；`cost_stress_evidence`/`cost_stress_digest` 输出 `aqs-local-cost-stress-v1` 规范化证据与摘要；`render_cost_stress_markdown` 输出边界声明、压力结论与对照表（无 ×1 基准时变化列标注未含基准）。
+  - `scripts/run_local_research.py`：新增 `--cost-stress` 与 `--cost-multipliers`（默认 `0,1,2,3,5,10`，解析为空/负数/非整数退出码 2），报告追加「交易成本压力测试」节并打印成本压力证据摘要。
+- 测试：新增 `tests/unit/test_local_cost_stress.py` 8 项（与直接夹具一致与零费用反事实、默认网格与摘要稳定、证据规范 JSON、摘要对费用与网格敏感、全盈利/跨临界/全亏损三种结论、非法输入与短历史拒绝、Markdown 边界与表格、CLI 追加节与倍数校验）；定向 8 passed（含稳健性与 runbook 回归共 30 passed）；全量 `pytest tests/unit -q --basetemp %TEMP%\aqs-pytest-cost-full -p no:cacheprovider` → **1033 passed**（198.73s，exit 0，2026-12-15）；`ruff format/check` 本批文件通过；`openspec validate m07-synthetic-pit-accounting --strict` valid；PRD 对账 5 passed。
+- 边界：仅覆盖单次手续费维度的确定性压力测试与盈亏临界报告，不含滑点、冲击成本、成交量约束或正式 DEL-006/BT-010 验收；未 commit/push。
+
+## 2026-12-15 一期：本地确定性策略逻辑设计、代码生成与自检修复（RES-005/RES-006/RES-007，V2 第 2 优先级）
+- 范围：`openspec/changes/m11-synthetic-evolution` 任务 3.2 与 spec 新增 Requirement；MASTER_TODO_V2 M11 本地切片；PRD RES-005/RES-006/RES-007 未实现→部分（本地合成），统计 43/107/28/2/16；`docs/LOCAL-RESEARCH-RUNBOOK.md` 手工章节补 `run_local_strategy_forge.py`。
+- 代码：
+  - 新增 `poc/research/local_strategy_forge.py`：`design_strategy_logic` 按模式（`breakout`/`reversion`）与阈值/费用/初始资金/回撤上限参数校验生成确定性逻辑规则（入场/出场/风控描述）；`generate_strategy_code` 渲染含 `PARAMETERS`/`generate_signal`/`manage_position`/`check_risk` 的规范代码并通过既有 `validate_strategy_code` AST 守卫；`evaluate_strategy_function` 用受限 AST 解释器执行生成代码（不调用原生 `exec`/`eval`、仅白名单纯内置函数、步数上限、拒绝不支持语法）；`run_strategy_self_tests` 执行静态守卫、参数一致性、信号向量、持仓向量、风控向量五项自检；`repair_strategy_code` 仅做 CRLF 规范化、补末尾换行与用规范参数重写 `PARAMETERS`，不修复安全/语义缺陷；`forge_strategy` 串接设计→生成/候选→自检→最多一次机械修复并如实保留失败；`register_forged_strategy` 仅允许通过自检的代码经本地策略注册中心登记；`render_forge_markdown` 输出含非 AI 边界声明的自检报告与明细表。
+  - 新增 `scripts/run_local_strategy_forge.py`：`--mode`/`--threshold-ticks`/`--fee-per-change`/`--initial-cash`/`--max-drawdown-pct`、可选 `--candidate-code-file`/`--output`/`--report`/`--database`+`--strategy-id` 幂等登记；规格错误、候选不可读或自检未通过退出码 2。
+- 测试：新增 `tests/unit/test_local_strategy_forge.py` 23 项（非法规格参数化拒绝、双模式生成通过静态守卫与五项自检、受限解释器行为向量与边界、错误参数/缺接口/不安全代码检测、机械修复与不可修复边界、确定性、解释器拒绝不支持语法、Markdown 边界、登记拒绝失败代码与幂等、CLI 生成/修复/错误/登记幂等）；定向 23 passed；全量 `pytest tests/unit -q --basetemp %TEMP%\aqs-pytest-forge-full -p no:cacheprovider` → **1056 passed**（210.51s，exit 0，2026-12-15）；`ruff format/check` 本批文件通过；`openspec validate m11-synthetic-evolution --strict` valid；PRD 对账 5 passed。
+- 边界：纯本地确定性模板与受限解释器，不调用 AI/模型，不含自动测试用例生成、自动迭代流水线、真实代码执行沙箱或正式策略设计/生成/修复验收；未 commit/push。
+## 2026-12-15 一期：本地市场字段与代码映射、本地日线增量更新（DAT-005/DAT-006，V2 第 2 优先级）
+- 范围：`openspec/changes/m05-synthetic-pit-snapshots` 任务 2.0b 与 spec 新增 Requirement；MASTER_TODO_V2 M05-01 本地切片；PRD DAT-005 补证据、DAT-006 未实现→部分（本地合成）、DAT-008 补本地回退/交叉校验证据，统计 43/108/27/2/16；`docs/LOCAL-RESEARCH-RUNBOOK.md` 手工章节补 `run_local_incremental.py`；`docs/DATA-SOURCES.md` 增本地映射与增量摄取章节。
+- 代码：
+  - 新增 `poc/data/local_market_mapping.py`：`CANONICAL_FIELDS`（date/code/open/close/high/low/volume）与 `OPTIONAL_FIELDS`（amount/turnover/pct_change/change/amplitude）；`FIELD_ALIASES` 中英文列名别名表；`map_field_names` 大小写不敏感映射源列到规范字段（未知列忽略，重复规范列/空列名/缺必填字段拒绝，支持 `required` 子集）；`project_row` 按映射提取一行为规范字段字典（缺列/非文本拒绝）；`normalize_symbol` 支持 `SH600000`/`SH.600000`/`600000.SH`/裸 6 位（`SH` 6、`SZ` 0/2/3、`BJ` 4/8/92、`SH` 90），否则拒绝；`to_synthetic_instrument` 输出 `SYN_<code>`；`load_universe` 读取 UTF-8-SIG `code,name,status` CSV（六位码、非空名/状态、重复/空文件/坏表头拒绝）按规范代码索引。
+  - 新增 `poc/data/local_incremental.py`：`local_ingest_days`（`source_id, instrument, day, bar_digest, snapshot_id`，主键 source_id+instrument+day）；`bar_digest` 对标的/交易日/OHLC/成交量做 SHA-256；`ingest_local_daily_incremental` 校验 `source_id`/路径类型/带时区 `as_of`/正 `tick_size`，读取本地日线 CSV 并拒绝截止后不可用 bar，按标的排序检查重复日、同摘要跳过、异摘要抛修订冲突（先全量规划再写快照与摄取记录，冲突时不写入任何数据），新日冻结 `FrozenOHLCV(1, as_of, as_of, bar, tick_size)` 写入 `FrozenOHLCVStore` 并记录；`InstrumentIngestResult` 给出新增日/快照 ID/跳过数/前后水位；`render_incremental_result` 输出确定性中文摘要。
+  - 新增 `scripts/run_local_incremental.py`：`--csv`、`--database`、`--source-id`（默认 `TENCENT_DAILY_CSV`）、`--as-of`（`YYYY-MM-DD` 取当日 15:00 上海时间或 ISO datetime，无时区按上海时间），错误退出码 2。
+- 测试：新增 `tests/unit/test_m05_local_market_mapping.py` 与 `tests/unit/test_m05_local_incremental.py` 共 40 项（表头映射/项目化/符号规范化参数化/`universe.csv` 读取与校验/真实 `D://操盘//_bt//data//universe.csv` 冒烟（文件缺失跳过）；首次摄取、重摄幂等含更晚截止、追加仅新增并推进水位、修订冲突整批拒绝不写、重复日/截止前/偏离价位/坏 CSV、多标的按标的跟踪水位、`source_id` 隔离与参数校验、`bar_digest` 稳定性、渲染与 CLI 首次/重摄/追加/冲突/坏日期/缺文件）；定向 40 passed；全量见下；`ruff format/check` 本批文件通过；`openspec validate m05-synthetic-pit-snapshots --strict` valid；PRD 对账 5 passed。
+- 边界：仅本地表头/代码映射与基于本地 CSV 导出的确定性增量摄取机制；不含真实供应商自动采集与调度、交易日历/退市/历史成分、期货合约代码映射、Bronze/Silver/Gold 分层或正式 DAT-005/DAT-006 验收；未 commit/push。
+## 2026-12-15 一期：本地策略研究档案交付文档（DEL-001/DEL-002/DEL-003/DEL-009，V2 第 2 优先级）
+- 范围：`openspec/changes/m15-synthetic-research-handoff` 任务 4.8 与 spec 新增 Requirement；MASTER_TODO_V2 M15-01 本地切片；PRD DEL-001/DEL-003 补证据、DEL-002/DEL-009 未实现→部分（本地合成），统计 43/110/25/2/16；`docs/LOCAL-RESEARCH-RUNBOOK.md` 手工章节补 `run_local_strategy_dossier.py`。
+- 代码：
+  - 新增 `poc/research/local_strategy_dossier.py`：`DOSSIER_FORMAT="aqs-local-strategy-dossier-v1"`；`extract_strategy_parameters` 用 `ast.parse` + `ast.literal_eval` 读取顶层 `PARAMETERS` 字面映射（兼容普通赋值与注解赋值；缺省/重复/无值/非字面量/非字典/空/非字符串键/控制字符/非 JSON 兼容值拒绝，不执行代码）；`detect_strategy_interfaces` 返回实际定义的顶层必需接口函数；`build_local_strategy_dossier` 经 `LocalStrategyRegistry.get_version` 取版本，校验规范代码与摘要一致后汇总参数、接口、精确源代码、父版本、备注、前序版本数与迭代数；`strategy_dossier_digest` 对格式/元数据/参数/接口/源代码/计数做规范化 SHA-256；`render_local_strategy_dossier_markdown` 输出边界声明 + 1 策略说明书（参数确定性逻辑概要）+ 2 参数及运行配置（参数表与本地固定收盘夹具口径）+ 3 完整策略源代码（按源码最长反引号连自动加长围栏）+ 4 风险及适用条件说明书（费用敏感性/回撤约束/参数变更/适用与停用条件随已声明参数变化）+ 附录版本沿革；`write_local_strategy_dossier` 校验路径与库存在。
+  - 新增 `scripts/run_local_strategy_dossier.py`：`--database`/`--strategy-id`/`--version`/可选 `--output`；无 `--output` 输出完整 Markdown，有则写文件并打印策略编号/代码摘要/档案摘要/写入路径；错误退出码 2。
+- 测试：新增 `tests/unit/test_local_strategy_dossier.py` 25 项（模板与锻造代码参数提取、12 组坏 `PARAMETERS` 参数化拒绝、接口检测与坏代码、模板版本档案字段、版本链与研究迭代计数、档案摘要确定性与敏感性、缺失版本/非法参数/坏注册表、篡改代码摘要与非法导入改写、缺参数/缺接口原始记录拒绝、模板与锻造档案渲染内容及风险分支、含反引号源码围栏加长、非档案渲染拒绝、CLI 标准输出/写文件/缺版本/零版本/缺库/缺参）；定向 25 passed；全量见下；`ruff format/check` 本批文件通过；`openspec validate m15-synthetic-research-handoff --strict` valid；PRD 对账 5 passed。
+- 边界：本地档案只重述注册版本、静态参数与确定性风险说明，不运行策略、不补充回测结果；正式交付档案审核、真实研究交付与独立审定留二期；未 commit/push。
+## 2026-12-15 一期：本地合成合约换月机制（BT-006，V2 第 2 优先级）
+- 范围：`openspec/changes/m07-synthetic-pit-accounting` 任务 3.16 与 spec 新增 Requirement；MASTER_TODO_V2 M07 本地切片；PRD BT-006 未实现→部分（本地合成），统计 43/111/24/2/16；`docs/LOCAL-RESEARCH-RUNBOOK.md` 手工章节补 `run_local_rollover.py`。
+- 代码：
+  - 新增 `poc/backtest/local_rollover.py`：`ROLLOVER_FORMAT="aqs-local-rollover-v1"`；`simulate_contract_rollover` 校验两组合法 `SyntheticBar` 序列（非空、单合约、严格按 `available_at` 升序、无重复交易日）、两合约不同、决策日为 `YYYY-MM-DD` 且为两合约共同交易日、单位正整数、单腿费用非负整数；取决策日之后首个共同交易日收盘执行平旧开新，跳过仅一侧有数据的交易日；输出决策日/执行日、决策日双方收盘、执行日旧平仓价/新开仓价、价差（新−旧）、换月前现金净变化 `(旧−新)×单位`、两腿合计费用 `2×单腿费用`、扣费后净现金变化；不使用执行日之后数据；`rollover_evidence`/`rollover_digest` 输出规范 JSON 与 SHA-256，`render_rollover_markdown` 输出含边界声明与证据摘要的中文 Markdown。
+  - 新增 `scripts/run_local_rollover.py`：`--old-csv`/`--new-csv`/`--decision-day`/`--units`（默认 1）/`--fee-per-leg`（默认 0）/可选 `--output`；本地日线 CSV 读取失败或换月拒绝退出码 2。
+- 测试：新增 `tests/unit/test_local_rollover.py` 13 项（决策日收盘与下一共同收盘执行及金额、跳过非共同交易日、最后共同日/非共同日/非法日期拒绝、未来 bar 不改变结果与摘要、非法序列/混合合约/乱序/重复/同合约/单位与费用参数拒绝、证据规范 JSON 与摘要敏感、Markdown 边界与数值、CLI 标准输出/写文件/最后日/负费用/缺文件/缺参）；定向 13 passed；全量见下；`ruff format/check` 本批文件通过；`openspec validate m07-synthetic-pit-accounting --strict` valid；PRD 对账 5 passed。
+- 边界：仅本地合成/本地导出双合约日线的换月机制切片，不含真实期货合约、交易所日历、保证金、合约乘数、多合约连续拼接或 BT-006 正式验收；未 commit/push。
+## 2026-12-15 一期：本地研究假设模板候选生成（RES-001，V2 第 2 优先级）
+- 范围：`openspec/changes/m15-synthetic-research-handoff` 任务 4.9 与 spec 新增 Requirement；MASTER_TODO_V2 M15/M06 本地切片；PRD RES-001 未实现→部分（本地合成），统计 43/112/23/2/16；`docs/LOCAL-RESEARCH-RUNBOOK.md` 手工章节补 `run_local_hypothesis.py`。
+- 代码：
+  - 新增 `poc/research/local_hypothesis_templates.py`：`HYPOTHESIS_FORMAT="aqs-local-hypothesis-candidate-v1"`、`TEMPLATES=("momentum","reversion","range_breakout")`、`TEMPLATE_LABELS`；`generate_hypothesis_candidate` 校验 `csv_path` 为 `Path`、模板合法、`lookback_days`/`horizon_days` 1..250、`threshold_ticks` 1..100000（拒绝 bool/非整数），读取本地日线 CSV（坏 CSV/缺文件包装错误），要求单标的且日线数不少于回看+1，读取文件 SHA-256 作为来源摘要，按模板生成中文假设陈述并计算 `CAND-<12位>` 候选编号（规范化 JSON 摘要，区别于人工登记 `HYP-`）；`candidate_evidence`/`candidate_digest` 输出规范 ASCII JSON 与 SHA-256；`render_hypothesis_markdown` 输出含非 AI/非预注册/非人工确认边界、参数、来源区间与证据摘要的 Markdown。
+  - 新增 `scripts/run_local_hypothesis.py`：`--csv`/`--template`（argparse choices）/`--lookback-days`/`--horizon-days`/`--threshold-ticks`/可选 `--output`；无输出打印 Markdown，写文件时打印候选编号、证据摘要与路径；错误退出码 2。
+- 测试：新增 `tests/unit/test_local_hypothesis_templates.py` 8 项（三模板参数化陈述与元数据、跨路径确定性与参数敏感性、证据规范 JSON 与摘要、Markdown 边界与内容、坏路径/模板/参数/短历史/多标的/坏 CSV 拒绝、CLI 标准输出/写文件/坏模板/短历史/坏参数/缺文件/缺参）；定向 8 passed；全量见下；`ruff format/check` 本批文件通过；`openspec validate m15-synthetic-research-handoff --strict` valid；PRD 对账 5 passed。
+- 边界：纯本地模板填充，不调用 AI/模型、不根据收益验证假设，不构成 RES-001 正式 AI 自主生成验收；候选须人工确认后另行登记；未 commit/push。
+## 2026-12-15 一期：本地复现说明（DEL-010，V2 第 2 优先级）
+- 范围：`openspec/changes/m15-synthetic-research-handoff` 任务 4.10 与 spec 新增 Requirement；MASTER_TODO_V2 M15 本地切片；PRD DEL-010 补证据（保持部分（本地合成）），统计不变 43/112/23/2/16；`docs/LOCAL-RESEARCH-RUNBOOK.md` 手工章节补 `run_local_reproducibility.py`。
+- 代码：
+  - 新增 `poc/research/local_reproducibility_note.py`：`REPRODUCIBILITY_FORMAT="aqs-local-reproducibility-note-v1"`；`FileFingerprint`/`LocalReproducibilityNote`；`build_reproducibility_note` 校验数据文件非空、项为 `Path`、文件可读，计算 SHA-256 与字节数并按文件名排序，同类及跨类文件名重复拒绝，依赖文件可为空；环境字段缺省取 `platform.python_version()/system()/machine()`，显式覆盖须非空字符串、无控制字符且不超过 120 字符；`note_evidence`/`note_digest` 输出规范 ASCII JSON 与 SHA-256；`render_reproducibility_markdown` 输出数据文件表、依赖文件表（或未提供）、运行环境、复现约定与本地机制边界声明的 Markdown。
+  - 新增 `scripts/run_local_reproducibility.py`：可重复 `--data`（必需）、可重复 `--dependency`（可选）、可选 `--output`；无输出打印 Markdown，写文件时打印证据摘要与路径；错误退出码 2。
+- 测试：新增 `tests/unit/test_local_reproducibility_note.py` 6 项（文件指纹与显式环境、缺省当前环境、证据规范 JSON 与摘要对数据/环境/依赖敏感、坏路径/空数据/缺文件/重复名/跨类同名/坏环境字段拒绝、Markdown 表格与边界与无依赖分支、CLI 标准输出/多文件写文件/缺文件/缺参）；定向 6 passed；全量见下；`ruff format/check` 本批文件通过；`openspec validate m15-synthetic-research-handoff --strict` valid；PRD 对账 5 passed。
+- 边界：仅本地文件指纹与环境记录，不安装依赖、不核验数据授权/许可，不构成正式交付档案或 DEL-010 正式验收；未 commit/push。
+
+## 2026-12-15 一期本地机制收尾核对
+
+- 本次自动连续开发共 11 批：RES-011、RES-002/RES-003、RES-008/RES-009/RES-014、DAT-001–004、BT-010、RES-005–007、DAT-005/DAT-006、DEL-001/002/003/009、BT-006、RES-001、DEL-010；均为本地合成/本地导出数据的确定性机制切片，未 commit/push，未解除任何 OPEN/DEFERRED 项。
+- 校验快照：全量 `pytest tests/unit` **1148 passed**（p311，186.99s，exit 0）；PRD 对账测试 5 passed；OpenSpec 全量严格校验 **28 passed / 0 failed**；`git diff --check` exit 0；无删除文件；本批新增/修改文件均通过 `ruff format/check`。
+- PRD 审计统计（`docs/PRD-REQUIREMENT-EVIDENCE-AUDIT.md`）：已验证（本地合成）43 项、部分（本地合成）112 项、未实现 23 项、阻塞（外部依赖）2 项、待决策 16 项，合计 196 项。
+- 剩余 23 项未实现集中在：AI 自主类（AGT-002 AGT-010 AUT-001 AUT-002 AUT-006 BUD-003 BUD-010）、正式安全/灾备类（SEC-004 SEC-005 SEC-007 SEC-008 SEC-013 AT-005 AT-027）、真实界面/体验指标（NFR-001 NFR-002 NFR-013 NFR-014 AT-016 AT-017）、正式审计/评价/研究方向入口（AUD-009 AT-002 AT-007）；均未以本地合成替代正式验收，按一期/二期范围口径统一留待二期或后续真实能力接入。
+- 待决策参数（TBD-006/007/009/016）仍为占位非最终默认值；正式数据授权/再分发（B05）、真实身份/凭证（B07）、正式供应链（B02/B09）、正式发布/灾备/72h 稳定性与 M17-V 正式总验收均标记 `DEFERRED（二期）`，不影响一期个人本地研究与多 Agent 本地协作使用。
+- 收尾结论：一期「个人量化研究系统 + 多 Agent 交流协作」的本地可交付机制切片已按 V2 优先级完成；后续如需继续，只剩需要真实模型/真实授权数据/正式基础设施或人工决策的事项，不再用本地模板冒充 AI/真实能力。
+## 2026-12-15 一期：按角色配置模型 API 的本地配置页面与安全密钥存储（SEC-005/AGT-003，用户新增需求）
+- 范围：`openspec/changes/m12-readonly-console` 任务 1.17 与 Requirement；`m03-offline-model-gateway` 任务 2.1c 与 Requirement；MASTER_TODO_V2 M12-01 本地切片；PRD SEC-005 未实现→部分（本地合成）、AGT-003/BUD-001 补证据，统计 43/113/22/2/16；`docs/LOCAL-RESEARCH-RUNBOOK.md` 手工章节补模型配置页说明。
+- 代码：
+  - 新增 `poc/security/model_secret_store.py`：`LocalModelSecretStore` 以 Windows 当前用户 DPAPI（`CryptProtectData`/`CryptUnprotectData`，经 ctypes）加密保存 API 密钥到受限权限文件，核心逻辑不写数据库；非 Windows 使用 0600 文件 + 明确 `file-permissions-0600` 标记；`mask_api_key` 仅显示末 4 位；校验 secret id（防路径穿越）与密钥长度/控制字符，未知/损坏文件拒绝。
+  - 新增 `poc/model_gateway/role_model_config.py`：`PROVIDER_PRESETS`（openai_compatible/deepseek/dashscope/ollama/custom）；`RoleModelConfigService.list_roles/get_role/update_role/test_connection`；每角色一条配置与修订号、`role_model_configs`/`role_model_config_audits` 表（审计只记非敏感摘要）；校验 agent（A00–A09）、provider、base_url（HTTPS 或本机回环 HTTP，禁止内嵌凭证/查询/片段/空白）、model、temperature 0–2、max_tokens 1–200000、timeout 1–300、actor、密钥必须性（启用需密钥提供方前必须已配置密钥）；`test_connection` 发最小 `/chat/completions` 请求，urllib 禁用环境代理与重定向，对 HTTP/网络/超时/无效结构返回中文错误并清洗密钥与控制字符，缺失配置/密钥失败均有明确结果。
+  - 新增 `poc/dashboard/model_config_service.py`：`build_model_config_service` 与 `register_model_config_routes` 注册 `GET /api/v1/dashboard/model-config`、`PUT .../{agent_id}`、`POST .../{agent_id}/test`；错误 400、数据库异常 503；`overview_service.create_app` 新增 `model_config_database`/`model_secrets_dir` 参数（默认 `model-config.sqlite3` 与 `model-secrets/`），`scripts/run_dashboard_service.py` 新增对应命令行参数。
+  - 前端：`frontend/src/contract.ts` 增 `modelConfigPath`、`ModelProviderPreset`/`AgentModelConfig`/`ModelConfigSnapshot` 与严格解析；新增 `frontend/src/ModelConfigPanel.tsx`（十角色卡片：状态徽标、提供方预设联填、Base URL、模型、温度、最大 Token、超时、启用、密钥密码录入与清除、保存与测试连接、结果/错误提示）；`main.tsx` 增“模型配置”导航，`style.css` 增卡片与表单样式；页头改为“本地控制台 · 仅本机”。
+- 测试与构建：新增 `tests/unit/test_role_model_config.py` 40 项（DPAPI 存储往返/明文不落文件/掩码/删除/损坏拒绝、参数化非法密钥与秘密 ID、默认十角色与不建库、保存/保留/清除密钥与审计、启用前密钥校验、Ollama 免密钥、参数化配置校验 17 组、本地 Mock HTTP 成功/401 脱敏/302 拒绝重定向/无效响应/缺失密钥/超时/网络错误、FastAPI 列表/保存/测试/400 分支与明文不入库）；定向 40 passed；`ruff format/check` 通过；`frontend` 执行 `npm run build`（`tsc --noEmit && vite build`）通过；启动本地控制台后实测 `GET /api/v1/dashboard/model-config` 返回 10 角色/5 提供方/DPAPI 保护并截图核对“模型配置”页面渲染。未重跑浏览器 E2E 套件。
+- 边界：仅按角色保存模型配置与连通测试，尚未把角色配置接入真实模型调用、讨论/假设生成流程或动态路由（下一批）；密钥为本地用户级保护，不是正式 KMS/轮换/吊销审计；控制台写接口仅面向本机回环，无正式身份认证（B07 二期）；未 commit/push。
+## 2026-12-16 按角色模型调用接线（AGT-003/BUD-001/SEC-005/RES-001 模型辅助切片）
+- 范围：`openspec/changes/m03-offline-model-gateway` 任务 2.1d 与 Requirement；`m04-task-state-machine` 任务 15.1 与 Requirement；`m15-synthetic-research-handoff` 任务 4.11 与 Requirement；MASTER_TODO_V2 M12/M13/M15 本地切片；PRD AGT-003/BUD-001/SEC-005/RES-001 补证据（状态不变，统计 43/113/22/2/16）；`docs/LOCAL-RESEARCH-RUNBOOK.md` 手工章节更新 `run_local_hypothesis.py` 并新增 `run_local_discussion.py`。
+- 代码：
+  - 修改 `poc/model_gateway/role_model_config.py`：新增公共 `record_audit(agent_id, action, actor, detail)`，`_record_audit` 复用；审计写入失败不影响调用方。
+  - 新增 `poc/model_gateway/role_router.py`：`RoleMessage`/`RoleModelReply`/`RoleModelRouter`；`messages_digest` 对规范化消息做 SHA-256；`preflight`/`_resolve` 校验角色已配置且启用、从 `LocalModelSecretStore` 读取 `role-model-<agent>` 密钥、需要密钥提供方缺密钥或密钥损坏即拒绝；`invoke` 校验操作人长度与控制字符、消息 1–32 条/单条 ≤32000 字/总长 ≤64000 字/角色仅 system|user|assistant/拒绝控制字符，发送 `model/messages/temperature/max_tokens/stream=false` 到 `{base_url}/chat/completions`，HTTP 3xx 拒绝、非 2xx 解析错误并脱敏、超时/网络/非法响应（非 JSON、choices 缺失、空内容、超 32000 字）分类为 `RoleCallFailed`；严格解析 `usage` 整数 Token（非法则置空）；每次调用记录 `invoked` 审计（ok/provider/model/statusCode/latencyMs/promptDigest/responseDigest/inputTokens/outputTokens/reason），不含密钥/提示词/正文。
+  - 新增 `poc/research/llm_hypothesis.py`：`build_hypothesis_messages` 以 A02 角色构造 system/user 提示词；`parse_llm_statement` 支持单个 ```json 代码块并严格校验仅含 `statement` 键的 JSON（10–600 字、单行、无控制字符）；`generate_hypothesis_with_model` 生成模板基线候选后调用角色模型，成功时 `replace` 出带来源摘要的新 `CAND-` 编号与 `engine=llm`，`RoleCallFailed` 或输出非法且 `fallback=True` 时返回原模板候选与 `call_failed:`/`invalid_output:` 原因；`RoleCallRejected`（未配置/停用/缺密钥）与输入非法直接拒绝不回退；`generation_evidence`/`generation_digest`/`render_generation_markdown` 输出规范证据与含来源/回退原因/边界的 Markdown。
+  - 修改 `scripts/run_local_hypothesis.py`：新增 `--engine template|llm`（默认 template 保持原行为）、`--model-config-database`、`--model-secrets-dir`、`--agent-id`（默认 A02）、`--actor`；`--engine llm` 缺少配置库/密钥目录或角色不可用、参数错误退出码 2。
+  - 新增 `poc/scheduler/discussion_llm.py`：`build_discussion_messages` 构造含角色职责、主题/目标/结束条件/轮次、最近 20 条发言（单条截断 300 字）的提示词；`parse_llm_claim` 严格解析仅含 `claim` 键 JSON（3–2000 字、单行、无控制字符）；`generate_statement_with_role_model` 校验 OPEN 会话、声明参与者与可选 `evidence_refs` 元组，调用该角色模型并把校验通过的 claim 经 `SyntheticDiscussion.statement` 写入；非法输出/调用失败/角色不可用/会话非 OPEN/非参与者/参数非法均拒绝且不写入。
+  - 新增 `scripts/run_local_discussion.py`：`--database`/`--topic`/`--goal`/`--end-condition`/`--participants`/`--max-rounds`/`--model-config-database`/`--model-secrets-dir`/可重复 `--evidence-ref`/`--actor`；开场前预检全部参与角色，逐角色生成并打印发言，关闭当前轮次并打印状态/阻塞原因/轮次；错误退出码 2。
+- 测试：新增 `tests/unit/test_role_router.py` 30 项（角色配置路由与元数据、多角色独立端点/模型/密钥、预检与未配置/停用/缺密钥/损坏密钥/Ollama 无密钥、9 组消息校验与 5 组操作人校验、HTTP 错误/重定向脱敏、超时/网络错误、7 组非法响应体、可选 usage、摘要确定性与敏感、审计不含密钥/正文）；新增 `tests/unit/test_llm_hypothesis.py` 26 项（模型生成来源与证据、提示词元数据、确定性与敏感、代码块、14 组非法 schema 参数化拒绝、非法输出回退、调用失败回退与 `fallback=False`、角色不可用不回退、输入校验、Markdown 边界、CLI 正常/回退/未配置/缺参）；新增 `tests/unit/test_discussion_llm.py` 24 项（角色发言写入与摘要、两角色各用自身模型并看到前序发言、代码块、12 组非法输出拒绝不写入、调用失败/未配置/停用、已阻塞/已废弃/非参与者/不存在会话/非法参数拒绝、消息上下文截断、CLI 按角色运行/阻塞原因/预检失败不建库/数据库记录）。定向 `pytest tests/unit/test_role_router.py tests/unit/test_llm_hypothesis.py tests/unit/test_discussion_llm.py tests/unit/test_role_model_config.py` 120 passed；全量见下；ruff format/check 本批文件通过；OpenSpec `m03`/`m04`/`m15` 严格校验与全量 `--strict` 见下；PRD 对账 5 passed。
+- 边界：模型调用使用用户配置的 OpenAI 兼容端点与操作员密钥（本地 DPAPI 存储），测试仅用本地 mock HTTP 服务、不发起真实外部请求；模型输出仅生成假设陈述或讨论发言，经严格 schema 校验，假设生成失败确定性回退模板，不构成验证结论、预注册、人工确认或投资建议；不含模型自动降级、费用预算/Token 配额接线、正式 KMS/身份与正式验收；未 commit/push。
+## 2026-12-16 模型配置最近调用记录接口与页面展示（AGT-003/SEC-005）
+- 范围：`openspec/changes/m12-readonly-console` 任务 1.18 与 Requirement；PRD AGT-003/SEC-005 补证据（状态不变，统计 43/113/22/2/16）；`docs/LOCAL-RESEARCH-RUNBOOK.md` 更新模型配置页说明。
+- 代码：
+  - 修改 `poc/model_gateway/role_model_config.py`：新增 `MODEL_AUDIT_FORMAT="aqs-role-model-audit-v1"` 与 `RoleModelConfigService.list_audits(agent_id=None, limit=20)`，校验 `limit` 为 1..100 整数及角色合法性，缺失库或缺失审计表返回空且不创建文件，按 `audit_id` 倒序查询并支持按角色过滤，损坏 `detail_json` 容错为空对象，返回 `auditId`/`agentId`/`action`/`actor`/`detail`/`createdAt`。
+  - 修改 `poc/dashboard/model_config_service.py`：新增 `GET /api/v1/dashboard/model-config/audits`（`agent_id` 可选、`limit` 1..100 查询参数），未知角色 400、越界/非整数 `limit` 422、数据库异常 503，返回 `format` 与 `audits`。
+  - 修改前端 `frontend/src/contract.ts`（新增 `modelAuditPath`、`ModelCallAudit`、`parseModelAuditList` 严格解析）、`frontend/src/ModelConfigPanel.tsx`（并行读取配置与最近 20 条记录，新增“最近调用记录”区展示角色标签、动作中文、结果摘要含提供方/模型/HTTP 状态/耗时/可选 Token 与失败原因码、操作人与时间；记录读取失败仅提示不可用不影响配置区）、`frontend/src/style.css`（列表样式）。
+- 测试：新增 `tests/unit/test_role_model_audits.py` 14 项（缺失库只读且不建文件、缺表空、`limit` 7 组参数化拒绝、未知角色拒绝、排序/过滤/明细解析/不含密钥、损坏 `detail_json` 容错、审计接口列表与过滤且无密钥、缺库空/未知角色 400/越界或非整数 limit 422）；定向 `pytest tests/unit/test_role_model_audits.py tests/unit/test_role_model_config.py tests/unit/test_role_router.py` 84 passed；全量见下；ruff format/check 通过；前端 `npm run build`（tsc + vite）通过；OpenSpec `m12-readonly-console` 严格校验与全量 `--strict` 见下；PRD 对账 5 passed。
+- 边界：仅只读展示非敏感审计摘要，不含费用估算/完整账单/导出/审计合规验收；未 commit/push。
+
+## 2026-12-16 本机个人使用 Docker Compose 运行封装（M16-01 本地切片，基础设施）
+- 范围：`MASTER_TODO_V2.md` M16-01 本地切片；`docs/LOCAL-RESEARCH-RUNBOOK.md` 新增 8.1 Docker 本机运行与脚本 `--host` 说明；不涉及 PRD 需求状态变化（统计保持 43/113/22/2/16），未改 OpenSpec。
+- 配置与代码：
+  - 新增 `infrastructure/app/Dockerfile`（多阶段：`node:22.23.1-bookworm-slim@sha256:6c74...` 构建前端，`python:3.11-slim@sha256:7032...` 运行；容器内 `npm ci && npm run build` 与 `pip install --no-cache-dir --no-compile -r /tmp/requirements.txt`；非 root 用户 `10001:10001`；只复制 `poc`/`scripts`/`config`/前端 `dist`；`/data` 与 `/data/model-secrets` 为 `0700`；`EXPOSE 8770`、`HEALTHCHECK`、默认 CMD 以 `--host 0.0.0.0` 启动 `run_dashboard_service.py` 并指向 `/data` 各库）、`infrastructure/app/requirements.txt`（18 个精确 `==` 版本，与 `pyproject.toml` 声明依赖一致）。
+  - 新增 `infrastructure/compose.app.yaml`：单服务 `console`，端口仅 `127.0.0.1:${AQS_CONSOLE_PORT:-8770}:8770`，命名卷 `aqs-local-console-data:/data`，`read_only: true` + `tmpfs /tmp`，`cap_drop: ALL`，`no-new-privileges:true`，`mem_limit: 512m`/`cpus: 1.0`/`pids_limit: 128`，健康检查、日志轮转、`restart: unless-stopped`；无任何密钥环境变量/Compose secrets。
+  - 新增根 `.dockerignore`：排除 `.git`、`.secrets`、`.env*`、`artifacts`、`.venv`、`.tools`、`docs`、`tests`、`openspec`、`frontend/node_modules`、`frontend/dist`、`*.sqlite*` 等，仅保留源码/前端清单/应用镜像配置作为构建输入。
+  - 修改 `scripts/run_dashboard_service.py`、`scripts/run_chat_service.py`：抽出 `build_parser()`，新增 `--host`（`choices=("127.0.0.1", "0.0.0.0")`，默认 `127.0.0.1`），`uvicorn.run(..., host=args.host)`；本机默认回环不变，`0.0.0.0` 仅容器内配合仅回环端口映射显式使用。
+- 测试与构建：新增 `tests/unit/test_app_container_packaging.py` 7 项（两脚本 `--host` 默认/显式/非法值拒绝；Compose 仅回环发布、加固项、单服务、无密钥；Dockerfile 双阶段摘要固定、非 root、产物/CMD/HEALTHCHECK；requirements 精确锁定并覆盖 `pyproject` 声明依赖；`.dockerignore` 排除项）；定向 7 passed；全量 `pytest tests/unit` **1289 passed in 227.48s**；ruff format/check 通过；`docker compose -p aqs-app -f infrastructure/compose.app.yaml config --quiet` 通过；`docker compose ... up -d --build` 构建并启动成功；实测 `GET /api/v1/dashboard/overview`、`/api/v1/dashboard/model-config`、`/api/v1/dashboard/model-config/audits`、`/api/chat/room` 与静态 JS/CSS 均 200，健康状态 `healthy`，容器 `User=10001:10001`、`ReadOnly=true`、`CapDrop=[ALL]`、端口仅 `127.0.0.1:8770`，容器内写 `/app` 被只读拒绝，容器内密钥存储为 `file-permissions-0600` 且往返成功（文件 `0o600`、目录 `0o700`、文件不含明文）；`git diff --check` exit 0；OpenSpec 全量 `--strict` 28/28；未 commit/push。
+- 边界：仅本机个人使用封装，不是正式发布物，也不构成 M16/M17 验收；控制台无身份认证（B07 属二期）故强制只发布回环地址；容器内无 Windows DPAPI，密钥存储回退 `0600` 文件而非正式 KMS；单服务内含群聊路由共享 SQLite，未做多实例、高可用、正式备份恢复演练、供应链签核或 72 小时稳定性验证。
+- 2026-12-16 模型配置调用记录分页（`m12-readonly-console` 1.19）：`poc/model_gateway/role_model_config.py` 的 `list_audits(..., offset=0)` 支持非负整数偏移分页（非法偏移拒绝），新增 `count_audits(agent_id=None)` 统计匹配总数（缺失库/表返回 0 且不建文件）；`poc/dashboard/model_config_service.py` 的 `GET /api/v1/dashboard/model-config/audits` 新增 `offset` 查询参数（`>=0`，非法 422）并在响应中返回 `total`/`limit`/`offset`；前端 `frontend/src/{contract.ts,ModelConfigPanel.tsx,style.css}` 改为每页 10 条分页展示（当前页/总页数/总条数、上一页/下一页边界禁用、翻页重读、保存后回第一页、越界回退最后一页）；`tests/unit/test_role_model_audits.py` 扩至 22 项通过，全量单元测试 1297 passed，OpenSpec 全量 `--strict` 28/28，`frontend` 构建通过；未 commit/push。边界：仍为只读非敏感审计摘要分页，不含费用估算、导出或正式审计合规验收。
+- 2026-12-16 模型配置角色卡片折叠（`m12-readonly-console` 1.20）：模型配置页角色卡片默认收起，仅显示角色名/职责/状态徽标与当前配置摘要（提供方 · 模型 · Base URL，未配置提示点击“配置”）；点击“配置”后在卡片内展开表单、参数、保存/测试按钮与修订元信息（`aria-expanded`/`aria-controls`），展开时卡片占满整行，点击“收起”恢复摘要，保存或测试后的提示保留在展开卡片内，刷新重读配置不强制折叠；`frontend/src/{ModelConfigPanel.tsx,style.css}` 新增折叠交互与样式，`frontend/test/{models.spec.ts,fixture-server.mjs}` 新增 2 项 e2e 通过、前端 e2e 全量 43 项通过，`npm run build` 通过；Docker 容器重建后页面可用；未 commit/push。边界：纯本地页面交互改进，不改变配置存储、校验、调用路由或审计契约。
+- 2026-12-16 调用记录迁出模型配置为独立页（`m12-readonly-console` 1.21）：新增 `frontend/src/ModelAuditPanel.tsx`（“调用记录”页：只读审计列表、分页、总数、边界禁用、不可用提示与重新读取），`frontend/src/ModelConfigPanel.tsx` 移除内嵌调用记录区块及相关状态（专注角色配置卡片，提示指向左侧“调用记录”），`frontend/src/main.tsx` 新增 `#model-audits` 导航与路由，`frontend/src/style.css` 清理旧内嵌样式；`frontend/test/{model-audits.spec.ts,models.spec.ts,fixture-server.mjs}` 新增独立页分页/配置页不再内嵌/不可用恢复 3 项 e2e（夹具提供 12 条合成分页数据），定向 5 项通过，`npm run build` 通过；Docker 容器重建后验证页面；未 commit/push。边界：仅页面拆分，审计接口、数据表、分页参数与非敏感摘要契约不变。
+- 2026-12-16 公共群聊浮窗可收起（`m12-readonly-console` 1.22）：`frontend/src/ChatPanel.tsx` 将群聊浮窗默认改为收起，收起态仅显示右下角“公共群聊”紧凑恢复按钮（`aria-expanded`/`aria-controls`）；展开后在面板标题栏右侧提供“收起群聊”按钮并移除面板外的悬浮切换按钮；展开/收起偏好写入 `localStorage`（键 `aqs.chat.open`，存储不可用仅保留当前页面状态），刷新后保持；`useChat` 仍随页面挂载保持连接与草稿，消息加载/发送/历史/跨中心导航行为不变；`frontend/src/style.css` 增加圆角浮窗按钮、标题栏操作区与收起按钮样式；`frontend/test/chat.spec.ts` 调整既有 4 项用例（先展开群聊）并新增默认折叠/展开/收起/刷新记忆与展开后刷新保持用例，定向 6 项通过，Playwright 全量 48 项通过，`npm run build` 通过；未 commit/push。边界：仅前端浮窗交互与本地偏好记忆，不改变群聊接口、WebSocket 协议、消息存储或角色模型调用范围。
+
+## 2026-12-16 通达信扩展市场期货日线只读解析与导出（本地数据接入切片）
+- 范围：只读解析用户本机通达信 `vipdoc/ds/lday` 期货日线并导出 CSV；仅本地工具与数据接入切片，不改变研究/回测流程，不代表 BT-006 正式换月验收或 M05 正式数据准入。
+- 代码：新增 `poc/data/tdx_futures_daily.py` 与 `scripts/run_local_futures_import.py`（`--list` / `--export-main` / `--export-all` / `--contracts`，默认源目录 `D:\tongdaxin\vipdoc\ds\lday`、输出 `artifacts/tdx-futures`）；解析 32 字节记录 `<I4f2iI`（日期、O/H/L/C float32、成交量、持仓量、末字段疑似结算价），价格规范两位小数，校验空文件/截断/非法日期/非递增日期/OHLC 不一致/负成交量或持仓/非法结算价；排除非期货前缀 42，异常文件跳过并列明、退出码 2。
+- 真实数据：`--list` 1149 个文件、可用 1124 个、跳过 25（前缀 42 共 24 个；`29#BBL9.day` row 647 OHLC 不一致），可用 593,365 条、2009-12-01~2026-12-16，主力连续 87 个中 86 个可用；`--export-main` 导出 86 个 CSV、201,433 条至 `artifacts/tdx-futures`（被 gitignore），退出码 2 仅因 BBL9 异常跳过。
+- 测试：新增 `tests/unit/test_tdx_futures_daily.py` 18 项通过（真实 float32 精度归一、月合约无结算价、非期货/坏名/空/截断/乱序/重复日期/OHLC/负量/负结算拒绝、扫描分类与清单、CSV 导出含空结算价、CLI 清单/主连导出/指定合约与错误分支）；ruff check/format 通过；文档更新 `docs/DATA-SOURCES.md`、`docs/LOCAL-RESEARCH-RUNBOOK.md`；未 commit/push。
+
+## 2026-12-16 公共群聊自然语言 A00 角色模型规划与本地研究执行闭环（M14-01.o，本地切片）
+- 范围：`openspec/changes/m14-public-chat-core` 任务 1.16 与 spec 新增两个 Requirement；`MASTER_TODO_V2.md` M14-01.o；PRD CHAT-006/CHAT-012 补证据（状态保持部分（本地合成），审计统计不变 43/113/22/2/16）；`docs/LOCAL-RESEARCH-RUNBOOK.md` 第 8 / 8.1 节更新聊天服务参数、群聊研究用法与数据挂载说明。
+- 代码：
+  - 新增 `poc/chat/nl_planner.py`：固定系统提示词构造与严格 JSON 解析（仅 `{"action":"none"}` 或 `{"action":"research","market":"futures|stock","instrument":"<原文品种或代码>"}`，拒绝代码块外文本/额外字段/非法市场/控制字符/超长字段，模型不得指定工具/路径/代码/任务 ID/交易动作）；`plan_chat_message` 经 `RoleModelRouter.invoke(A00)` 调用并复用 `invoked` 审计。
+  - 新增 `poc/chat/instrument_resolver.py`：只读解析本地通达信期货主连 `*L9.day`（84+ 品种别名、代码、主连名，股指/国债歧义组列出候选）与股票 CSV（6 位代码、SH/SZ/BJ 前缀、路径穿越拒绝），目录缺失/未知/歧义均不抛异常且不建任务。
+  - 新增 `poc/research/local_futures_research.py`：复用合成 PIT 快照、冻结协议与合成实验登记执行固定阈值期货研究，输出 `aqs-local-futures-close-experiment-v1` 证据。
+  - 新增 `poc/chat/research_executor.py`：`LocalResearchExecutor` 校验类型化请求与合约一致性，取最近 250 根日线执行期货/股票本地研究并写 Markdown 报告（含边界声明），返回摘要/报告路径/证据摘要。
+  - 新增 `poc/scheduler/task_requests.py`：同库持久化 `aqs_task_requests` 与 `aqs_task_results`，校验 kind/payload/摘要/digest/summary 单行；`poc/scheduler/local_worker.py` 与 `poc/chat/task_execution.py` 支持 `request_executor`（未配置时跳过带请求任务，异常记为失败）。
+  - 新增 `poc/chat/natural_language.py` 并在 `poc/chat/public_chat_service.py` 接入：仅人类文本且确定性指令解析失败后后台调用 A00；`none` 不发言；解析成功创建普通 M04 任务、保存请求、记录来源消息链接、发 A00 确认并 tick 执行；歧义/失败只发澄清或 `SYSTEM` 失败卡不建任务；确定性指令优先且不调用模型。`poc/chat/task_receipts.py` 回执卡片新增研究摘要、报告路径与证据摘要。
+  - 控制台/脚本/容器：`poc/dashboard/overview_service.py` 配置模型路由与本地数据目录；`scripts/run_chat_service.py` 新增 `--model-config-database`/`--model-secrets-dir`/`--tdx-futures-dir`/`--stock-csv-dir`/`--research-out-dir`；`scripts/run_dashboard_service.py` 新增 `--tdx-futures-dir`/`--stock-csv-dir`/`--research-out-dir`；`infrastructure/compose.app.yaml` 增加两个只读 bind mount（默认 `D:/tongdaxin/vipdoc/ds/lday` → `/data/tdx-futures/lday`、`D:/操盘/_bt/data` → `/data/stocks`，可用 `AQS_TDX_FUTURES_DIR`/`AQS_STOCK_CSV_DIR` 覆盖），`tests/unit/test_app_container_packaging.py` 同步卷断言。
+- 测试：新增 `tests/unit/test_m14_nl_research.py` 34 项（规划严格解析与提示词、A00 审计与失败传播、品种解析期货/股票/歧义/缺目录/路径穿越、期货实验证据与重复摘要、执行器成功/失败/篡改/股票指标、请求与结果持久化校验、Worker 无执行器跳过/执行回执/异常 incident、端到端 HTTP 期货/股票/none/非法输出/未配置/402/股指歧义/数据不足失败/确定性指令优先）；定向 34 passed、打包契约 7 passed、PRD 对账 5 passed；全量 `pytest tests/unit` 1349 passed（p311）；定向之外全量中新增文件 `ruff format --check`/`ruff check` 通过；OpenSpec `m14-public-chat-core --strict` valid；`git diff --check` 通过；未 commit/push。
+- 边界：仅本地个人使用切片，模型为本地配置的 OpenAI 兼容端点（默认预算 0，不自动付费），品种解析只读本地文件；单次研究固定最近 250 根日线、固定阈值示例参数、不做换月复权/保证金/费用，不是正式策略研究验收、不构成投资建议；独立真实 Worker 进程、真实审批与盲测隔离仍未实现。
+- 边界：未接入 M05 PIT 快照、回测或控制台数据中心；L9 主连换月跳空未复权，缺合约乘数/最小变动价位/保证金/夜盘规则；末字段结算价仅作疑似值导出，使用前须与交易所核对。

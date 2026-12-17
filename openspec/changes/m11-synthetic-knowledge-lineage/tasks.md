@@ -26,3 +26,8 @@
 ## 5. M10→M11 outbox recovery and scope G-A slice (2026-12-13)
 
 - [x] 5.1 Verify partial propagation recovery when a linked memory has already been invalidated, and reject links to another agent's private memory. Implementation: `poc/research/synthetic_invalidation_bridge.py`; tests: `tests/unit/test_m10_m11_invalidation_bridge.py`. CI pending. Sequential SQLite outbox only; production event bus, concurrency and transitive lineage remain open.
+
+## 6. Local experiment memory write and search G-A slice (2026-12-15)
+
+- [x] 6.1 Record finished local experiment attempts (completed and failed) idempotently as EXPERIMENT memories with protocol and evidence lineage, fixture A06 verification and skipped unfinished attempts. 本地验证：`tests/unit/test_m11_local_research_memory.py`。
+- [x] 6.2 Add local keyword/type search that honors point-in-time, visibility, verification and invalidation rules plus a remember/search CLI. 本地验证：`tests/unit/test_m11_local_research_memory.py`、`scripts/run_local_memory.py`。

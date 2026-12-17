@@ -51,3 +51,11 @@
 
 - [x] 7.5 本地回放回撤自动暂停：
 un_local_replay 新增可选 max_drawdown_pct（正 Decimal 比例）；每日以收盘价估值并跟踪权益峰值，回撤达到阈值后暂停后续订单并保留持仓，None 保持原行为，零/负阈值拒绝。测试 	ests/unit/test_m09_local_daily_replay.py 新增 2 项，共 13 项；仅本地合成回放机制，不替代 M09/AT06 的正式风控与异常策略暂停验收。
+
+## 8. 本地回测与模拟盘表现对比（2026-12-15，本地）
+
+- [x] 8.1 本地回测与模拟盘表现并列对比（SIM-010 本地合成切片）：`poc/replay/local_backtest_replay_comparison.py` 的 `compare_local_backtest_replay` 在同一本地日线 CSV 上分别运行 M07 固定收盘夹具与 M09 回放账本，并列提取成交/费用/收益/权益指标，`comparison_evidence`/`comparison_digest` 确定性摘要，`render_comparison_markdown` 显式声明两套会计口径不同、不构成一致性断言、不是正式 SIM-010 验收。`scripts/run_local_research.py --backtest-replay`（`--replay-database`/`--replay-run-id`/`--replay-account-id`）追加该节。测试 `tests/unit/test_local_backtest_replay_comparison.py` 12 项（两侧指标绑定、摘要确定性与种子/运行敏感、口径边界声明、非法阈值/资金/标识拒绝、CLI 接线）。边界：本地合成机制证据，数值不可直接对等，不构成正式 SIM-010 回测/模拟盘一致性验收或绩效保证。
+
+## 9. 模拟盘自动评价报告（2026-12-15，一期）
+
+- [x] 9.1 模拟盘自动评价报告（SIM-011 本地合成切片，2026-12-15）：新增 `poc/replay/local_replay_evaluation.py`，从本地回放账本自动汇总账户/成交/费用/已实现与未实现盈亏/净盈亏/权益/对账残差（空仓用 flat-account，持仓用 CSV 最后收盘价 closing-marks），复用 TBD-006 非最终门槛给出 SATISFIED/NOT_SATISFIED/UNEVALUATED 结论，输出确定性证据摘要与 Markdown 报告；`scripts/run_local_research.py` 新增 `--replay-evaluation`/`--replay-max-drawdown-pct`，`scripts/run_local_runbook.py` 研究链同步带上；`tests/unit/test_local_replay_evaluation.py` 15 项通过。仅本地合成账本评价，不是正式 SIM-011 验收或真实账户对账。

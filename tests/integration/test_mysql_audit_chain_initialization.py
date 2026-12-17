@@ -43,7 +43,7 @@ def test_mysql_initialize_fails_closed_when_existing_audit_chain_is_empty(retain
         )
 
     with pytest.raises(AuditIntegrityError, match="records disappeared"):
-        SafetyControl(engine, services=("executor",)).initialize(migrate_legacy=True)
+        SafetyControl(engine, services=("executor",), local_fixture=True).initialize(migrate_legacy=True)
 
     with engine.connect() as conn:
         audit_count = conn.execute(select(control_audit.c.audit_id)).all()

@@ -20,12 +20,12 @@ for (const [width, height] of [[1920, 1080], [2560, 1440], [3840, 2160], [390, 8
     await expect(page.getByRole('heading', { name: '研发总览' })).toBeVisible();
     await expect(page.getByText('服务未返回研究项目或进行中实验。')).toBeVisible();
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width);
-    const replay = page.getByRole('link', { name: '历史回放' });
+    const replay = page.getByRole('link', { name: '回测评价' });
     await replay.focus();
     await page.keyboard.press('Enter');
     await expect(replay).toHaveAttribute('aria-current', 'page');
-    await expect(page.getByRole('heading', { name: '历史回放' })).toBeVisible();
-    await expect(page.getByText('该中心尚未接入业务服务。')).toBeVisible();
+    await expect(page.getByRole('heading', { name: '回测评价' })).toBeVisible();
+    await expect(page.getByText('暂无回测评价记录。')).toBeVisible();
     await page.goBack();
     await expect(page.getByRole('heading', { name: '研发总览' })).toBeVisible();
   });

@@ -6,7 +6,12 @@ from pathlib import Path
 
 import pytest
 
-from poc.data.local_daily import LocalDailyRejected, freeze_local_daily, read_daily_csv
+from poc.data.local_daily import (
+    LocalDailyRejected,
+    evaluate_local_daily,
+    freeze_local_daily,
+    read_daily_csv,
+)
 from poc.data.synthetic_ohlcv import FrozenOHLCV
 
 SHANGHAI = timezone(timedelta(hours=8))
@@ -82,3 +87,35 @@ def test_local_export_freezes_end_to_end():
     )
     assert len(snapshots) > 500
     assert all(snap.bar.instrument == "SYN_600000" for snap in snapshots)
+
+
+def test_local_daily_quality_scores_the_export_with_lineage(tmp_path):
+    path = write_csv(tmp_path)
+    as_of = datetime(2021, 1, 6, 15, 0, tzinfo=SHANGHAI)
+    report = evaluate_local_daily(path, as_of=as_of)
+    assert report.score == Decimal("100.00")
+    assert report.disposition == "ADMISSION_CANDIDATE"
+    assert report.formal_use_allowed is False
+    assert report.reasons == ()
+
+
+def test_local_daily_quality_flags_missing_session_and_unauthorized_source(tmp_path):
+    path = write_csv(tmp_path)
+    as_of = datetime(2021, 1, 6, 15, 0, tzinfo=SHANGHAI)
+    expected = tuple(datetime(2021, 1, day, 15, 0, tzinfo=SHANGHAI) for day in (4, 5, 6, 7, 8))
+    report = evaluate_local_daily(path, as_of=as_of, expected_sessions=expected)
+    assert report.completeness == Decimal("60.00")
+    assert report.disposition == "EXPLORATORY_ONLY"
+
+    denied = evaluate_local_daily(path, as_of=as_of, source_authorized=False)
+    assert denied.disposition == "QUARANTINED"
+    assert "UNAUTHORIZED_SOURCE" in denied.hard_vetoes
+
+
+@pytest.mark.skipif(not REAL_CSV.is_file(), reason="local daily export is not present")
+def test_real_tencent_export_passes_local_quality_engine():
+    bars = read_daily_csv(REAL_CSV)
+    as_of = max(bar.available_at for bar in bars)
+    report = evaluate_local_daily(REAL_CSV, as_of=as_of)
+    assert report.disposition == "ADMISSION_CANDIDATE"
+    assert report.formal_use_allowed is False

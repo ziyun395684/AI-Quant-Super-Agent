@@ -46,7 +46,7 @@ def _rows(path):
 def local_authority(tmp_path):
     path = tmp_path / "order-authority.sqlite3"
     engine = _engine(path)
-    control = SafetyControl(engine, services=(_SERVICE,))
+    control = SafetyControl(engine, services=(_SERVICE,), local_fixture=True)
     journal = SimulatedOrderJournal(control)
     try:
         control.initialize()
@@ -159,7 +159,7 @@ def test_order_and_stop_serialize_inside_the_authority_database(local_authority)
 def test_busy_authority_rejects_new_intent_even_while_running(local_authority):
     path, control, _, fence = local_authority
     engine = _engine(path, sqlite_timeout=0.1)
-    other_control = SafetyControl(engine, services=(_SERVICE,))
+    other_control = SafetyControl(engine, services=(_SERVICE,), local_fixture=True)
     journal = SimulatedOrderJournal(other_control)
     try:
         with control.engine.begin(), pytest.raises(OperationalError, match="locked"):
@@ -176,7 +176,7 @@ def test_logical_transaction_without_physical_transaction_is_rejected(local_auth
         URL.create("sqlite+pysqlite", database=str(path)), isolation_level="AUTOCOMMIT"
     )
     try:
-        journal = SimulatedOrderJournal(SafetyControl(engine, services=(_SERVICE,)))
+        journal = SimulatedOrderJournal(SafetyControl(engine, services=(_SERVICE,), local_fixture=True))
         with pytest.raises(SimulatedOrderUnavailable, match="physical authority transaction"):
             journal.record(_INTENT, fencing_token=fence)
     finally:
@@ -189,7 +189,7 @@ def test_uninitialized_safety_store_does_not_allow_writes(tmp_path):
     path = tmp_path / "orders-without-authority.sqlite3"
     engine = _engine(path)
     try:
-        journal = SimulatedOrderJournal(SafetyControl(engine, services=(_SERVICE,)))
+        journal = SimulatedOrderJournal(SafetyControl(engine, services=(_SERVICE,), local_fixture=True))
         journal.initialize()
         with pytest.raises(SafetyControlUnavailable):
             journal.record(_INTENT, fencing_token=1)
@@ -199,7 +199,7 @@ def test_uninitialized_safety_store_does_not_allow_writes(tmp_path):
 
 
 def test_order_lifecycle_requires_running_authority_and_is_terminal(local_authority):
-    _, control, journal, fence = local_authority
+    _, _control, journal, fence = local_authority
     journal.record(_INTENT, fencing_token=fence)
     assert journal.lifecycle(_INTENT)["status"] == "RECORDED"
     digest = "a" * 64

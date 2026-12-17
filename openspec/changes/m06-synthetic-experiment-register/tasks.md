@@ -17,3 +17,7 @@
 - [x] 3.3 本地日线登记实验：`poc/research/local_daily_experiment.py` 的 `run_registered_local_experiment` 冻结区间快照、登记协议、运行固定收盘夹具并把结果摘要写回登记库；重复请求幂等、参数冲突拒绝。测试 `tests/unit/test_m06_local_daily_experiment.py` 4 项（含 `D:\操盘\_bt\data\600000.csv` 2025 年一季度区间冒烟）。边界：合成夹具实验，不构成真实研究资格判定。
 
 - [x] 3.4 登记证据接入 M10 准入：`poc/research/registered_experiment_evidence.py` 的 `experiment_artifact`/`gate_evidence_from_attempt` 只接受已完成且有证据摘要的尝试，并校验观察时点不早于完成时点；测试 `tests/unit/test_m06_m10_registered_evidence.py` 5 项（含本地日线登记实验证据参与独立 R 前置摘要绑定）。
+
+- [x] 3.5 本地失败研究归档报告（2026-12-15，一期，RES-012 本地切片）：复用 `poc/research/local_research_report.py` 的 `render_local_failure_archive_report` 与 `scripts/run_local_research.py --failures`，测试 `tests/unit/test_local_failure_archive.py` 4 项；真实研究归档与正式验收保持开放。
+
+- [x] 3.6 本地研究课题与假设登记及重复性检查（2026-12-15，一期，RES-002/RES-003 本地切片）：新增 `poc/research/local_research_topic.py`（`LocalResearchTopicStore`、`register_human_topic`、`check_topic_duplicates`、`render_research_topics_markdown`/`render_duplicate_check`）——人工指定课题/假设经空白折叠、大小写/全半角/标点规范化后以确定性 `HYP-` ID 幂等写入本地 SQLite 登记库；同一标的与周期内相同规范化假设判定重复并拒绝重复登记（`DuplicateResearchHypothesis`），同课题不同假设作为相关课题允许并单列；非法字段、无时区时间与同 ID 内容冲突拒绝；`scripts/run_local_topic.py` 提供登记/`--check-only`/`--list` 及可选 `--plan-database` 联用 `create_local_research_plan` 创建或复用该课题七步计划（AT-002 本地链路）。测试 `tests/unit/test_local_research_topic.py` 23 项；边界：本地人工课题登记与规则化重复检查，不调用模型，不代表正式立项或研究级资格。

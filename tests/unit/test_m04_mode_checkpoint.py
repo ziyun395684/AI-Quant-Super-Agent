@@ -22,7 +22,7 @@ def build():
     def _begin(conn):
         conn.exec_driver_sql("BEGIN IMMEDIATE")
 
-    control = SafetyControl(engine, services=(SERVICE,))
+    control = SafetyControl(engine, services=(SERVICE,), local_fixture=True)
     control.initialize()
     journal = SyntheticTaskJournal(engine)
     journal.initialize()

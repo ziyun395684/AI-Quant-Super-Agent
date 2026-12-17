@@ -113,6 +113,10 @@ class SyntheticTaskJournal:
     def __init__(self, engine: Engine) -> None:
         self._engine = engine
 
+    @property
+    def engine(self) -> Engine:
+        return self._engine
+
     def initialize(self) -> None:
         metadata.create_all(self._engine)
         OutboxStore(self._engine).initialize()
@@ -182,6 +186,12 @@ class SyntheticTaskJournal:
                     )
             self._append(conn, key, task, "created")
         return task
+
+    def list_tasks(self) -> list[Task]:
+        with self._engine.connect() as conn:
+            keys = conn.execute(select(_tasks.c.task_key)).scalars().all()
+            tasks = [self._load(conn, key) for key in keys]
+        return sorted(tasks, key=lambda task: task.task_id)
 
     def load(self, task_id: str) -> Task:
         with self._engine.connect() as conn:

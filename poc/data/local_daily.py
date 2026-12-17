@@ -8,15 +8,18 @@ from a later day can leak into an earlier decision.
 from __future__ import annotations
 
 import csv
+import hashlib
 import re
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from poc.data.synthetic_ohlcv import FrozenOHLCV
+from poc.data.synthetic_quality import QualityContext, QualityReport, evaluate_quality
 from poc.replay.synthetic_matching import SyntheticBar
 
 SHANGHAI = timezone(timedelta(hours=8))
+TENCENT_DAILY_SOURCE_ID = "TENCENT_DAILY_CSV"
 _PRICES = ("开盘", "收盘", "最高", "最低")
 _REQUIRED = ("日期", "股票代码", *_PRICES, "成交量")
 _CODE = re.compile(r"[0-9]{6}")
@@ -91,3 +94,62 @@ def freeze_local_daily(
     bars = read_daily_csv(path)
     ingested = ingested_at or as_of
     return tuple(FrozenOHLCV(dataset_version, as_of, ingested, bar, tick_size) for bar in bars)
+
+
+def evaluate_local_daily(
+    path: Path,
+    *,
+    as_of: datetime,
+    expected_sessions: tuple[datetime, ...] | None = None,
+    source_id: str = TENCENT_DAILY_SOURCE_ID,
+    source_authorized: bool = True,
+    lineage_ref: str | None = None,
+    max_ingest_lag: timedelta = timedelta(0),
+    ingested_at: datetime | None = None,
+    batch_id: str | None = None,
+    report_version: int = 1,
+    tick_size: Decimal = Decimal("0.01"),
+    weights: dict[str, Decimal] | None = None,
+    admission_threshold: Decimal | None = None,
+    exploratory_threshold: Decimal | None = None,
+) -> QualityReport:
+    """Score one user-provided Tencent daily CSV with the local eight-dimension engine.
+
+    Local development use of the Tencent export is authorized by the user (2026-12-14);
+    formal release/re-distribution licensing stays unverified (B05).  When the original
+    capture timestamp is unknown (``ingested_at`` omitted), each bar is scored as if it
+    were ingested at its own close, so timeliness measures loading lag only.
+    """
+    bars = read_daily_csv(path)
+    snapshots = (
+        tuple(FrozenOHLCV(1, as_of, ingested_at, bar, tick_size) for bar in bars)
+        if ingested_at is not None
+        else tuple(FrozenOHLCV(1, as_of, bar.available_at, bar, tick_size) for bar in bars)
+    )
+    sessions = (
+        tuple(sorted({bar.available_at for bar in bars}))
+        if expected_sessions is None
+        else expected_sessions
+    )
+    if lineage_ref is None:
+        lineage_ref = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+    instrument = bars[0].instrument
+    code = instrument.removeprefix("SYN_")
+    context = QualityContext(
+        expected_sessions=sessions,
+        decision_time=as_of,
+        source_id=source_id,
+        source_authorized=source_authorized,
+        lineage_ref=lineage_ref,
+        max_ingest_lag=max_ingest_lag,
+        expected_instruments=frozenset({instrument}),
+    )
+    return evaluate_quality(
+        snapshots,
+        context,
+        batch_id=batch_id or f"LOCAL-{code}-{as_of.astimezone(SHANGHAI).date().isoformat()}",
+        report_version=report_version,
+        weights=weights,
+        admission_threshold=admission_threshold,
+        exploratory_threshold=exploratory_threshold,
+    )

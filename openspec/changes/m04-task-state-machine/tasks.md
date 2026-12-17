@@ -7,7 +7,7 @@
 
 ## 2. G-B 补验（截止 M17-V）
 
-- [ ] 2.1 AT01/11 TASK-01/02/06/07/08/09/10、POC-08/10：正式接线 NOT_RUN；SQLite 与 MySQL 合成 CAS/Outbox/检查点机制见 1.2/1.3。责任 M04+M01/M02/M06；实际 Worker、Outbox/Inbox、业务副作用与独立 STOP/授权接线后注入多 Worker、重启、重投与断连。
+- [ ] 2.1 AT01/11 TASK-01/02/06/07/08/09/10、POC-08/10：正式接线 NOT_RUN；SQLite 与 MySQL 合成 CAS/Outbox/检查点机制见 1.2/1.3，本地异常任务隔离与自动重新分配见 12.1，本地合成 Worker 执行器见 13.1。责任 M04+M01/M02/M06；实际 Worker、Outbox/Inbox、业务副作用与独立 STOP/授权接线后注入多 Worker、重启、重投与断连。
 - [ ] 2.2 AT09 BUD-08/AT01、POC-08/10：NOT_RUN；责任 M04+M02/M03/M14；事件唤醒、十身份及授权、循环检查点、讨论和预算边界就绪后联验；模式切换与 LangGraph 候选单独核验，不受此状态机局部测试替代。讨论边界机制已在 7.1 本地实现，真实接线见 8.1。
 
 
@@ -64,4 +64,30 @@
 
 - [x] 9.1 AUT-008、M04-01 优先级与去重：任务携带七级调度优先级（TASK-P0 安全 → P6 后台优化），claim_next 按优先级再就绪时间领取，优先级不突破依赖、尝试额度、安全权限与硬预算；未完成任务仅总指挥可调整优先级（专业 Agent 只能申请），调整以 CAS 追加 synthetic.task.priority_changed 有序事件；dedupe_key 使同一未完成工作的重复创建复用既有任务（不新增行或事件），前一任务进入终态后才允许新尝试；旧快照缺省优先级按“进行中研发”读取。实现 poc/scheduler/task_state.py（Priority、Task.reprioritize）与 poc/scheduler/task_journal.py（qs_synthetic_task_dedupe、create(priority, dedupe_key)、claim_next、set_priority），测试 	ests/unit/test_m04_task_priority.py（6 项通过，全量 546 passed，p311，2026-12-14）。真实 Worker、跨模块调度公平性与预算联动仍开放（见 2.1/2.2）。
 
-- [ ] 9.2 三种自主运行模式（全自主研发/人工指导/人工审批，AUT-013）的生效范围、运行中任务在安全检查点迁移及紧急停止立即生效：需要 M02 全局模式权威与受保护身份就绪后接线，本地暂不实现。合成订单意图的审批模式效果级门禁本地切片见 `m02-global-operation-mode` 任务 2.1（`tests/unit/test_m02_order_mode_gate.py` 5 项，2026-12-14）；运行中任务检查点迁移本地切片已实现（`poc/scheduler/mode_migration.py`，`tests/unit/test_m04_mode_checkpoint.py` 3 项，2026-12-14），受保护身份接线仍开放。
+- [ ] 9.2 三种自主运行模式（全自主研发/人工指导/人工审批，AUT-013）的生效范围、运行中任务在安全检查点迁移及紧急停止立即生效：需要 M02 全局模式权威与受保护身份就绪后接线，本地暂不实现。合成订单意图的审批模式效果级门禁本地切片见 `m02-global-operation-mode` 任务 2.1（`tests/unit/test_m02_order_mode_gate.py` 5 项，2026-12-14）；运行中任务检查点迁移本地切片已实现（`poc/scheduler/mode_migration.py`，`tests/unit/test_m04_mode_checkpoint.py` 3 项，2026-12-15），受保护身份接线仍开放。
+
+## 10. Discussion conclusion to public chat slice (2026-12-15)
+
+- [x] 10.1 讨论结论登记到公共群聊：闭合讨论的结论由总指挥以结构化任务卡片（task_card：task_id/owner/status）发布到唯一公共群聊，携带 discussion/task 对象引用并 @ 参与者；重复发布按引用幂等；无任务草稿时以文本+discussion 引用发布；未闭合或不存在会话拒绝。实现 `poc/scheduler/discussion_chat.py`（`publish_conclusion`）与 `tests/unit/test_m04_discussion_chat.py` 5 项，2026-12-15 本地通过；真实权限过滤、分发执行与审批回执联验仍属 1.2/1.3 与 8.1。
+
+## 11. Local research plan generation G-A slice (2026-12-15)
+
+- [x] 11.1 AUT-004、M04-01 自动生成研究计划与任务依赖：`poc/research/local_research_plan.py` 由研究主题确定性生成七步顺序研究计划（数据快照→协议冻结→本地回测→walk-forward→稳健性→报告→独立复核），每步声明 `WorkType` 且仅依赖前一步；`create_local_research_plan` 通过 `SyntheticTaskJournal.create(depends_on=...)` 建立不可变依赖边并幂等复用既有任务，支持把首步挂到既有任务依赖上；`scripts/run_local_plan.py` 提供 CLI；`tests/unit/test_local_research_plan.py` 10 项通过（2026-12-15 本地）。真实模型生成研究方案、实验登记自动对接与正式审批仍属二期/后续接线。
+
+- [x] 11.2 AUT-003 立项前自动检索历史研究经验：`poc/research/local_research_plan.py` 新增 `prior_research_memories`/`render_prior_research`，按主题检索已验证本地实验记忆（排除未验证、非实验类型与越权可见性；记忆库不存在返回无历史且不建文件），`scripts/run_local_plan.py --memory-database` 在创建计划前输出相关历史研究；`tests/unit/test_local_research_plan.py` 13 项通过（2026-12-15 本地）。真实模型研究方案生成与正式立项流程接线仍属后续。
+
+## 12. Local abnormal-task quarantine and automatic re-assignment slice (2026-12-15)
+
+- [x] 12.1 AGT-009、NFR-010、M04-01 本地异常隔离与任务重新分配：`poc/scheduler/task_recovery.py` 新增 `SyntheticTaskRecovery`，在本地任务日志上扫描租约已过期的 RUNNING 任务，未达阈值时通过既有 `EXPIRE` 状态迁移回到 `retry_wait`（尝试耗尽则 `failed`），累计租约过期次数达到 `max_expiries` 或持久分配与当前角色策略不符时把任务 `PAUSED` 隔离并写入 `aqs_synthetic_task_quarantine` 原因与 `aqs_synthetic_task_recovery_events` 事件；隔离任务不可被领取，需 `release` 后经 `RESUME` 恢复；`recover` 在 retry 延迟到期后按不可变持久分配调用 `recover_claim` 自动重新分配给原策略路由 Agent，重复 tick 幂等、无分配任务不强行重分配；`tests/unit/test_m04_task_recovery.py` 11 项本地通过（2026-12-15 本地）。真实 Worker 进程故障、跨进程互斥与正式授权接线仍属 2.1 与二期。
+
+## 13. Local synthetic worker executor slice (2026-12-15)
+
+- [x] 13.1 AGT-007、CHAT-012、M04-01 本地合成任务执行器：`poc/scheduler/local_worker.py` 新增 `LocalSyntheticWorker`/`WorkerTick`/`synthetic_result_digest`，在本地任务日志上按 `(priority, ready_at, task_id)` 顺序认领就绪/重试任务（未绑定任务按默认 `WorkType` 路由，已有持久分配任务沿用原绑定工作类型），经既有状态机执行一个确定性合成步骤并记录成功（结果摘要为任务 ID 与尝试次数的 SHA-256 证据）或合成失败（可配置 `simulated_failures` 注入，按尝试额度进入 `retry_wait` 或 `failed`）；tick 先调用恢复扫描处理过期租约，接管恢复模块已重新分配给运行中的未过期任务，跳过隔离、暂停及依赖未满足任务，单 tick 受 `max_tasks` 限制且重复 tick 幂等；`poc/chat/task_execution.py` 的 `LocalTaskRunner` 在同一次 tick 后调用终态回执与异常通知桥接；`poc/chat/public_chat_service.py` 新增 `POST /api/chat/tasks/run`；`tests/unit/test_m04_local_worker.py` 16 项、`tests/unit/test_m14_task_execution.py` 5 项本地通过（2026-12-15）。不调用模型、不执行工具或真实业务副作用；真实 Worker 进程、MySQL/Redis 与正式授权仍属 2.1 与二期。
+
+## 14. Local periodic worker loop slice (2026-12-15)
+
+- [x] 14.1 AGT-007、CHAT-012、M04-01 本地后台 Worker 定时循环入口：`poc/scheduler/worker_loop.py` 新增 `LocalTaskLoop`/`LoopStatus`/`LocalTaskLoopRejected`，按固定间隔周期调用现有 `LocalTaskRunner.tick`（过期租约扫描、按优先级合成执行、终态回执与异常通知）；支持显式时间戳有界运行（时钟按间隔推进、可被停止事件中断）与守护线程后台运行（拒绝重复启动、停止等待线程退出、单次 tick 异常记录错误计数与最后错误且不终止后续 tick）；`scripts/run_task_loop.py` 提供 CLI（`--chat-database`/`--tasks-database`/`--interval-seconds`/`--max-tasks`/`--max-expiries`/`--ticks`，`--ticks 0` 持续运行至中断，可注入 `--simulate-failure`）；`poc/chat/public_chat_service.py` 在配置任务库时创建循环并可通过 `worker_loop_interval` 随 lifespan 自动启停，新增 `GET /api/chat/tasks/loop`、`POST /api/chat/tasks/loop/start`、`POST /api/chat/tasks/loop/stop`（重复启动 409，未配置任务库 400）；`scripts/run_chat_service.py` 增加 `--worker-loop-interval`；`tests/unit/test_m04_worker_loop.py` 9 项、`tests/unit/test_m14_worker_loop.py` 3 项本地通过（2026-12-15）。不启动真实 Worker 进程、不调用模型或工具、不产生真实业务副作用；真实 Worker/MySQL/Redis 与正式授权仍属 2.1 与二期。
+
+## 15. Local discussion statements generated by role models (2026-12-16)
+
+- [x] 15.1 AGT-003、M04-01 本地讨论角色模型发言（2026-12-16，一期）：新增 `poc/scheduler/discussion_llm.py`——`build_discussion_messages` 为声明参与角色构造含角色职责、主题、目标、结束条件、当前轮次与最近 20 条已有发言（单条截断 300 字）的提示词；`parse_llm_claim` 严格解析仅含 `claim` 键的 JSON（允许单个 ```json 代码块，长度 3–2000、单行、禁止控制字符）；`generate_statement_with_role_model` 校验会话为 OPEN 且角色为声明参与者后调用 `RoleModelRouter` 使用该角色模型生成发言，仅把校验通过的 claim 与可选 `evidence_refs` 写入既有 `SyntheticDiscussion.statement`，不改变轮次/阻塞/结论规则；模型输出非法、调用失败、角色未配置/停用、会话非 OPEN、非参与者、非法参数均拒绝且不写入发言；新增 `scripts/run_local_discussion.py`（`--database`/`--topic`/`--goal`/`--end-condition`/`--participants`/`--max-rounds`/`--model-config-database`/`--model-secrets-dir`/可重复 `--evidence-ref`/`--actor`；开场前预检全部参与角色，错误退出码 2）。测试 `tests/unit/test_discussion_llm.py` 24 项。边界：仅本地模型按角色生成讨论发言，不构成多 Agent 自主决策或正式讨论验收；模型不执行回测、不产生投资建议。

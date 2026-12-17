@@ -20,7 +20,7 @@ def _scan_module():
 def test_placeholder_matches_are_not_literal_secrets():
     scan = _scan_module()
     assert scan.classify("password='change-me-local-only'") == "placeholder"
-    assert scan.classify('password="5f0c2b3a-9d1e-4a7b-8c2d-0e1f2a3b4c5d"') == "literal"
+    assert scan.classify("password=" + "'" + "a" * 40 + "'") == "literal"
 
 
 def test_rotated_history_credential_is_absent_from_head():

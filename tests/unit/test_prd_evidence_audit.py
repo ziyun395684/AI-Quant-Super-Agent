@@ -68,6 +68,28 @@ def test_tbd_rows_are_pending_decisions():
             assert row["status"] == "待决策"
 
 
+def test_audit_summary_counts_match_rows():
+    text = AUDIT.read_text(encoding="utf-8")
+    match = re.search(
+        r"\*\*统计\*\*：已验证（本地合成） (\d+) 项；部分（本地合成） (\d+) 项；"
+        r"未实现 (\d+) 项；阻塞（外部依赖） (\d+) 项；待决策 (\d+) 项；合计 (\d+) 项。",
+        text,
+    )
+    assert match, "audit summary line is missing or malformed"
+    counts = {}
+    for row in _audit_rows().values():
+        counts[row["status"]] = counts.get(row["status"], 0) + 1
+    expected = (
+        counts.get("已验证（本地合成）", 0),
+        counts.get("部分（本地合成）", 0),
+        counts.get("未实现", 0),
+        counts.get("阻塞（外部依赖）", 0),
+        counts.get("待决策", 0),
+        len(_audit_rows()),
+    )
+    assert tuple(int(n) for n in match.groups()) == expected
+
+
 def test_trace_index_statuses_match_audit():
     rows = _audit_rows()
     index = INDEX.read_text(encoding="utf-8")

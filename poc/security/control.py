@@ -163,16 +163,23 @@ class ModeSnapshot:
     updated_at: datetime
 
 
+_APPLICATION_AUTHORITY = object()
+
+
 class SafetyControl:
     """Persistent stop/resume gate using the caller's authoritative SQL database.
 
     Pristine stores start STOPPING. Legacy stores require explicit migration.
-    Authentication and an independent takeover endpoint are separate work.
+    Low-level mutators are closed by default: use ``SafetyControlApplication``
+    (the authenticated application boundary) or construct an isolated local
+    fixture with ``local_fixture=True``. Reads and ``assert_allowed`` stay open.
     """
 
     _SINGLETON_ID = "global"
 
-    def __init__(self, engine: Engine, *, services: Iterable[str]) -> None:
+    def __init__(
+        self, engine: Engine, *, services: Iterable[str], local_fixture: bool = False
+    ) -> None:
         if isinstance(services, (str, bytes)):
             raise TypeError("provide a collection of required service IDs")
         items = tuple(services)
@@ -182,6 +189,15 @@ class SafetyControl:
             raise ValueError("required service IDs must be unique")
         self.engine = engine
         self._services = tuple(sorted(items))
+        self._local_fixture = local_fixture is True
+
+    def _require_writer(self, authority: object | None) -> None:
+        if self._local_fixture or authority is _APPLICATION_AUTHORITY:
+            return
+        raise SafetyControlUnavailable(
+            "low-level safety control mutators are closed; use SafetyControlApplication "
+            "or an explicit local fixture"
+        )
 
     @staticmethod
     def _is_service_id(value: object) -> bool:
@@ -575,6 +591,7 @@ class SafetyControl:
         human_confirmed: bool = False,
         scope: str = _DEFAULT_SCOPE,
         now: datetime | None = None,
+        _authority: object | None = None,
     ) -> ModeSnapshot:
         """Change the global run mode; requires a human administrator confirmation.
 
@@ -582,6 +599,7 @@ class SafetyControl:
         enforcement (orders, paid spend, L3 upgrades) is wired by the modules that own
         those effects, not by this store.
         """
+        self._require_writer(_authority)
         if type(mode) is not str or mode not in _MODES:
             raise ValueError("invalid operation mode")
         self._validate_actor_reason(actor, reason)
@@ -683,8 +701,9 @@ class SafetyControl:
         )
         return self._require_state(conn)
 
-    def stop(self, *, actor: str, reason: str) -> ControlSnapshot:
+    def stop(self, *, actor: str, reason: str, _authority: object | None = None) -> ControlSnapshot:
         """Persist STOPPING even if the caller cannot prove the service manifest."""
+        self._require_writer(_authority)
         self._validate_actor_reason(actor, reason)
         with self.engine.begin() as conn:
             state = self._require_state(conn)
@@ -714,8 +733,11 @@ class SafetyControl:
                 return ()
             return self._pending(conn, state.fencing_token)
 
-    def acknowledge_stopped(self, *, service_id: str, fencing_token: int) -> ControlSnapshot:
+    def acknowledge_stopped(
+        self, *, service_id: str, fencing_token: int, _authority: object | None = None
+    ) -> ControlSnapshot:
         """Accept a receipt only from trusted in-process callers; not a public API."""
+        self._require_writer(_authority)
         if not self._is_service_id(service_id) or service_id not in self._services:
             raise InvalidStopAcknowledgement("unknown required service")
         if not self._is_fence(fencing_token) or fencing_token == _MAX_FENCE:
@@ -766,38 +788,80 @@ class SafetyControl:
                 )
             return self._require_state(conn)
 
-    def recover(self, *, actor: str, reason: str, human_confirmed: bool = False) -> ControlSnapshot:
+    def recover(
+        self,
+        *,
+        actor: str,
+        reason: str,
+        human_confirmed: bool = False,
+        _authority: object | None = None,
+    ) -> ControlSnapshot:
         """Trusted local PoC primitive, deliberately not an application entry point."""
+        self._require_writer(_authority)
         return self._recover(
-            actor=actor, reason=reason, human_confirmed=human_confirmed, proof=None
+            actor=actor,
+            reason=reason,
+            human_confirmed=human_confirmed,
+            proof=None,
+            _authority=_authority,
         )
 
     def recover_with_evidence(
-        self, *, actor: str, reason: str, human_confirmed: bool, proof: RecoveryEvidence
+        self,
+        *,
+        actor: str,
+        reason: str,
+        human_confirmed: bool,
+        proof: RecoveryEvidence,
+        _authority: object | None = None,
     ) -> ControlSnapshot:
         """Trusted application path; verify its host's proof under the state lock."""
+        self._require_writer(_authority)
         if not isinstance(proof, RecoveryEvidence):
             raise InvalidRecovery("independent recovery evidence is required")
         return self._recover(
-            actor=actor, reason=reason, human_confirmed=human_confirmed, proof=proof
+            actor=actor,
+            reason=reason,
+            human_confirmed=human_confirmed,
+            proof=proof,
+            _authority=_authority,
         )
 
     def _recover(
-        self, *, actor: str, reason: str, human_confirmed: bool, proof: RecoveryEvidence | None
+        self,
+        *,
+        actor: str,
+        reason: str,
+        human_confirmed: bool,
+        proof: RecoveryEvidence | None,
+        _authority: object | None,
     ) -> ControlSnapshot:
         # Every phase commits on its own, so a crash can never leave an unproven
         # RUNNING state: the durable outcome is STOPPED or RECOVERING, both closed.
         state = self.begin_recovery(
-            actor=actor, reason=reason, human_confirmed=human_confirmed, proof=proof
+            actor=actor,
+            reason=reason,
+            human_confirmed=human_confirmed,
+            proof=proof,
+            _authority=_authority,
         )
         for service_id in self.pending_release_services():
-            self.confirm_released(service_id=service_id, fencing_token=state.fencing_token)
-        return self.finalize_recovery(actor=actor, reason=reason)
+            self.confirm_released(
+                service_id=service_id, fencing_token=state.fencing_token, _authority=_authority
+            )
+        return self.finalize_recovery(actor=actor, reason=reason, _authority=_authority)
 
     def begin_recovery(
-        self, *, actor: str, reason: str, human_confirmed: bool, proof: RecoveryEvidence | None
+        self,
+        *,
+        actor: str,
+        reason: str,
+        human_confirmed: bool,
+        proof: RecoveryEvidence | None,
+        _authority: object | None = None,
     ) -> ControlSnapshot:
         """Persist the RECOVERING phase; RUNNING still requires explicit releases."""
+        self._require_writer(_authority)
         self._validate_actor_reason(actor, reason)
         if human_confirmed is not True:
             raise InvalidRecovery("explicit human confirmation is required")
@@ -876,8 +940,11 @@ class SafetyControl:
                 raise InvalidRecovery("no recovery in progress")
             return self._released(conn, state.fencing_token)
 
-    def confirm_released(self, *, service_id: str, fencing_token: int) -> ControlSnapshot:
+    def confirm_released(
+        self, *, service_id: str, fencing_token: int, _authority: object | None = None
+    ) -> ControlSnapshot:
         """Accept a release only from trusted in-process callers; not a public API."""
+        self._require_writer(_authority)
         if not self._is_service_id(service_id) or service_id not in self._services:
             raise InvalidRecovery("unknown required service")
         if not self._is_fence(fencing_token):
@@ -911,8 +978,11 @@ class SafetyControl:
             )
             return self._require_state(conn)
 
-    def finalize_recovery(self, *, actor: str, reason: str) -> ControlSnapshot:
+    def finalize_recovery(
+        self, *, actor: str, reason: str, _authority: object | None = None
+    ) -> ControlSnapshot:
         """Promote RECOVERING to RUNNING only after every service released."""
+        self._require_writer(_authority)
         self._validate_actor_reason(actor, reason)
         with self.engine.begin() as conn:
             state = self._require_state(conn)
@@ -947,14 +1017,21 @@ class SafetyControl:
             )
             return self._require_state(conn)
 
-    def abort_recovery(self, *, actor: str, reason: str) -> ControlSnapshot:
+    def abort_recovery(
+        self, *, actor: str, reason: str, _authority: object | None = None
+    ) -> ControlSnapshot:
         """Re-enter STOPPING: a failed recovery demands fresh confirmations."""
+        self._require_writer(_authority)
         self._validate_actor_reason(actor, reason)
         with self.engine.connect() as conn:
             state = self._require_state(conn)
         if state.status != "RECOVERING":
             raise InvalidRecovery("no recovery in progress")
-        return self.stop(actor=actor, reason=f"recovery aborted: {reason.strip()[:400]}")
+        return self.stop(
+            actor=actor,
+            reason=f"recovery aborted: {reason.strip()[:400]}",
+            _authority=_authority,
+        )
 
     @staticmethod
     def _stop_completion_time(conn: Connection, state: ControlSnapshot) -> datetime:
