@@ -51,7 +51,7 @@ from poc.scheduler.task_state import TaskState
 from poc.security.model_secret_store import LocalModelSecretStore
 
 NOW = datetime(2026, 12, 16, 10, 0, tzinfo=UTC)
-SECRET = "sk-nl-plan-secret-0001-zzzz"
+SECRET = "sk-fixture-nl-plan-0001-zzzz"
 HEADER = "日期,股票代码,开盘,收盘,最高,最低,成交量\n"
 STOCK_ROWS = (
     "2021-01-04,600000,7.20,7.30,7.30,7.20,1000\n"

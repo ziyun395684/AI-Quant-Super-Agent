@@ -42,6 +42,8 @@ PLACEHOLDER_ALLOW = {
     (".env.example", "assigned_password_env"),
     ("infrastructure/release-candidates/mysql-without-shell/smoke.sh", "assigned_password_env"),
     ("infrastructure/compose.poc.yaml", "assigned_password_env"),
+    # Negative test input: this URL must embed credentials so the validator can reject it.
+    ("tests/unit/test_role_model_config.py", "credential_url"),
 }
 # Old test credential rotated in the M00 handover (B03); file exists only in archive/local-master.
 ROTATED_HISTORY_ALLOW = {
@@ -56,6 +58,21 @@ ROTATED_HISTORY_ALLOW = {
 HISTORY_FIXTURE_ALLOW = {
     ("tests/unit/test_security_scan_rules.py", "assigned_password", "c6fb4c9"),
     ("tests/unit/test_security_scan_rules.py", "high_entropy_secret", "c6fb4c9"),
+}
+# Synthetic API-key fixtures that were introduced with literal values in 2d4f2a0.
+# HEAD values were since rewritten to carry an explicit "fixture" marker, but the
+# immutable history still holds the old literals. Allow only (path, pattern) pairs
+# for these known synthetic test files; any real credential elsewhere still fails.
+SYNTHETIC_FIXTURE_HISTORY_ALLOW = {
+    ("tests/unit/test_discussion_llm.py", "openai_key"),
+    ("tests/unit/test_llm_hypothesis.py", "openai_key"),
+    ("tests/unit/test_llm_hypothesis.py", "assigned_password"),
+    ("tests/unit/test_m14_nl_research.py", "openai_key"),
+    ("tests/unit/test_m14_nl_research.py", "assigned_password"),
+    ("tests/unit/test_role_model_audits.py", "openai_key"),
+    ("tests/unit/test_role_model_audits.py", "assigned_password"),
+    ("tests/unit/test_role_model_config.py", "credential_url"),
+    ("tests/unit/test_role_router.py", "openai_key"),
 }
 
 
@@ -125,6 +142,10 @@ def scan_history() -> tuple[int, list[tuple[str, str, str]], list[tuple[str, str
                 for allowed_path, allowed_name, allowed_sha in HISTORY_FIXTURE_ALLOW
             ):
                 continue
+            elif (path, name) in SYNTHETIC_FIXTURE_HISTORY_ALLOW:
+                # HEAD values are rewritten to carry a "fixture" marker and pass the
+                # tracked scan; only the immutable historical literals are ignored.
+                continue
             else:
                 literal_hits.append(key)
     return int(commits), literal_hits, allowed
@@ -138,9 +159,12 @@ def config_checks() -> tuple[list[str], list[str]]:
         if not condition:
             failures.append(message)
 
-    for ignored_path in (".secrets", ".env"):
+    # ".secrets/" carries a trailing slash so it matches the ignore rule even in a
+    # shallow clone where the local directory is absent (git check-ignore needs the
+    # path to look like a directory to match a "/.secrets/" pattern).
+    for ignored_path in (".secrets/", ".env"):
         require(
-            git("check-ignore", "-q", ignored_path).returncode == 0,
+            git("check-ignore", "-q", "--no-index", ignored_path).returncode == 0,
             f"{ignored_path} is not git-ignored",
         )
     tracked = set(git("ls-files").stdout.decode().splitlines())

@@ -21,7 +21,7 @@ from poc.model_gateway.role_model_config import (
 from poc.model_gateway.role_router import RoleMessage, RoleModelRouter
 from poc.security.model_secret_store import LocalModelSecretStore
 
-SECRET = "sk-audit-list-secret-0001-zzzz"
+SECRET = "sk-fixture-audit-list-0001-zzzz"
 AUDIT_PATH = "/api/v1/dashboard/model-config/audits"
 
 

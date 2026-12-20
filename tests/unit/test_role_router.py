@@ -24,8 +24,8 @@ from poc.model_gateway.role_router import (
 )
 from poc.security.model_secret_store import LocalModelSecretStore
 
-SECRET_A = "sk-role-router-secret-aaaa-1111"
-SECRET_B = "sk-role-router-secret-bbbb-2222"
+SECRET_A = "sk-fixture-role-router-aaaa-1111"
+SECRET_B = "sk-fixture-role-router-bbbb-2222"
 NOW = datetime(2026, 12, 16, 2, 0, tzinfo=UTC)
 
 

@@ -1,3 +1,14 @@
+## 2026-12-21 — V3.3 T02 让干净环境收集并运行全套测试（PASS；B14 闭合）
+
+- 用户调整开发顺序，优先执行 T02 修复 CI（原 run `50647150422` 失败）。一次只做 T02，未开始 T01，未改业务机制代码。
+- **依赖盘点**：全量扫描 `tests/`(155 文件) 与 `poc/` `scripts/` 的顶层 import。第三方直接依赖 = fastapi/SQLAlchemy/PyMySQL/redis/PyYAML/pytest；TestClient 传递依赖 = `httpx2==2.16.2` + `httpcore2`/`truststore`（starlette 1.10 强制 `httpx2 as httpx`，`httpx` 为废弃 fallback）；Web 栈 = starlette/pydantic/pydantic_core/annotated-*/anyio/opentelemetry-api/typing-*/uvicorn/websockets/click/h11/idna；pytest 工具链 = pytest/iniconfig/packaging/pluggy；Windows 时区 = `tzdata==2026.5`。确认 `httpx2` 在 PyPI 可获取（本地与最新 2.18.1）。
+- **统一清单**：新增 `requirements-test.txt`，精确 pin 全部 27 个包，CI 与本地共用；`ci.yml` 由手工 4 包装 installs 改为 `pip install -r requirements-test.txt` + `pip check`。新增 3 项一致性测试（`tests/unit/test_app_container_packaging.py` 的 `test_v33_t02_*`：CI 引用清单、清单覆盖所有第三方 import、清单含 TestClient/Web 栈）。
+- **独立干净环境**：项目外新建 `C:\Users\hbq\.conda\envs\aqs-t02-venv`（Python 3.11.17，仅 pip/setuptools，未改共享 p311），从清单安装成功；`pip check` = No broken requirements；`pytest --collect-only -q` = 1517 collected / exit 0（原 11 个 ModuleNotFoundError 归零）。
+- **后续暴露问题与修复**：首轮全套 1512 passed / 5 failed，逐项归因：(1)(2) `test_evaluation_config` ×2 = `ZoneInfoNotFoundError: Asia/Shanghai` → 补 `tzdata`；(3)(4) `test_m02_phased_recovery`、`test_safety_control` = SQLite 无法打开 `.pytest_cache/` → 确保目录存在 + 用项目内 basetemp；(5) `test_offline_security_scan_passes` = B14。全部为依赖/环境问题，非业务缺陷，未改业务语义、未删测试、未跳过、未降标准。
+- **B14 修复（不降低扫描标准）**：6 个合成 key fixture 值加 `fixture` 标记（PLACEHOLDER 正则自动识别，HEAD 不再命中）；`https://user:pass@` 负例输入加精确 `(path, pattern)` HEAD 豁免；历史不可改写部分加 `SYNTHETIC_FIXTURE_HISTORY_ALLOW`（仅列明确合成测试文件）；`.secrets` 判定改用 `.secrets/` + `--no-index` 以兼容 shallow clone。扫描器本地完整历史 PASS（tracked=750/history=238/exit 0），shallow clone（CI 场景）PASS（history=1/exit 0）。
+- **最终验证**：独立 venv 全套 `tests/unit` = **1520 passed / 0 failed / exit 0**（[JUnit](artifacts/v33/T02/unit-full-final.xml)）；T02 定向 `-k v33_t02` = 3 passed（[JUnit](artifacts/v33/T02/t02-targeted.xml)）；Ruff check 改动文件通过；V3.3 检查器 exit 0（T02 已标记 PASS）。远端 CI 结果待本轮提交推送后核实并补记。
+- 证据目录 `artifacts/v33/T02/`（JUnit、basetemp）。独立 venv 置于项目外，未进入 Git、未改共享 p311、未调用真实模型/付费/实盘。未自动提交推送（待用户授权，已授权后执行）。
+
 ## 2026-12-20 — 研发前专项整理（文档治理；无业务开发增量）
 
 - 目标：正式切换 V3.3、消除版本冲突、建立与模型无关的统一入口，保证无历史上下文的 AI 可接管。未开发新业务功能，未进入 T01，未改业务代码、测试或验证结果。

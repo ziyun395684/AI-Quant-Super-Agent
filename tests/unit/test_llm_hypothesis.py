@@ -36,7 +36,7 @@ ROOT = Path(__file__).resolve().parents[2]
 HEADER = "日期,股票代码,开盘,收盘,最高,最低,成交量\n"
 CLOSES = ("10.00", "10.30", "10.10", "10.60", "10.40", "10.90")
 DAYS = ("2021-01-04", "2021-01-05", "2021-01-06", "2021-01-07", "2021-01-08", "2021-01-11")
-SECRET = "sk-hypothesis-secret-0001-zzzz"
+SECRET = "sk-fixture-hypothesis-0001-zzzz"
 GOOD_STATEMENT = (
     "在 SYN_600000 日线上，若收盘价较 5 个交易日前收盘价上涨不少于 25 tick（0.25 元），"
     "则预计随后 2 个交易日收益为正。"

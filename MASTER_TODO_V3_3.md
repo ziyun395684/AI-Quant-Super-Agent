@@ -81,7 +81,7 @@ if (Test-Path .\tools\aqs_v33\check_plan.py) { python .\tools\aqs_v33\check_plan
 | ID | 轨道 | 直接依赖 | 状态 | 证据 | 本项交付 |
 |---|---|---|---|---|---|
 | T01 | DEV | - | PENDING | - | [统一失败语义，恢复第二轮选题](#v33-t01) |
-| T02 | DEV | - | PENDING | - | [让干净环境收集并运行全套测试](#v33-t02) |
+| T02 | DEV | - | PASS | T02-20261221 | [让干净环境收集并运行全套测试](#v33-t02) |
 | T03 | DEV | - | PENDING | - | [修复三日滚动验证退化](#v33-t03) |
 | T04 | DEV | - | PENDING | - | [统一假设、指纹与实际策略身份](#v33-t04) |
 | T05 | DEV | T01 T03 T04 | PENDING | - | [把增强评价接进同一次双轮 Mission](#v33-t05) |
@@ -148,7 +148,9 @@ if (Test-Path .\tools\aqs_v33\check_plan.py) { python .\tools\aqs_v33\check_plan
 
 #### T02　让干净环境收集并运行全套测试
 
-**DEV · M16/M17**　承接 `R1-00 R3-03S`。依赖以 §3 为准。
+**DEV · M16/M17 · PASS（2026-12-21）**　承接 `R1-00 R3-03S`。依赖以 §3 为准。
+
+> 完成证据：新增统一测试依赖清单 `requirements-test.txt`（精确 pin，CI 与本地共用），`ci.yml` 改为 `pip install -r requirements-test.txt` + `pip check`；新增 3 项一致性测试（`test_v33_t02_*`，[JUnit](artifacts/v33/T02/t02-targeted.xml)）。独立干净 p311 venv（`C:\Users\hbq\.conda\envs\aqs-t02-venv`，非共享 p311）：`pip check` No broken requirements；`--collect-only` 1517 collected/exit 0；全套 `tests/unit` **1520 passed/0 failed/exit 0**（[JUnit](artifacts/v33/T02/unit-full-final.xml)）。修复：`tzdata==2026.5`（Windows 时区）、`.pytest_cache` 目录、合成 fixture 加 `fixture` 标记与精确历史豁免、`.secrets/` 判定兼容 shallow clone。B14 随本卡闭合。远端 CI 待本轮提交推送后核实（见 [进度](../DEVELOPMENT_PROGRESS.md)）。
 
 1. **接入**　核对 `.github/workflows/ci.yml`、`pyproject.toml`、`infrastructure/app/requirements.txt`、`tests/unit/test_app_container_packaging.py`。查现有工具与测试实际 import。建立项目内可复现测试依赖清单，CI 与本地共用；核对 PyYAML、FastAPI、TestClient 所需 httpx、uvicorn、pytest、SQLAlchemy、PyMySQL、redis 等直接依赖。依据验证环境固定兼容版本，禁止凭猜测修改共享 p311。
 2. **实现**　创建独立 Python 3.11 环境，安装清单，运行 `python -m pip check`、`python -m pytest tests/unit --collect-only -q` 与一次全套测试。处理 UTF-8、可写临时目录及完整历史扫描需要，浅克隆不冒充全历史。补 CI/清单一致性测试，检查实际收集数与错误。

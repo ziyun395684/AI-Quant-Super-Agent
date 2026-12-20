@@ -32,7 +32,7 @@ Get-ChildItem -Name AGENTS.md, START_HERE.md, MASTER_TODO_V3_3.md, poc, scripts,
 
 - V3.3 于 2026-12-20 采用；检查器输出 43 项 PENDING，建议首项 **T01　统一失败语义，恢复第二轮选题**（DEV，依赖为空）。
 - V3.2 已有 LAB 通过证据（R1-00～09、R2-02～09 等），R2-09 完成固定合成 worker 容器实机隔离；正式盲测、G6/AT05 仍 `NOT_RUN`。V3.3 增量尚未核验，不改写历史通过记录。
-- CI 当前非绿（依赖缺失与安全扫描误报），见 `BLOCKERS.md` B14；CI 通过与否不是业务验收信号。
+- T02（2026-12-21）已修复 CI 依赖与安全扫描误报：统一清单 `requirements-test.txt` 由 CI 与本地共用，独立干净 Python 3.11 环境全套 1520 passed；B14 已 RESOLVED（远端 CI 结果以实际运行为准）。CI 通过与否不是业务验收信号。
 
 ## 5　计划检查器（只读，不产生授权）
 

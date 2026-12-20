@@ -1,6 +1,10 @@
 # AI Quant Super Agent — 开发接管检查点
 
-## 最新接管检查点（2026-12-20 研发前整理，优先于下方全部历史记录）
+## 最新接管检查点（2026-12-21 V3.3 T02 完成，优先于下方全部历史记录）
+
+**V3.3 T02（让干净环境收集并运行全套测试）已 PASS，用户调整顺序优先执行、未开始 T01。** 新增统一测试依赖清单 `requirements-test.txt`（精确 pin，CI 与本地共用），`ci.yml` 改为 `pip install -r requirements-test.txt` + `pip check`；独立干净 p311 venv（`aqs-t02-venv`，未改共享 p311）全套 `tests/unit` 1520 passed/0 failed、零收集错误，安全扫描本地与 shallow clone 均 PASS，B14 闭合；3 项 `test_v33_t02_*` 一致性测试通过。远端 CI 以本轮推送后的实际运行为准。下一项回到 T01（本轮按指令未开始）。证据见 [进度](../DEVELOPMENT_PROGRESS.md) 顶部 `artifacts/v33/T02/`。
+
+## 历史接管检查点（2026-12-20 研发前整理，已被上方 T02 更新取代）
 
 **排程已正式切换至 [MASTER_TODO_V3_3.md](../MASTER_TODO_V3_3.md)：唯一研发排程，43 项初始 PENDING，下一项 T01（统一失败语义，恢复第二轮选题），尚未开始。** 本轮只做研发前专项整理，未开发新业务功能、未进入 T01。任何 AI 开发智能体按 [START_HERE.md](../START_HERE.md) → [AGENTS.md](../AGENTS.md) → V3.3 §1–3/当前任务卡/§8 → 本文件 → [进度](../DEVELOPMENT_PROGRESS.md) → [阻塞](../BLOCKERS.md) → [验收](../ACCEPTANCE_CRITERIA.md) 接管；无需历史聊天记录。
 

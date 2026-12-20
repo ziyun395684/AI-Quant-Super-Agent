@@ -209,3 +209,96 @@ def test_dockerignore_excludes_local_data_secrets_and_dependencies():
         assert required in patterns, required
     for needed in ("poc", "scripts", "config", "frontend", "infrastructure"):
         assert needed not in patterns, needed
+
+
+# --- V3.3 T02: reproducible test dependency set shared by CI and local runs ---
+
+CI_WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
+TEST_REQUIREMENTS = ROOT / "requirements-test.txt"
+
+# Top-level third-party modules imported by the test suite. Standard library,
+# first-party packages and pytest itself are excluded from the manifest check.
+_STDLIB_AND_FIRST_PARTY = {
+    "__future__", "abc", "array", "ast", "asyncio", "base64", "binascii", "bisect",
+    "calendar", "collections", "concurrent", "configparser", "contextlib", "copy",
+    "csv", "ctypes", "dataclasses", "datetime", "decimal", "difflib", "enum",
+    "fnmatch", "fractions", "functools", "gc", "glob", "hashlib", "heapq", "hmac",
+    "html", "http", "importlib", "inspect", "io", "itertools", "json", "linecache",
+    "locale", "logging", "math", "mmap", "multiprocessing", "operator", "os",
+    "pathlib", "pickle", "platform", "pprint", "queue", "random", "re", "secrets",
+    "shlex", "shutil", "signal", "socket", "sqlite3", "stat", "string", "struct",
+    "subprocess", "sys", "tempfile", "threading", "time", "tomllib", "traceback",
+    "types", "typing", "unittest", "urllib", "uuid", "warnings", "weakref", "zlib",
+    "zoneinfo", "email", "xml", "codecs", "numbers", "graphlib", "contextvars",
+    "poc", "scripts", "tests", "pytest",
+}
+# import name -> canonical distribution name in requirements-test.txt
+_IMPORT_TO_DIST = {
+    "yaml": "PyYAML",
+    "sqlalchemy": "SQLAlchemy",
+    "pymysql": "PyMySQL",
+    "redis": "redis",
+    "fastapi": "fastapi",
+    "httpx2": "httpx2",
+    "starlette": "starlette",
+    "pydantic": "pydantic",
+    "uvicorn": "uvicorn",
+    "websockets": "websockets",
+}
+
+
+def _test_requirements_pins() -> dict[str, str]:
+    pins: dict[str, str] = {}
+    for raw in TEST_REQUIREMENTS.read_text(encoding="utf-8").splitlines():
+        text = raw.strip()
+        if not text or text.startswith("#"):
+            continue
+        assert re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*==[A-Za-z0-9.+-]+", text), text
+        name, version = text.split("==", 1)
+        pins[name.lower()] = version
+    return pins
+
+
+def _imported_third_party() -> set[str]:
+    import ast
+
+    found: set[str] = set()
+    for path in (ROOT / "tests").rglob("*.py"):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                names = [alias.name.split(".")[0] for alias in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                names = [node.module.split(".")[0]]
+            else:
+                continue
+            for name in names:
+                if name not in _STDLIB_AND_FIRST_PARTY:
+                    found.add(name)
+    return found
+
+
+def test_v33_t02_ci_installs_shared_test_requirements():
+    workflow = CI_WORKFLOW.read_text(encoding="utf-8")
+    assert "python -m pip install -r requirements-test.txt" in workflow
+    assert "python -m pip check" in workflow
+    assert "python -m pytest tests/unit -q" in workflow
+    # The old partial manual install must not remain.
+    assert "python -m pip install pytest " not in workflow
+
+
+def test_v33_t02_manifest_covers_all_third_party_imports():
+    pins = _test_requirements_pins()
+    imported = _imported_third_party()
+    for module in sorted(imported):
+        dist = _IMPORT_TO_DIST.get(module, module).lower()
+        assert dist in pins, f"test imports {module!r} but requirements-test.txt lacks {dist!r}"
+
+
+def test_v33_t02_manifest_pins_testclient_and_web_stack():
+    pins = _test_requirements_pins()
+    for name in (
+        "pytest", "pyyaml", "sqlalchemy", "pymysql", "redis",
+        "fastapi", "starlette", "pydantic", "httpx2", "uvicorn",
+    ):
+        assert name in pins, name
