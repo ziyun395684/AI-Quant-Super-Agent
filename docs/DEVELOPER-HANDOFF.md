@@ -2,7 +2,7 @@
 
 ## 最新接管检查点（2026-12-21 V3.3 T02 完成，优先于下方全部历史记录）
 
-**V3.3 T02（让干净环境收集并运行全套测试）已 PASS，用户调整顺序优先执行、未开始 T01。** 新增统一测试依赖清单 `requirements-test.txt`（精确 pin，CI 与本地共用），`ci.yml` 改为 `pip install -r requirements-test.txt` + `pip check`；独立干净 p311 venv（`aqs-t02-venv`，未改共享 p311）全套 `tests/unit` 1520 passed/0 failed、零收集错误，安全扫描本地与 shallow clone 均 PASS，B14 闭合；3 项 `test_v33_t02_*` 一致性测试通过。远端 CI 以本轮推送后的实际运行为准。下一项回到 T01（本轮按指令未开始）。证据见 [进度](../DEVELOPMENT_PROGRESS.md) 顶部 `artifacts/v33/T02/`。
+**V3.3 T02（让干净环境收集并运行全套测试）已 PASS，用户调整顺序优先执行、未开始 T01。** 新增统一测试依赖清单 `requirements-test.txt`（精确 pin，CI 与本地共用），`ci.yml` 改为 `pip install -r requirements-test.txt` + `pip check`；独立干净 p311 venv（`aqs-t02-venv`，未改共享 p311）全套 `tests/unit` 1520 passed/0 failed、零收集错误，安全扫描本地与 shallow clone 均 PASS，B14 闭合；3 项 `test_v33_t02_*` 一致性测试通过。首次推送 `f1a3e6f` 的 CI run `50650263087` 仍 2 failed（文档负例 URL 字面量误报 + checkout 浅克隆缺历史提交），已二次修复：改写文档字面量、commit 限定历史豁免、checkout 改 `fetch-depth: 0`；完整历史 clone 模拟 CI 6 passed，二次推送后结果以实际运行为准。下一项回到 T01（本轮按指令未开始）。证据见 [进度](../DEVELOPMENT_PROGRESS.md) 顶部 `artifacts/v33/T02/`。
 
 ## 历史接管检查点（2026-12-20 研发前整理，已被上方 T02 更新取代）
 

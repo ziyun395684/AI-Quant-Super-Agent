@@ -58,6 +58,9 @@ ROTATED_HISTORY_ALLOW = {
 HISTORY_FIXTURE_ALLOW = {
     ("tests/unit/test_security_scan_rules.py", "assigned_password", "c6fb4c9"),
     ("tests/unit/test_security_scan_rules.py", "high_entropy_secret", "c6fb4c9"),
+    # A progress note briefly quoted the negative-test URL literal in f1a3e6f;
+    # HEAD text was rewritten, only that immutable commit still holds it.
+    ("DEVELOPMENT_PROGRESS.md", "credential_url", "f1a3e6f"),
 }
 # Synthetic API-key fixtures that were introduced with literal values in 2d4f2a0.
 # HEAD values were since rewritten to carry an explicit "fixture" marker, but the
