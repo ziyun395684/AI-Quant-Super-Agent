@@ -1,3 +1,12 @@
+## 2026-12-20 — 研发前专项整理（文档治理；无业务开发增量）
+
+- 目标：正式切换 V3.3、消除版本冲突、建立与模型无关的统一入口，保证无历史上下文的 AI 可接管。未开发新业务功能，未进入 T01，未改业务代码、测试或验证结果。
+- 切换：唯一排程改为 `MASTER_TODO_V3_3.md`（2026-12-20 采用，43 项初始 PENDING，下一项 T01）；`MASTER_TODO_V3_2.md` 原位保留为历史状态与证据，解除调度权限（§0/§4.5/§16 标失效）；V2/V3/V3.1、B1 计划、B2.1/B2.2 安装说明、导入报告、迁移占位 README 归档至 `docs/archive/`；旧 `AGENTS.md` 全文归档为 `docs/archive/AGENTS-legacy-V2-V3_2.md`。
+- 入口：新增通用 `START_HERE.md` 替代 `DS_START_HERE.md`；重写 `AGENTS.md`、`README.md`、`docs/README.md`，更新 `docs/DEVELOPER-HANDOFF.md` 顶部与 `docs/DECISIONS.md` 采用记录；V3.3 与入口文档中的 DS/DeepSeek 开发角色称谓改为“AI 开发智能体”，业务模型名与供应商配置保持原样。修复两处失效链接。
+- 清理：`AQS_V3_3_DS_Kit.zip` 四个成员与磁盘文件 SHA-256 完全一致，无独有内容，已删除；`AQS_OSS_REUSE_V3_2.zip` 含当前 git 历史中不存在的旧 V3.2 快照，保留；曾尝试移入 `docs/archive/`，但安全扫描按 git 索引旧路径读取文件会报 `FileNotFoundError`，故**回退至仓库根原位**（未降低扫描标准、未改扫描代码）。清理 `.pytest_cache/`、`.ruff_cache/`、`artifacts/pytest-tmp-ci-repro/`（均可重新生成）。
+- 备份：整理前 22 个文件备份至 `D:\quantity\ownerquanty\AI-Quant-Super-Agent\aqs-poc-cleanup-backup-20261220\`（含 MANIFEST.md 变更清单）。
+- 验证：V3.3 计划检查器输出 43 项 PENDING、建议 T01、退出码 0；受影响回归与安全扫描见本文件后续记录及 BLOCKERS B14。`develop` HEAD 仍为 `c6e6142`，未提交、未推送。
+
 ## 2026-12-20 — R2-09 独立盲测安全域实机（PASS_SLICE，LAB_OFFLINE 固定合成 worker 容器；B13 解除，正式盲测/G6 仍 NOT_RUN）
 
 - P2-06.2 / G6：仅推进 R2-09 一个切片。实机前置只读检查：PowerShell `(Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory` = 3,957,844 KiB（22:09:29 +08:00；total 16,112,436 KiB）；探针内部 `pwsh` 读数 3,790,412 KiB，均高于 2,097,152 KiB 门槛。`docker context show` = desktop-linux；client/server 29.6.2、Docker Desktop 4.85.0（235549），runc 1.3.6、containerd v2.2.5。固定基础镜像 digest `python@sha256:7032841967…` 本地已存在，离线构建可行；`pwsh` 可用；p311 = Python 3.11.17。项目专属：无运行中的 `aqs-poc-*` 容器；保留 `aqs-poc-mysql-data`/`aqs-poc-redis-data` 卷与 8 个 m02 canary 网络，未触碰、未删除、未 prune。

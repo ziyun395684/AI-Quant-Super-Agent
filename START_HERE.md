@@ -1,0 +1,57 @@
+# START HERE — AI Quant Super Agent 首次接管入口
+
+适用于**任何 AI 开发智能体**，与具体模型、厂商或历史聊天记录无关。本文件只讲如何接管；任务优先级以 [MASTER_TODO_V3_3.md](MASTER_TODO_V3_3.md) 为唯一来源。
+
+## 1　项目目标（不可自行改写）
+
+用户定义研究范围、资源和风险边界后，系统自行发现值得研究的问题、提出可推翻的解释、构造并执行策略、检验并反驳、解释失败、迁移经验证的经验，再选下一题。允许一周没有合格资产。要能回答“尝试过什么、排除了什么、下一轮为什么值得花资源、相比固定规则或随机搜索多获得了什么”。V1 只涉及历史研究与回放，**禁止真实资金交易**。
+
+## 2　确认工程位置（只读）
+
+Git 根与代码根以实际为准；不要新建第二个工程。常见路径 `D:\quantity\ownerquanty\AI-Quant-Super-Agent\aqs-poc`。
+
+```powershell
+git status --short --branch
+git rev-parse HEAD
+git rev-parse --show-toplevel
+Get-ChildItem -Name AGENTS.md, START_HERE.md, MASTER_TODO_V3_3.md, poc, scripts, tests\unit
+```
+
+保护未提交改动：禁止 `git reset`、`git clean`、强制覆盖、自动提交/推送。
+
+## 3　按顺序读取
+
+1. [AGENTS.md](AGENTS.md) — 行为与安全边界。
+2. [MASTER_TODO_V3_3.md](MASTER_TODO_V3_3.md) §1–3、当前任务卡、卡片引用契约、§8。历史追踪查 §9。
+3. [docs/DEVELOPER-HANDOFF.md](docs/DEVELOPER-HANDOFF.md) 顶部检查点 → [DEVELOPMENT_PROGRESS.md](DEVELOPMENT_PROGRESS.md) 顶部 → [BLOCKERS.md](BLOCKERS.md) → [ACCEPTANCE_CRITERIA.md](ACCEPTANCE_CRITERIA.md)。
+4. 项目技能 `.agents/skills/`（按任务加载）与相关 `openspec/changes/`。
+
+历史材料：`MASTER_TODO_V3_2.md` 原位保留但**不再排程**；V2/V3/V3.1、旧安装/导入文档在 `docs/archive/`，只作历史证据，不能用来切换任务或宣告验收。`.github/aqs-queue.json` 是非权威历史 fixture。
+
+## 4　当前进度与下一项（以实际核实为准）
+
+- V3.3 于 2026-12-20 采用；检查器输出 43 项 PENDING，建议首项 **T01　统一失败语义，恢复第二轮选题**（DEV，依赖为空）。
+- V3.2 已有 LAB 通过证据（R1-00～09、R2-02～09 等），R2-09 完成固定合成 worker 容器实机隔离；正式盲测、G6/AT05 仍 `NOT_RUN`。V3.3 增量尚未核验，不改写历史通过记录。
+- CI 当前非绿（依赖缺失与安全扫描误报），见 `BLOCKERS.md` B14；CI 通过与否不是业务验收信号。
+
+## 5　计划检查器（只读，不产生授权）
+
+```powershell
+$env:PYTHONUTF8 = "1"
+python .\tools\aqs_v33\check_plan.py
+python .\tools\aqs_v33\check_plan.py --task T01
+```
+
+退出码 0 仅表示所选检查通过，2 表示校验失败或参数错误。`--include HOST REAL`、`--receipts`、`QUAL` 仅预览/检查，不构成外部调用、盲测、付费或准入授权。`tools/aqs_v33/reference_cases.json` 是 §5 F1–F3 的人工可核示例，严禁把期望值当运行结果、授权或可部署配置。
+
+## 6　执行与交接约束
+
+- 一次只推进一项；先写失败测试（红），再做最小实现（绿），跑新增正反例与受影响回归，不重跑无变化的历史通过测试。
+- 默认 LAB_OFFLINE、合成夹具、零费用；不调用真实付费模型、不上传数据、不开实盘、不碰正式盲窗、不自动提交推送。
+- 先留证据（命令、退出码、JUnit/证据路径、未覆盖范围），再更新进度与任务状态；交付实际差异、可重放命令、下一任务 ID 后停止。
+- 不能靠改阈值、改测试期望、写文档或硬编码把失败变成通过。文档或测试数量不计业务完成。
+- 后续“继续开发”取任务表中下一条就绪任务；单次开发一项约束的是 AI 开发节奏，用户启用后的研究系统可在授权范围内连续运行。
+
+## 7　业务模型名称说明
+
+代码中真实存在的模型供应商配置、模型路由、角色模型审计与技术调研（如 `deepseek` provider 预设）属于业务内容，保持原样；本文件与 `AGENTS.md` 中的“AI 开发智能体”仅指开发者角色，不指系统中被研究的模型。

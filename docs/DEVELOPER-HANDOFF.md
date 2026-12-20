@@ -1,6 +1,15 @@
 # AI Quant Super Agent — 开发接管检查点
 
-## 最新接管检查点（2026-12-20，优先于下方历史记录）
+## 最新接管检查点（2026-12-20 研发前整理，优先于下方全部历史记录）
+
+**排程已正式切换至 [MASTER_TODO_V3_3.md](../MASTER_TODO_V3_3.md)：唯一研发排程，43 项初始 PENDING，下一项 T01（统一失败语义，恢复第二轮选题），尚未开始。** 本轮只做研发前专项整理，未开发新业务功能、未进入 T01。任何 AI 开发智能体按 [START_HERE.md](../START_HERE.md) → [AGENTS.md](../AGENTS.md) → V3.3 §1–3/当前任务卡/§8 → 本文件 → [进度](../DEVELOPMENT_PROGRESS.md) → [阻塞](../BLOCKERS.md) → [验收](../ACCEPTANCE_CRITERIA.md) 接管；无需历史聊天记录。
+
+- 整理结果：V2/V3/V3.1、B1 开发计划、B2.1/B2.2 安装说明、导入报告、迁移占位 README 已归档至 `docs/archive/`；`MASTER_TODO_V3_2.md` 原位保留为历史状态，§0/§4.5/§16 的自动执行与接管提示词已失效；`DS_START_HERE.md` 已改为通用 [START_HERE.md](../START_HERE.md)；旧 `AGENTS.md` 全文归档于 `docs/archive/AGENTS-legacy-V2-V3_2.md`。
+- 安全边界：一次只做一项、完成即停；默认 LAB_OFFLINE、零费用、合成数据；禁止真实模型/实盘/自动提交推送；禁止 reset/clean/覆盖未提交成果。详见 [AGENTS.md](../AGENTS.md)。
+- 已知未修复：CI 非绿（依赖缺失 + 安全扫描误报），见 [BLOCKERS.md](../BLOCKERS.md) B14；修复前不以 CI 判定业务验收。`.github/aqs-queue.json` 为历史非权威 fixture，不触发、不修改。
+- 下方 V3.2 及更早段落均为历史证据，保留原始状态与时间，不能据此选任务或宣告验收通过。
+
+## 历史接管检查点（V3.2 R2-09，2026-12-20；已被上方 V3.3 切换取代）
 
 **R2-09 独立盲测安全域（P2-06.2 / G6）已按单项完成实机：PASS_SLICE（LAB_OFFLINE 固定合成 worker 容器），B13 解除；正式盲测/G6/AT05 仍 NOT_RUN。** 用户已取消连续十项自动开发节奏；每次只开发一个切片，按原验收条件完成、测试、记录后停止，遇阻塞说明原因并停止，不擅自跳到其他项、不恢复旧批量 goal。**本轮到此停止，下一项静待用户指令，不自动开始 R2-10S/F 或其他任务。**
 
@@ -349,7 +358,7 @@ M04-01/CHAT-UI-11/26/AGT-008 的机制部分已实现并本地验证：`poc/sche
 
 ## 已完成批次：M05 本地日线数据接入（2026-12-14）
 
-- 用户提供 `D:\操盘\_bt\data` 日线数据（见 `docs/DATA-SOURCES.md`）；新增 `poc/data/local_daily.py` 把导出的日线 CSV 冻结为 PIT 快照，日线在当日 15:00 收盘后才可用。
+- 用户提供 `D:\操盘\_bt\data` 日线数据（见 `DATA-SOURCES.md`）；新增 `poc/data/local_daily.py` 把导出的日线 CSV 冻结为 PIT 快照，日线在当日 15:00 收盘后才可用。
 - OpenSpec `m05-synthetic-pit-snapshots` 任务 2.0 勾选并新增「本地日线导出接入为 PIT 快照」Requirement（3 Scenario）；strict 校验通过。
 - 证据：`tests/unit/test_m05_local_daily_ingestion.py` 5 项（含真实文件冒烟）。正式 DATA-01–09 授权/日历验收仍在 2.1/2.2（B05）。
 
@@ -450,7 +459,7 @@ D01–D10 优先：十 Agent、十大中心、唯一公共群聊、六类动态�
 ## 本地数据
 
 `D:\操盘\_bt\data` 有用户提供的 A 股日线（5,928 只 pkl + 37 个 CSV 元数据），位置/格式/读取限制/使用边界见
-[docs/DATA-SOURCES.md](docs/DATA-SOURCES.md)。默认仍用合成夹具；需要真实行情切片时直接读该目录，不复制进仓库。
+[DATA-SOURCES.md](DATA-SOURCES.md)。默认仍用合成夹具；需要真实行情切片时直接读该目录，不复制进仓库。
 
 ## 已完成批次（2026-12-14）：本地日线全链路
 - `tests/unit/test_local_data_research_loop.py` 串起 CSV→M05→M06→M07→M09→M08→M10→M15；回放完成摘要作为 G7-A，登记实验证据可复现。
@@ -494,7 +503,7 @@ D01–D10 优先：十 Agent、十大中心、唯一公共群聊、六类动态�
 - 验证：全量 pytest tests/unit 664 passed / 86.78s（p311）；ruff 变更文件通过；OpenSpec alidate --all --strict 27 passed；本批未 commit/push。
 
 ## 已完成批次（2026-12-14）：本地腾讯日线质量适配（M05 任务 1.4）
-- 用户确认 D:\操盘\_bt\data 来自腾讯证券日线，本地开发先用该数据、整系统完成后再按需补充数据源；docs/DATA-SOURCES.md、BLOCKERS.md B05 已更新（本地开发不再因数据源缺失阻塞，正式授权/再分发与多源补充留待后续）。
+- 用户确认 D:\操盘\_bt\data 来自腾讯证券日线，本地开发先用该数据、整系统完成后再按需补充数据源；DATA-SOURCES.md、BLOCKERS.md B05 已更新（本地开发不再因数据源缺失阻塞，正式授权/再分发与多源补充留待后续）。
 - poc/data/local_daily.py 新增 valuate_local_daily，将本地腾讯日线 CSV 冻结为 PIT 快照并生成八维质量报告（来源 TENCENT_DAILY_CSV、血缘为文件 sha256、正式使用恒为否）；	ests/unit/test_m05_local_daily_ingestion.py 共 8 项通过；全量 pytest tests/unit 667 passed / 80.87s；ruff、OpenSpec 27 passed；未 commit/push。
 
 ## 一期范围决定（2026-12-14）：受保护身份降为 DEFERRED
@@ -551,7 +560,7 @@ D01–D10 优先：十 Agent、十大中心、唯一公共群聊、六类动态�
 
 ## 已完成批次（2026-12-15）：本地多数据源统一接入、主/备配置与交叉校验（DAT-001–004，V2 第 2 优先级）
 - 新增 `poc/data/local_data_sources.py`（规范化 JSON 配置与校验、`tencent_zh_csv`/`standard_en_csv` 适配器注册表、主源→备用有序回退与失败记录、逐日逐字段交叉校验与差异/缺失/加载失败报告、确定性中文摘要）、`scripts/run_local_data_sources.py`（`--validate`/`--load`/`--cross-check`/`--print-template`，错误或校验不一致退出码 2）。
-- 测试 `tests/unit/test_m05_local_data_sources.py` 33 项；定向 33 passed；全量 `pytest tests/unit` 1025 passed（p311，308.89s）；ruff 通过；`openspec validate m05-synthetic-pit-snapshots --strict` valid；OpenSpec 任务 2.0a；PRD DAT-001 部分（本地合成）、DAT-002–004 已验证（本地合成），统计 42/104/32/2/16；`docs/DATA-SOURCES.md` 增补本地多数据源配置章节；未 commit/push。
+- 测试 `tests/unit/test_m05_local_data_sources.py` 33 项；定向 33 passed；全量 `pytest tests/unit` 1025 passed（p311，308.89s）；ruff 通过；`openspec validate m05-synthetic-pit-snapshots --strict` valid；OpenSpec 任务 2.0a；PRD DAT-001 部分（本地合成）、DAT-002–004 已验证（本地合成），统计 42/104/32/2/16；`DATA-SOURCES.md` 增补本地多数据源配置章节；未 commit/push。
 - 下一批目标：继续 V2 第 2 优先级检查个人量化研究主线剩余本地切片（M05 质量/分层、M06/M10/M15 研究交付，或 M07 回测稳健性补强），优先选择无外部阻塞且能端到端本地验证的 READY 项。
 
 ## 已完成批次（2026-12-15）：本地交易成本压力测试（BT-010，V2 第 2 优先级）

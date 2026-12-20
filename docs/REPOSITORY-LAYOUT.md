@@ -19,7 +19,7 @@
 
 - GitHub 侧只有三样负载：3 个分支的提交、1 个已合并 PR #1（`source-import` → `develop`，合并提交 c17c813 已在 `develop` 历史中）、CI 运行记录。无 issue、无 release、无 tag、无 wiki。
 - `main` 的文件树与 `develop` 完全相同；`source-import` 的全部文件也存在于 `develop`，差异仅为旧版本内容。
-- 原工作树的 93 个未提交路径全部已在 `develop` 中存在；其中 7 个（AGENTS.md、BLOCKERS.md、DEVELOPMENT_PROGRESS.md、MASTER_TODO.md、SOURCE-IMPORT-REPORT.md、M02 tasks、`tests/unit/test_m02_simulated_order_authority.py`）以 `develop` 版本更新，未用旧副本覆盖。
+- 原工作树的 93 个未提交路径全部已在 `develop` 中存在；其中 7 个（AGENTS.md、BLOCKERS.md、DEVELOPMENT_PROGRESS.md、MASTER_TODO.md、SOURCE-IMPORT-REPORT.md、M02 tasks、`tests/unit/test_m02_simulated_order_authority.py`）以 `develop` 版本更新，未用旧副本覆盖。`SOURCE-IMPORT-REPORT.md` 现已归档至 `docs/archive/SOURCE-IMPORT-REPORT.md`。
 - 仅 `archive/local-master` 才有的内容：`docs/poc-reports/S1-01-evidence/` 中 15 个被引用的证据文件已补入 `develop`（eabd809），其余未引用证据随 `archive/local-master` 保留。
 - `git fsck` 无不可达提交；`.gitignore` 的凭证排除规则（`/.env`、`/.secrets/`、`*.pem`、`*.key`、`*.p12`、`*.pfx`）保持有效。
 

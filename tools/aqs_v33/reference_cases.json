@@ -1,0 +1,258 @@
+{
+  "schema": "AQS.V33.Reference.1",
+  "notice": "Only synthetic inputs and target contracts. Never import as observed results, runtime approvals or production options. F2/F3 inherit F1 accounting settings. F3 uses MOMENTUM and CLOSE_DELTA.",
+  "fixtures": {
+    "F1": {
+      "train_ticks": [
+        1000,
+        1001,
+        999,
+        998,
+        1040,
+        1050,
+        1060,
+        1070,
+        1080,
+        1090,
+        1100,
+        1110
+      ],
+      "oos_ticks": [
+        1000,
+        1010,
+        1020,
+        980,
+        970,
+        960,
+        950,
+        940,
+        930,
+        920
+      ],
+      "method": "MOMENTUM",
+      "feature": "CLOSE_DELTA",
+      "expected": {
+        "fills": 2,
+        "completed_trades": 1,
+        "fees": 14,
+        "final_equity": 9936,
+        "net_return": "-4/625"
+      },
+      "next_opportunity": "CLOSE_FALL",
+      "ohlc_equal": true,
+      "volume_lots": 100,
+      "initial_cash_ticks": 10000,
+      "one_way_fee_ticks": 7,
+      "threshold_ticks": 1,
+      "source": "SYNTHETIC",
+      "execution": "NEXT_CLOSE",
+      "expected_actions_same_loss": {
+        "CASH_BASELINE_NOT_EXCEEDED": "SELECT",
+        "RETURN_HARD_LINE": "SELECT"
+      }
+    },
+    "F2": {
+      "levels_ticks": [
+        980,
+        1000,
+        1020
+      ],
+      "draws_with_replacement": 3,
+      "methods": [
+        "MOMENTUM",
+        "REVERSION"
+      ],
+      "features": [
+        "OPEN_DELTA",
+        "CLOSE_DELTA"
+      ],
+      "expected": {
+        "total": 108,
+        "zero_net": 72,
+        "fee_only": 36,
+        "completed_round_trips": 0
+      }
+    },
+    "F3": [
+      {
+        "close_ticks": [
+          1000,
+          1020,
+          1010,
+          1050
+        ],
+        "final_equity_ticks": 10026,
+        "fills": 2,
+        "fee_ticks": 14,
+        "completed_trades": 1
+      },
+      {
+        "close_ticks": [
+          1000,
+          1020,
+          1010,
+          990
+        ],
+        "final_equity_ticks": 9966,
+        "fills": 2,
+        "fee_ticks": 14,
+        "completed_trades": 1
+      },
+      {
+        "close_ticks": [
+          1000,
+          1000,
+          1000,
+          1000
+        ],
+        "final_equity_ticks": 10000,
+        "fills": 0,
+        "fee_ticks": 0,
+        "completed_trades": 0
+      },
+      {
+        "close_ticks": [
+          1000,
+          1020,
+          1010
+        ],
+        "final_equity_ticks": 9993,
+        "fills": 1,
+        "fee_ticks": 7,
+        "completed_trades": 0
+      }
+    ]
+  },
+  "mission_example": {
+    "schema": "MissionSpec.v33",
+    "mission_id": "v33-lab-001",
+    "mode": "AUTONOMOUS",
+    "market": "STOCK",
+    "periods": [
+      "1d"
+    ],
+    "model_source": "MOCK",
+    "data_kind": "SYNTHETIC",
+    "pool_ref": "fixture-stock-v33",
+    "calendar_ref": "fixture-calendar-v33",
+    "clock_policy_ref": "rolling-split-v2",
+    "execution_ref": "next-close-fixture-v2",
+    "evaluation_ref": "provisional-v33",
+    "memory_mode": "VALIDATED_PLUS_OWN_PREVIOUS",
+    "limits": {
+      "rounds": 3,
+      "candidate_count": 3,
+      "strategy_trials_per_round": 3,
+      "max_compute_runs": 120,
+      "model_calls_per_round": 12,
+      "tokens_per_round": 30000,
+      "repair_per_artifact": 1,
+      "concurrency": 1,
+      "wall_seconds": 1800,
+      "cost_minor": 0
+    },
+    "allow_real_transport": false,
+    "allow_blind": false,
+    "allow_live_orders": false
+  },
+  "strategy_example": {
+    "schema": "StrategySpec.v2",
+    "market": "STOCK",
+    "period": "1d",
+    "entry": [
+      "and",
+      [
+        "gt",
+        [
+          "field",
+          "close"
+        ],
+        [
+          "max",
+          [
+            "lag",
+            [
+              "field",
+              "high"
+            ],
+            1
+          ],
+          20
+        ]
+      ],
+      [
+        "gt",
+        [
+          "field",
+          "volume_lots"
+        ],
+        [
+          "mean",
+          [
+            "lag",
+            [
+              "field",
+              "volume_lots"
+            ],
+            1
+          ],
+          10
+        ]
+      ]
+    ],
+    "exit": [
+      "or",
+      [
+        "ge",
+        [
+          "held_sessions"
+        ],
+        [
+          "int",
+          5
+        ]
+      ],
+      [
+        "lt",
+        [
+          "field",
+          "close"
+        ],
+        [
+          "mean",
+          [
+            "field",
+            "close"
+          ],
+          5
+        ]
+      ]
+    ],
+    "sizing": {
+      "kind": "target_weight_bps",
+      "value": 1000
+    },
+    "execution_ref": "next-close-v2",
+    "risk_ref": "host-policy-fixture-v2"
+  },
+  "result_template": {
+    "schema": "AQS.V33.Result.1",
+    "task_id": "T01",
+    "run_id": "T01-example",
+    "track": "DEV",
+    "state": "PENDING",
+    "head": null,
+    "worktree_digest": null,
+    "market": "STOCK",
+    "model_source": "MOCK",
+    "data_kind": "SYNTHETIC",
+    "scope": null,
+    "commands": [],
+    "assertions": [],
+    "artifact_refs": [],
+    "business_result": null,
+    "limitations": [],
+    "blocker": null,
+    "next_task": null
+  }
+}
