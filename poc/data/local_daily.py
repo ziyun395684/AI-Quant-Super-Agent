@@ -10,9 +10,12 @@ from __future__ import annotations
 import csv
 import hashlib
 import re
+from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
+from itertools import pairwise
 from pathlib import Path
+from typing import TextIO
 
 from poc.data.synthetic_ohlcv import FrozenOHLCV
 from poc.data.synthetic_quality import QualityContext, QualityReport, evaluate_quality
@@ -56,30 +59,85 @@ def _instrument(code: str) -> str:
 def read_daily_csv(path: Path) -> tuple[SyntheticBar, ...]:
     """Parse one exported daily CSV into bars; volumes stay in lots as exported."""
     with path.open("r", encoding="utf-8-sig", newline="") as handle:
-        reader = csv.DictReader(handle)
-        if reader.fieldnames is None or any(name not in reader.fieldnames for name in _REQUIRED):
-            raise LocalDailyRejected("daily CSV must carry date, code, OHLC and volume columns")
-        bars: list[SyntheticBar] = []
-        for row_number, row in enumerate(reader, start=2):
-            instrument = _instrument(row["股票代码"].strip())
-            available = _trading_day(row["日期"], row=row_number)
-            opened, closed, high, low = (
-                _price(row[name], column=name, row=row_number) for name in _PRICES
-            )
-            if high < max(opened, closed) or low > min(opened, closed) or high < low:
-                raise LocalDailyRejected(f"row {row_number}: OHLC range is inconsistent")
-            try:
-                lots = int(row["成交量"].strip())
-            except ValueError as exc:
-                raise LocalDailyRejected(f"row {row_number}: volume must be integer lots") from exc
-            if lots < 0:
-                raise LocalDailyRejected(f"row {row_number}: volume must not be negative")
-            bars.append(
-                SyntheticBar(instrument, available, available, opened, high, low, closed, lots)
-            )
+        return parse_daily_csv(handle)
+
+
+def parse_daily_csv(handle: TextIO, *, as_of: datetime | None = None) -> tuple[SyntheticBar, ...]:
+    """Parse unversioned exports; exclude future rows before evaluating values."""
+    bars = tuple(bar for _, _, bar in _daily_rows(handle, as_of=as_of, allow_revisions=False))
     if not bars:
         raise LocalDailyRejected("daily CSV has no bars")
-    return tuple(bars)
+    return bars
+
+
+def freeze_daily_csv(handle: TextIO, *, as_of: datetime) -> tuple[FrozenOHLCV, ...]:
+    """Select only versions known by cutoff; reject ambiguous visible history."""
+    histories: dict[tuple[str, datetime], dict[int, FrozenOHLCV]] = {}
+    for version, known, bar in _daily_rows(handle, as_of=as_of, allow_revisions=True):
+        history = histories.setdefault((bar.instrument, bar.event_time), {})
+        if version in history:
+            raise LocalDailyRejected("duplicate daily revision")
+        history[version] = FrozenOHLCV(version, as_of, known, bar, Decimal("0.01"))
+    result = []
+    for history in histories.values():
+        ordered = [history[version] for version in sorted(history)]
+        if any(a.ingested_at >= b.ingested_at for a, b in pairwise(ordered)):
+            raise LocalDailyRejected("daily revision knowledge times must increase")
+        result.append(ordered[-1])
+    if not result:
+        raise LocalDailyRejected("daily CSV has no bars")
+    return tuple(result)
+
+
+def _daily_rows(
+    handle: TextIO, *, as_of: datetime | None, allow_revisions: bool
+) -> Iterator[tuple[int, datetime, SyntheticBar]]:
+    if as_of is not None and as_of.utcoffset() is None:
+        raise LocalDailyRejected("daily cutoff must be timezone-aware")
+    reader = csv.DictReader(handle)
+    if reader.fieldnames is None or any(reader.fieldnames.count(name) != 1 for name in _REQUIRED):
+        raise LocalDailyRejected("daily CSV must carry date, code, OHLC and volume columns")
+    revision_fields = ("dataset_version", "known_at")
+    revisioned = any(name in reader.fieldnames for name in revision_fields)
+    if revisioned and (
+        not allow_revisions or any(reader.fieldnames.count(name) != 1 for name in revision_fields)
+    ):
+        raise LocalDailyRejected(
+            "daily revision columns require PIT freezing and a complete header"
+        )
+    for row_number, row in enumerate(reader, start=2):
+        available = _trading_day(row["日期"] or "", row=row_number)
+        if as_of is not None and available > as_of:
+            continue
+        known, version = available, 1
+        if revisioned:
+            known = datetime.fromisoformat(row["known_at"] or "")
+            if known.utcoffset() is None or known < available:
+                raise LocalDailyRejected("daily revision knowledge time must be at or after close")
+            if as_of is not None and known > as_of:
+                continue
+            version = int(row["dataset_version"] or "")
+            if not 1 <= version <= 2**31 - 1:
+                raise LocalDailyRejected("invalid daily revision version")
+        if any(row[name] is None for name in _REQUIRED):
+            raise LocalDailyRejected(f"row {row_number}: incomplete daily bar")
+        instrument = _instrument(row["股票代码"].strip())
+        opened, closed, high, low = (
+            _price(row[name], column=name, row=row_number) for name in _PRICES
+        )
+        if high < max(opened, closed) or low > min(opened, closed) or high < low:
+            raise LocalDailyRejected(f"row {row_number}: OHLC range is inconsistent")
+        try:
+            lots = int(row["成交量"].strip())
+        except ValueError as exc:
+            raise LocalDailyRejected(f"row {row_number}: volume must be integer lots") from exc
+        if lots < 0:
+            raise LocalDailyRejected(f"row {row_number}: volume must not be negative")
+        yield (
+            version,
+            known,
+            SyntheticBar(instrument, available, available, opened, high, low, closed, lots),
+        )
 
 
 def freeze_local_daily(

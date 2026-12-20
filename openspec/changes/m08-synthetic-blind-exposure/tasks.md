@@ -27,3 +27,17 @@
 
 - [x] 6.1 审计协调器可在构造时绑定 M09 回放运行时与账户（须成对）；绑定后 G7-A 必须由运行时完成摘要派生，调用方自带的计划摘要与运行时不一致时拒绝，回放未完成或未登记时拒绝协调。测试 `tests/unit/test_m08_audit_runtime_g7a.py` 7 项；本地全量 `pytest tests/unit`（p311）560 passed。仍为合成证据，不含独立审计身份、盲测隔离或正式资格。
 
+## 7. V3.2 R2-07S 股票本地复算
+
+- [x] 7.1 P2-06.1 / AUD-001/002/004/005/006/008/010：受信宿主独立读任务、冻结版本和非盲快照，重跑原确定性引擎并核查会计、逐子试验和全部相关登记，漏报拒绝；原审计台账拒绝 LAB PASS 及同提交新 PASS 覆盖 veto，M10 新准入及资产挂接拒绝选用旧 PASS。正确复算仍 INCONCLUSIVE，无 G6/R。证据 `artifacts/phase2-r207s-final.xml`（86 passed）、`artifacts/phase2-r207s-asset.xml`（21 passed，含部分重复回归）。
+- [ ] 7.2 PARTIAL：M08/M10/M02/M07，受保护独立审计身份/执行、完整第二引擎复算、已发布资产及下游凭证的失效传播、并发原子审计/晋级、盲测和跨域实机仍未验；独立运行时、R2-09 与真实数据/统计证据就绪后补验，最迟 M17-V。宿主函数不开放给普通 Agent，不以本地复算授予资格。
+
+## 8. V3.2 R2-07F 期货本地复算
+
+- [x] 8.1 P2-06.1 / AUD-001/002/004/005/006/008/010：独立宿主使用冻结期货合约、行情、配置与策略，临时审计库重跑期货双会计及完整试验族，核对原 M06 全部尝试、实际账本、快照及报告；不创建原研究库新尝试。拒绝缺/多试验、费用/保证金、证据字节篡改与配置缺失；期货 LAB 命名空间禁止 PASS。正确复算仍 INCONCLUSIVE，无 G6/R；`artifacts/phase2-r207f-final.xml` 71 passed，`artifacts/phase2-r207f-corrupt.xml` 2 passed。
+- [ ] 8.2 PARTIAL：M08/M07/M02/M10，B12 真实历史合约与制度、保护域身份和隔离、真实期货多合约策略/统计、原子跨域发布及失效传播仍未验证；相关能力与 R2-09 就绪后补验，最迟 M17-V。当前重用冻结研究编排和双会计，不是受保护独立审计服务。
+
+## 9. V3.2 R2-09 独立盲测安全域
+
+- [x] 9.1 PASS_SLICE（LAB_OFFLINE 固定合成 worker 容器；2026-12-20，B13 解除）：P2-06.2 / G6。机制 `poc/security/blind_execution.py`（一次性盲台账/原子预留/受控结果解析）、`poc/security/blind_worker.py`（固定只读 worker 与研究探针）、`infrastructure/blind-worker/Dockerfile`、`scripts/r209_blind_domain_probe.py`、`tests/unit/test_r209_blind_domain.py`。实机 `python scripts/r209_blind_domain_probe.py` exit 0 / PASS（镜像 `aqs-poc-blind-worker:r209` = sha256:a43152ed362ebab06cd57c8baf665b11c430a28b9b22b53c6ba78ebf9d8ad3e1），证据 [evidence.json](../../../artifacts/r209-blind-domain/run-93d4gti7/evidence.json)：worker 只读盲库/受限挂载/资源与网络限制/受控输出 + 同镜像 research 六项隔离全真 + **容器内失败仅类别**（篡改输入→NOT_EVALUATED/DATA_REJECTED、无原始数据泄漏）+ 原子拒重复（换标签二次预留被拒、台账一条尝试）；无容器泄漏。8 项单测 1.90s exit 0（[JUnit](../../../artifacts/phase2-r209-unit.xml)），Ruff check 通过，OpenSpec 2.4.0 strict valid。修复 Docker 29.6.2 省略可写挂载 `ReadOnly=false` 的校验误报及失败前容器泄漏（均在探针脚本，不改生产 worker 语义）。**边界**：固定合成 worker 的 LAB 实机隔离，不是正式盲测/受保护部署，不等于 G6/AT05 通过；正式身份/谱系/审计否决不可绕过与生产隔离仍 NOT_RUN，由任务 2.1/2.2 在 M17-V 补验。
+

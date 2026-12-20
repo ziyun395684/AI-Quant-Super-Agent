@@ -3,17 +3,18 @@
 This deterministic fixture accepts evidence references only. It never reads blind data,
 executes strategy code, grants research qualification, or replaces an isolated auditor.
 """
+
 from __future__ import annotations
 
+import json
+import re
+import sqlite3
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 from hashlib import sha256
-import json
 from pathlib import Path
-import re
-import sqlite3
-from contextlib import closing
 
 
 class ReviewRejected(ValueError):
@@ -66,7 +67,10 @@ class ReviewRecord:
         if type(self.decision) is not ReviewDecision:
             raise ReviewRejected("typed review decision required")
         failures = tuple(self.hard_failures)
-        if any(not isinstance(item, str) or not re.fullmatch(r"[A-Z][A-Z0-9_]{1,63}", item) for item in failures):
+        if any(
+            not isinstance(item, str) or not re.fullmatch(r"[A-Z][A-Z0-9_]{1,63}", item)
+            for item in failures
+        ):
             raise ReviewRejected("hard failure reason codes must be canonical")
         if len(set(failures)) != len(failures):
             raise ReviewRejected("duplicate hard failure reason")
@@ -76,19 +80,31 @@ class ReviewRecord:
             raise ReviewRejected("rejection requires at least one hard failure")
         if self.decision is ReviewDecision.INCONCLUSIVE and failures:
             raise ReviewRejected("inconclusive review cannot contain hard failures")
-        if not isinstance(self.reason_code, str) or re.fullmatch(r"[A-Z][A-Z0-9_]{1,63}", self.reason_code) is None:
+        if (
+            not isinstance(self.reason_code, str)
+            or re.fullmatch(r"[A-Z][A-Z0-9_]{1,63}", self.reason_code) is None
+        ):
             raise ReviewRejected("canonical review reason code required")
         object.__setattr__(self, "hard_failures", tuple(sorted(failures)))
         object.__setattr__(self, "created_at", _utc(self.created_at))
 
     def manifest(self) -> bytes:
-        return json.dumps({
-            "schema": 1, "review_id": self.review_id, "candidate_id": self.candidate_id,
-            "reviewer_id": self.reviewer_id, "submission_digest": self.submission_digest,
-            "evidence_digest": self.evidence_digest, "decision": self.decision.value,
-            "hard_failures": self.hard_failures, "reason_code": self.reason_code,
-            "created_at": self.created_at.isoformat(timespec="microseconds"),
-        }, sort_keys=True, separators=(",", ":")).encode("ascii")
+        return json.dumps(
+            {
+                "schema": 1,
+                "review_id": self.review_id,
+                "candidate_id": self.candidate_id,
+                "reviewer_id": self.reviewer_id,
+                "submission_digest": self.submission_digest,
+                "evidence_digest": self.evidence_digest,
+                "decision": self.decision.value,
+                "hard_failures": self.hard_failures,
+                "reason_code": self.reason_code,
+                "created_at": self.created_at.isoformat(timespec="microseconds"),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("ascii")
 
 
 class SyntheticReviewLedger:
@@ -131,6 +147,18 @@ class SyntheticReviewLedger:
                 if prior[0] == manifest:
                     return prior[1]
                 raise ReviewRejected("review ID already exists with different content")
+            if record.decision is ReviewDecision.PASS:
+                if record.candidate_id.startswith(("SYNTH-LAB-", "SYNTH-FUTURES-")):
+                    raise ReviewRejected("LAB nonblind review cannot pass independent audit")
+                veto = conn.execute(
+                    "SELECT 1 FROM synthetic_reviews WHERE "
+                    "json_extract(manifest, '$.candidate_id')=? AND "
+                    "json_extract(manifest, '$.submission_digest')=? AND "
+                    "json_extract(manifest, '$.decision')='REJECT' LIMIT 1",
+                    (record.candidate_id, record.submission_digest),
+                ).fetchone()
+                if veto:
+                    raise ReviewRejected("immutable submission has an audit veto")
             previous = conn.execute(
                 "SELECT entry_hash FROM synthetic_review_chain ORDER BY sequence DESC LIMIT 1"
             ).fetchone()
@@ -158,12 +186,30 @@ class SyntheticReviewLedger:
             raise KeyError(review_id)
         data = json.loads(row[0])
         return ReviewRecord(
-            review_id=data["review_id"], candidate_id=data["candidate_id"],
-            reviewer_id=data["reviewer_id"], submission_digest=data["submission_digest"],
-            evidence_digest=data["evidence_digest"], decision=ReviewDecision(data["decision"]),
-            hard_failures=tuple(data["hard_failures"]), reason_code=data["reason_code"],
+            review_id=data["review_id"],
+            candidate_id=data["candidate_id"],
+            reviewer_id=data["reviewer_id"],
+            submission_digest=data["submission_digest"],
+            evidence_digest=data["evidence_digest"],
+            decision=ReviewDecision(data["decision"]),
+            hard_failures=tuple(data["hard_failures"]),
+            reason_code=data["reason_code"],
             created_at=datetime.fromisoformat(data["created_at"]),
         )
+
+    def has_veto(self, record: ReviewRecord) -> bool:
+        with closing(self._connect()) as conn:
+            self._verify_conn(conn)
+            return (
+                conn.execute(
+                    "SELECT 1 FROM synthetic_reviews WHERE "
+                    "json_extract(manifest, '$.candidate_id')=? AND "
+                    "json_extract(manifest, '$.submission_digest')=? AND "
+                    "json_extract(manifest, '$.decision')='REJECT' LIMIT 1",
+                    (record.candidate_id, record.submission_digest),
+                ).fetchone()
+                is not None
+            )
 
     def verify(self) -> int:
         with closing(self._connect()) as conn:
@@ -177,13 +223,24 @@ class SyntheticReviewLedger:
             "ORDER BY c.sequence"
         ).fetchall()
         previous = cls.GENESIS
-        for expected, (sequence, review_id, prior, entry_hash, manifest, stored_hash) in enumerate(rows, 1):
+        for expected, (sequence, review_id, prior, entry_hash, manifest, stored_hash) in enumerate(
+            rows, 1
+        ):
             if sequence != expected or prior != previous:
-                raise ReviewIntegrityError("synthetic review chain sequence or predecessor mismatch")
-            if stored_hash != entry_hash or sha256(bytes.fromhex(previous) + manifest).hexdigest() != entry_hash:
+                raise ReviewIntegrityError(
+                    "synthetic review chain sequence or predecessor mismatch"
+                )
+            if (
+                stored_hash != entry_hash
+                or sha256(bytes.fromhex(previous) + manifest).hexdigest() != entry_hash
+            ):
                 raise ReviewIntegrityError("synthetic review entry hash mismatch")
             data = json.loads(manifest)
-            if data.get("review_id") != review_id or json.dumps(data, sort_keys=True, separators=(",", ":")).encode("ascii") != manifest:
+            if (
+                data.get("review_id") != review_id
+                or json.dumps(data, sort_keys=True, separators=(",", ":")).encode("ascii")
+                != manifest
+            ):
                 raise ReviewIntegrityError("synthetic review manifest is noncanonical")
             previous = entry_hash
         count = conn.execute("SELECT COUNT(*) FROM synthetic_reviews").fetchone()[0]

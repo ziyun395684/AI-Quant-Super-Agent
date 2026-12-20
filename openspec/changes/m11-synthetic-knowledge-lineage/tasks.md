@@ -31,3 +31,8 @@
 
 - [x] 6.1 Record finished local experiment attempts (completed and failed) idempotently as EXPERIMENT memories with protocol and evidence lineage, fixture A06 verification and skipped unfinished attempts. 本地验证：`tests/unit/test_m11_local_research_memory.py`。
 - [x] 6.2 Add local keyword/type search that honors point-in-time, visibility, verification and invalidation rules plus a remember/search CLI. 本地验证：`tests/unit/test_m11_local_research_memory.py`、`scripts/run_local_memory.py`。
+
+## 7. V3.2 R2-06 L1 feedback (LAB_OFFLINE)
+
+- [x] 7.1 P2-07.1/07.2 / MEM-001–006 / AT08: private pending archive handoff requires exact source/content digest, owner, status and seven-day execution-clock expiry; recheck shared refs before hypothesis dispatch; cancellation is archived without scheduling another round; rejected review cannot become valid via invalidation. Completed rounds reread their archive without replay. Existing dual-round counterfactual, authorized new windows, evolution gates and negative tests: [117 passed](../../../artifacts/phase2-r206-final.xml).
+- [ ] 7.2 PARTIAL (M11/M04/M15, M17-V deadline): protected independent review and L2/L3 activation, transitive live asset lineage, full cross-market structured experience/DTO and feedback actions including resource exhaustion and fee/data/overfit-specific decisions remain unverified. Revalidate with protected review, expanded market-specific mission and budget authorities; no automatic activation or vendor import. O-04 native selected; complete FMM-01–06 and optional FM-06 not claimed.

@@ -65,6 +65,29 @@ def _authority(tmp_path):
     return reviews, SyntheticRAdmissionAuthority(tmp_path / "admissions.db", reviews)
 
 
+def test_later_veto_blocks_old_pass_and_new_review_id(tmp_path):
+    from poc.audit.synthetic_review import ReviewRejected
+
+    reviews, authority = _authority(tmp_path)
+    passing = _append_review(reviews)
+    _append_review(
+        reviews,
+        review_id="SYNTH-VETO",
+        decision=ReviewDecision.REJECT,
+        hard_failures=("LOOKAHEAD",),
+    )
+    with pytest.raises(ReviewRejected, match="audit veto"):
+        _append_review(reviews, review_id="SYNTH-NEW-PASS")
+    denied = authority.admit(
+        admission_id="RADM-VETO",
+        review_id=passing.review_id,
+        version=VERSION,
+        prerequisites=GATES,
+        now=NOW,
+    )
+    assert denied.reason_code == "REVIEW_VETO" and denied.r_evidence is None
+
+
 def test_passing_independent_review_issues_bound_r_evidence(tmp_path):
     reviews, authority = _authority(tmp_path)
     review = _append_review(reviews)

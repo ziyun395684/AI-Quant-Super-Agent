@@ -1,7 +1,7 @@
 # 文档导航
 
 ## 当前权威入口
-- [交接](DEVELOPER-HANDOFF.md)、[AGENTS](../AGENTS.md)、[MASTER_TODO](../MASTER_TODO.md)
+- [交接](DEVELOPER-HANDOFF.md)、[AGENTS](../AGENTS.md)、[V3.2 调度表](../MASTER_TODO_V3_2.md#43-可执行切片表唯一当前调度与状态入口)
 - [决策 D01–D10](DECISIONS.md)：覆盖旧版本冲突。
 - [PRD](PRD.md)、[SAD](SAD.md)、[开发计划](DEVELOPMENT_PLAN.md)、[开发政策](DEVELOPMENT_POLICY.md)
 - [原始编号索引](PRD-REQUIREMENT-TRACE-INDEX.md)：196 个唯一原始编号（含16项TBD）的初步映射，不是完整验收。

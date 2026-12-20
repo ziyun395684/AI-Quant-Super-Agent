@@ -5,13 +5,14 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 from hashlib import sha256
 from pathlib import Path
 
+from poc.data.synthetic_ohlcv import FrozenOHLCVStore
 from poc.data.synthetic_snapshot_store import SyntheticSnapshotStore
 
 
@@ -155,11 +156,51 @@ class SyntheticExperimentRegister:
         conn.execute("PRAGMA foreign_keys = ON")
         return conn
 
+    @contextmanager
+    def _transaction(self, connection: sqlite3.Connection | None):
+        if connection is None:
+            with closing(self._connect()) as conn, conn:
+                yield conn
+            return
+        main = connection.execute(
+            "SELECT file FROM pragma_database_list WHERE name='main'"
+        ).fetchone()
+        if (
+            not connection.in_transaction
+            or not main
+            or not main[0]
+            or not self._path.samefile(main[0])
+        ):
+            raise ValueError("experiment write requires the active register transaction")
+        yield connection
+
     def freeze(self, protocol: FrozenProtocol, *, parameters: bytes | None = None) -> None:
         for snapshot_id in protocol.snapshot_ids:
             self._snapshots.get(snapshot_id).read(decision_time=protocol.frozen_at)
+        self._freeze(protocol, parameters=parameters)
+
+    def freeze_ohlcv(
+        self,
+        protocol: FrozenProtocol,
+        *,
+        parameters: bytes,
+        store: FrozenOHLCVStore,
+        connection: sqlite3.Connection,
+    ) -> None:
+        """Register verified OHLCV in the host's existing safety/journal transaction."""
+        for snapshot_id in protocol.snapshot_ids:
+            store.get(snapshot_id, decision_time=protocol.frozen_at)
+        self._freeze(protocol, parameters=parameters, connection=connection)
+
+    def _freeze(
+        self,
+        protocol: FrozenProtocol,
+        *,
+        parameters: bytes | None,
+        connection: sqlite3.Connection | None = None,
+    ) -> None:
         row = (protocol.frozen_at.isoformat(timespec="microseconds"), protocol._manifest())
-        with closing(self._connect()) as conn, conn:
+        with self._transaction(connection) as conn:
             if parameters is not None:
                 self._store_evidence(conn, protocol.parameters_ref, parameters)
             self._append(
@@ -174,12 +215,19 @@ class SyntheticExperimentRegister:
     def start(self, attempt_id: str, protocol_id: str, *, started_at: datetime) -> None:
         self.claim_start(attempt_id, protocol_id, started_at=started_at)
 
-    def claim_start(self, attempt_id: str, protocol_id: str, *, started_at: datetime) -> bool:
+    def claim_start(
+        self,
+        attempt_id: str,
+        protocol_id: str,
+        *,
+        started_at: datetime,
+        connection: sqlite3.Connection | None = None,
+    ) -> bool:
         """Allow execution only for the transaction that creates the attempt."""
         _identifier(attempt_id)
         _identifier(protocol_id)
         started = _timestamp(started_at)
-        with closing(self._connect()) as conn, conn:
+        with self._transaction(connection) as conn:
             protocol = self._protocol(conn, protocol_id)
             if started < protocol.frozen_at:
                 raise ValueError("attempt precedes frozen protocol")
@@ -199,9 +247,10 @@ class SyntheticExperimentRegister:
         *,
         evidence: bytes | None = None,
         diagnostic: bytes | None = None,
+        connection: sqlite3.Connection | None = None,
     ) -> None:
         _identifier(attempt_id)
-        with closing(self._connect()) as conn, conn:
+        with self._transaction(connection) as conn:
             row = conn.execute(
                 "SELECT started_at FROM synthetic_attempts WHERE id = ?", (attempt_id,)
             ).fetchone()

@@ -461,6 +461,7 @@ def test_research_executor_runs_futures_and_writes_report(tmp_path: Path):
     text = report.read_text(encoding="utf-8")
     assert "30#RBL9" in text and "螺纹钢主力连续" in text
     assert "未做换月复权" in text and "不构成投资建议" in text
+    assert "EXPLORATORY / NOT_EVALUATED" in text and "不是可执行的期货资金曲线" in text
     assert result.digest in text
     assert "总收益" in result.summary and "最大回撤" in result.summary
     assert str(report) in result.summary

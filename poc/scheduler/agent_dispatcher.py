@@ -7,9 +7,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from poc.scheduler.agent_roster import AgentId, Assignment, WorkType, route_task
+from sqlalchemy.engine import Connection
+
+from poc.scheduler.agent_roster import Assignment, WorkType, route_task
 from poc.scheduler.task_journal import Action, Command, SyntheticTaskJournal
-from poc.scheduler.task_state import LeaseRef, Task, TaskState, TransitionDenied
+from poc.scheduler.task_state import LeaseRef, Task, TaskState
 
 
 class DispatchRejected(ValueError):
@@ -37,6 +39,7 @@ class SyntheticAgentDispatcher:
     def claim(
         self, task_id: str, work_type: WorkType, *, revision: int, now: int,
         required_tools: frozenset[str] = frozenset(),
+        connection: Connection | None = None,
     ) -> AgentDispatch:
         assignment = route_task(task_id, work_type, required_tools=required_tools)
         changed = self._journal.transition(
@@ -44,6 +47,7 @@ class SyntheticAgentDispatcher:
             Command(Action.CLAIM, revision, now, worker_id=assignment.agent_id.value),
             assignment={"agent_id": assignment.agent_id.value, "work_type": work_type.value,
                         "required_tools": sorted(required_tools)},
+            connection=connection,
         )
         if changed.lease is None or changed.lease.worker_id != assignment.agent_id.value:
             raise DispatchRejected("durable task lease does not match routed agent")

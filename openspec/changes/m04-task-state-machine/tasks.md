@@ -68,6 +68,10 @@
 
 ## 10. Discussion conclusion to public chat slice (2026-12-15)
 
+- [x] 10.4 V3.2 R2-01 / P2-03.2（AUT-004/005/008、AGT-005/008）：LAB 传递 A01/A00 调用引用，冻结、策略、回测核验对应上游任务、角色与产物摘要；拒绝等摘要替代任务及错误角色。证据见 [研发检查点](../../../DEVELOPMENT_PROGRESS.md)。
+- [ ] 10.5 P2-03.2 研究级 DAG 联验（NOT_RUN）：A07 风险复核、A06 独立证据/盲测、A08 同策略回放在 M07/M08/M09/M10 对应 R2-05、R2-07～10 能力就绪后接线补验；最终截止 M17-V。LAB 不创建假成功关卡。
+- [x] 10.3 V3.2 R2-01 / P2-02.3：宿主暂定价值权重接通 LAB 候选派发，验证改变权重产生不同任务、历史时点过滤及恢复配置冻结；证据见 [研发检查点](../../../DEVELOPMENT_PROGRESS.md)。
+- [x] 10.2 V3.2 R2-01 / P2-03.2（AUT-004/005、AGT-005）：LAB 确定性数据复核结论影响真实任务发布；回读单轮讨论、拒绝平坦序列并验证任务写入失败同事务回滚。证据见 [研发检查点](../../../DEVELOPMENT_PROGRESS.md)；不替代其余角色与正式联验。
 - [x] 10.1 讨论结论登记到公共群聊：闭合讨论的结论由总指挥以结构化任务卡片（task_card：task_id/owner/status）发布到唯一公共群聊，携带 discussion/task 对象引用并 @ 参与者；重复发布按引用幂等；无任务草稿时以文本+discussion 引用发布；未闭合或不存在会话拒绝。实现 `poc/scheduler/discussion_chat.py`（`publish_conclusion`）与 `tests/unit/test_m04_discussion_chat.py` 5 项，2026-12-15 本地通过；真实权限过滤、分发执行与审批回执联验仍属 1.2/1.3 与 8.1。
 
 ## 11. Local research plan generation G-A slice (2026-12-15)

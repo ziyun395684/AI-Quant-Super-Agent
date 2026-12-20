@@ -4,8 +4,10 @@ from fractions import Fraction
 import pytest
 
 from poc.backtest.synthetic_close_accounting import (
+    CloseObservation,
     CloseStep,
     FixedThreshold,
+    account_close_observations,
     accounts_at_next_close,
 )
 from poc.data.synthetic_pit import (
@@ -56,6 +58,58 @@ def test_golden_exact_cash_inventory_equity_and_fees(store):
     assert result.max_drawdown == Fraction(29, 1000)
     assert tuple(mark.step for mark in result.points) == steps
     assert accounts_at_next_close(store, iter(steps), CONFIG) == result
+
+
+def test_sell_surcharge_only_on_filled_exit():
+    from poc.research.lab_archive import _metrics
+
+    observations = tuple(
+        CloseObservation(
+            PointKey("SYNTH-A", BASE + n * DAY),
+            CloseStep(BASE + n * DAY + MINUTE, str(n)),
+            1,
+            price,
+        )
+        for n, price in enumerate((110, 95, 96))
+    )
+    ledger = account_close_observations(observations, CONFIG, sell_surcharge=5)
+    assert [(p.trade_units, p.fee, p.cash, p.equity) for p in ledger.points] == [
+        (0, 0, 1000, 1000),
+        (1, 2, 903, 998),
+        (-1, 7, 992, 992),
+    ]
+    blocked = account_close_observations(
+        observations, CONFIG, sell_surcharge=5, eligibility=((True, True),) * 2 + ((True, False),)
+    )
+    assert (blocked.points[-1].trade_units, blocked.points[-1].fee, blocked.total_fees) == (0, 0, 2)
+    rows = [
+        {
+            "ref": p.step.snapshot_id,
+            "price": p.close_ticks,
+            "fill_units": p.trade_units,
+            "fee": p.fee,
+            "order_units": p.trade_units,
+            "next_target": int(p.close_ticks >= CONFIG.threshold_ticks),
+            "units": p.units,
+            "cash": p.cash,
+            "equity": p.equity,
+        }
+        for p in ledger.points
+    ]
+    window = {
+        "initial_cash": 1000,
+        "sessions": 3,
+        "rows": rows,
+        "fees": 9,
+        "net_return": "-1/125",
+        "max_drawdown": "1/125",
+    }
+    assert _metrics(window, ["0", "1", "2"], 2, 1000, 1, 5)["completed_trades"] == 1
+    with pytest.raises(ValueError, match="invalid ledger fill"):
+        _metrics(window, ["0", "1", "2"], 2, 1000, 1)
+    for invalid in (-1, 1001, True):
+        with pytest.raises(ValueError, match="sell surcharge"):
+            account_close_observations(observations, CONFIG, sell_surcharge=invalid)
 
 
 def test_no_trade_and_open_terminal_position_are_not_implicit_liquidations(store):

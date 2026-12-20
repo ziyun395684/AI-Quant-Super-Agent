@@ -1,6 +1,7 @@
 """Local synthetic task journal; no worker execution, authorization or relay starts here."""
 
 import re
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -132,7 +133,12 @@ class SyntheticTaskJournal:
         depends_on: tuple[str, ...] = (),
         priority: Priority = Priority.ACTIVE_RESEARCH,
         dedupe_key: str | None = None,
+        connection: Connection | None = None,
     ) -> Task:
+        if connection is not None and (
+            connection.engine is not self._engine or not connection.in_transaction()
+        ):
+            raise TransitionDenied("task creation requires an active journal transaction")
         task = Task.new(
             task_id,
             max_attempts=max_attempts,
@@ -156,7 +162,7 @@ class SyntheticTaskJournal:
             or len(set(depends_on)) != len(depends_on)
         ):
             raise TransitionDenied("invalid task dependencies")
-        with self._engine.begin() as conn:
+        with self._engine.begin() if connection is None else nullcontext(connection) as conn:
             # Only existing tasks may be parents; edges are immutable after creation.
             # This construction prevents cycles without a mutable graph traversal.
             for parent in depends_on:
@@ -193,8 +199,10 @@ class SyntheticTaskJournal:
             tasks = [self._load(conn, key) for key in keys]
         return sorted(tasks, key=lambda task: task.task_id)
 
-    def load(self, task_id: str) -> Task:
-        with self._engine.connect() as conn:
+    def load(self, task_id: str, *, connection: Connection | None = None) -> Task:
+        if connection is not None and connection.engine is not self._engine:
+            raise TransitionDenied("task read requires the journal engine")
+        with self._engine.connect() if connection is None else nullcontext(connection) as conn:
             return self._load(conn, _key(task_id))
 
     def dependency_status(self, task_id: str) -> str:
@@ -254,9 +262,20 @@ class SyntheticTaskJournal:
                 select(_assignments.c.binding).where(_assignments.c.task_key == _key(task_id))
             ).scalar_one_or_none()
 
-    def transition(self, task_id: str, command: Command, *, assignment: dict | None = None) -> Task:
+    def transition(
+        self,
+        task_id: str,
+        command: Command,
+        *,
+        assignment: dict | None = None,
+        connection: Connection | None = None,
+    ) -> Task:
+        if connection is not None and (
+            connection.engine is not self._engine or not connection.in_transaction()
+        ):
+            raise TransitionDenied("task transition requires an active journal transaction")
         key = _key(task_id)
-        with self._engine.begin() as conn:
+        with self._engine.begin() if connection is None else nullcontext(connection) as conn:
             current = self._load(conn, key)
             if command.action is Action.CLAIM:
                 parents = (

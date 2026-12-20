@@ -1,6 +1,49 @@
 # AI Quant Super Agent — 开发接管检查点
 
-## 一期 / 二期范围决定（2026-12-14 用户决定，当前最高优先级）
+## 最新接管检查点（2026-12-20，优先于下方历史记录）
+
+**R2-09 独立盲测安全域（P2-06.2 / G6）已按单项完成实机：PASS_SLICE（LAB_OFFLINE 固定合成 worker 容器），B13 解除；正式盲测/G6/AT05 仍 NOT_RUN。** 用户已取消连续十项自动开发节奏；每次只开发一个切片，按原验收条件完成、测试、记录后停止，遇阻塞说明原因并停止，不擅自跳到其他项、不恢复旧批量 goal。**本轮到此停止，下一项静待用户指令，不自动开始 R2-10S/F 或其他任务。**
+
+### 2026-12-20 R2-09 实机结果（最新）
+- 前置：空闲内存 3,957,844 KiB（PowerShell）/ 3,790,412 KiB（探针 pwsh）≥ 2,097,152 KiB；context desktop-linux、client/server 29.6.2；固定 digest 本地存在，无运行 `aqs-poc-*` 容器；保留专属卷与 canary 网络。
+- 实机：`PYTHONUTF8=1 C:\Users\hbq\.conda\envs\p311\python.exe scripts/r209_blind_domain_probe.py` → exit 0 / PASS，镜像 `aqs-poc-blind-worker:r209` = sha256:a43152ed362ebab06cd57c8baf665b11c430a28b9b22b53c6ba78ebf9d8ad3e1；证据 [evidence.json](../artifacts/r209-blind-domain/run-93d4gti7/evidence.json)，无 r209 容器泄漏。
+- 覆盖：worker 只读盲库/受限挂载/资源与网络限制/受控输出；同镜像 research 探针六项隔离全真；**容器内失败仅类别**（篡改输入→NOT_EVALUATED/DATA_REJECTED、无原始数据泄漏）；原子拒重复（换标签二次预留被拒、台账一条尝试）。修复 Docker 29.6.2 省略可写挂载 `ReadOnly=false` 的校验误报及失败前容器未登记清理的泄漏；两项均在探针脚本 `scripts/r209_blind_domain_probe.py`，未改生产 worker 语义。
+- 质量：8 单测 1.90s exit 0（[JUnit](../artifacts/phase2-r209-unit.xml)）；Ruff check 通过；OpenSpec 2.4.0 m08 strict valid；未重跑历史通过测试、未 commit/push、未碰其他项目资源。
+- 边界：固定合成 worker 的 LAB 实机隔离，不是正式盲测/受保护部署，不等于 G6/AT05 通过；正式身份/谱系/审计否决/生产隔离留二期 M17-V（M08 2.1/2.2）。历史 2026-12-19 段落中“BLOCKED/实机未运行”为当时状态，已被本段取代。
+
+### 接管顺序与保护边界
+- 直接在现有本地工程 `D:\quantity\ownerquanty\AI-Quant-Super-Agent\aqs-poc` 接续，先 `git status --short`；大量 V3.2 成果尚未提交，属于必须保留的现有工作。禁止 reset/clean、重新 clone 覆盖、自动 commit/push/PR/CI。
+- 先读 [AGENTS](../AGENTS.md)、[V3.2 §4.3 调度表](../MASTER_TODO_V3_2.md#43-可执行切片表唯一当前调度与状态入口)、[最新进度](../DEVELOPMENT_PROGRESS.md)、[阻塞台账](../BLOCKERS.md)、[验收标准](../ACCEPTANCE_CRITERIA.md) 和对应 OpenSpec/技能。V2 及下方旧接管入口仅为历史；不能据此切换任务或宣告验收。
+- 默认 LAB_OFFLINE、合成夹具、零费用、禁止真实模型传输及实盘订单。正式身份、独立盲测、审计、研究资格等不得以本地机制或 Mock 冒充；不读秘密文件，不碰其他项目容器及数据卷。
+
+### 已完成与未完
+- R1-00～09：LAB 离线双轮闭环已通过；R2-01 PARTIAL（独立审计/风险/回放 DAG 未补验）；R2-02、03、04、05S、05F、06、07S、07F、08S、08F 共十个 R2 切片为 PASS_SLICE，均仅限定 LAB 验收。R2-09 BLOCKED（机制实现/单测完成，容器实机未运行）；R2-10S/F 依赖 09，不能提前宣告 G6/R 准入。R2 后续、R3/X 状态以 V3.2 表为准。
+- 最近 R2-08F：`poc/replay/lab_futures_replay.py` 与原冻结单合约双会计逐日对账，53 passed / 29.20s / exit 0（[JUnit](../artifacts/phase2-r208f-final.xml)），Ruff 和 M09 OpenSpec strict 通过。真实合同规格 B12、多合约换月、正式 G7-A、持久时钟与恢复待 M09 11.2；不重新运行无变化的历史通过测试。
+- O-01～05 均已到点评估：O-01/03/04 保留原生，O-02 原生描述性统计、正式有效试验族待验（PARTIAL），O-05 仅参考；没有导入 vendor。正式验收仍未完成，历史 B11 凭证模式扫描、B12 真实期货规格均保留。
+
+### R2-09 恢复与验收
+- 2026-12-19 本轮新增 `poc/security/blind_execution.py`、`poc/security/blind_worker.py`、`infrastructure/blind-worker/Dockerfile`、`scripts/r209_blind_domain_probe.py`、`tests/unit/test_r209_blind_domain.py`；单测 8 passed / 0.74s / exit 0（[JUnit](../artifacts/phase2-r209-unit.xml)），Ruff 通过。固定合成盲执行域（一次性/原子预留、只读盲库、受控结果、同镜像研究探针）已落地，但探针在资源门禁测得空闲 1,701,360 KiB，低于 2,097,152 KiB 后打印 BLOCKED 并停止，未构建镜像、未启动容器；随后复测 1,812,976 / 1,839,560 KiB 仍不足。B13 未解除；不能以单测或静态检查替代容器实机负面测试。Docker desktop-linux 29.6.2 正常，原固定 canary 所需 aqs-poc-mysql/redis 未运行。
+- 首先只读执行 `(Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory`、`docker context show`、`docker --context desktop-linux version`、`docker --context desktop-linux ps --format '{{.Names}} {{.Status}}'`；确认空闲至少 2 GiB（建议3 GiB）、项目专属镜像/资源/负载符合 AGENTS。禁止降低门槛、停止别的项目服务、删除卷或使用 broad prune。低于门槛直接记录阻塞并停止本项；内存满足后先运行 `python scripts/r209_blind_domain_probe.py`。
+- 复用 `poc/security/synthetic_blind_exposure.py`、`poc/audit/synthetic_review_service.py`、`scripts/m02_sandbox_canary_isolation.py` 的现有边界和探针；它们尚不能证明独立盲域已接线。R2-09 的机制实现已包含独立合成盲数据域、研究域不可读、受限工件/执行、资源及网络出口约束、类别化输出、原子拒重复污染；剩余缺口是真实容器负面隔离、受控输出和拒重复的实机证据。必须实际负面隔离测试，不以配置检查冒充实机。只用合成数据，保留 G6 拒绝，直至实际验收成立。
+- 环境：Windows PowerShell；Python `C:\Users\hbq\.conda\envs\p311\python.exe`；`$env:PYTHONUTF8='1'`，pytest 使用独立 `--basetemp "$env:TEMP\aqs-r209-<unique>" -p no:cacheprovider --junitxml=artifacts/phase2-r209-<scope>.xml`；Ruff `.tools\uv\bin\uvx.exe --offline ruff`；OpenSpec `.tools\openspec\node_modules\.bin\openspec.cmd`（2.4.0）。不改共享环境。验收后同步 V3.2 状态、进度、B13、相关 OpenSpec，记录实测命令、退出码和剩余限制；单项结束即停止。
+
+## 历史接管：V3.2 自主量化研发（2026-12-17）
+先看 [V3.2 调度表](../MASTER_TODO_V3_2.md#43-可执行切片表唯一当前调度与状态入口) 和 [R1-00 基线](AUTONOMOUS-BASELINE.md)，再核对工作树、最新进度与 [跨模块 OpenSpec](../openspec/changes/phase2-autonomous-research/tasks.md)。一期未正式验收；企业级治理继续后延，下方旧排程只作历史记录。R1-01/02 已通过 LAB 单任务与离线角色契约验收，见 [进度](../DEVELOPMENT_PROGRESS.md)。R1-03 合成股票时点扫描和固定回测对账已通过。R1-04 已接通离线 Mission 启动、选题和去重。R1-05 已接通 A02 假设、A03 非盲切分及协议冻结。R1-06 已接通 A04 仅用训练数据自检并冻结受限策略。R1-07 已完成冻结策略驱动的合成交易与单次非盲 OOS。R1-08 已接通原生 M06 评价和成败归档：终态额外一次 `tick` 发布，可用 [CLI](../scripts/run_autonomous_research.py) 的 `archive` 子命令回读。O-01 选原生有界摘要，不导入 AgentQuant。R1-09 已通过 L1 离线机制：A00 同 Mission 消费首轮档案，切换方法或停止，见下方命令与 [全量及分项证据](../DEVELOPMENT_PROGRESS.md)。O-05 已评估为参考，不安装 RD-Agent。下一步 X-01：先做独立真实调用门的注入传输否决/原子预算机制，不接真实端点；R2-01 是独立可推进支线。真实模型门禁仍须 X-01/X-02。开源 O-01～05 按 V3.2 到点评估，记录选择和验证，不阻塞主链。
+
+### 股票 LAB 双轮命令
+
+在预配置、安全状态为 RUNNING 的 LAB SQLite 库与独立快照库上，用授权合成 CSV 候选池运行。四组时窗分别传入三个带时区的历史收盘时点；第二轮训练必须严格晚于第一轮 OOS。`--symbols` 是候选范围，不是某轮的指定标的。
+
+```powershell
+python -m scripts.run_autonomous_research run --mock --database $db --snapshots $snapshots `
+  --root $syntheticCsvRoot --mission $mission --fence $fence --symbols 000001 000002 `
+  --sessions $train1A $train1B $train1C --as-of $train1C --oos-sessions $oos1A $oos1B $oos1C `
+  --second-sessions $train2A $train2B $train2C --second-oos-sessions $oos2A $oos2B $oos2C
+```
+
+命令返回模型档位、各轮档案及接续结果。Mock 可根据首轮结果继续或 `NO_OP`；重复执行不重做已完成研究。`INCOMPLETE/TICK_LIMIT` 不是通过，长驻执行和崩溃对账仍留 R3。复现实例见 [CLI 对照用例](../tests/unit/test_r1_lab_mission.py#L172)。
+
+## 一期 / 二期范围决定（2026-12-14 历史记录）
 - **一期（个人使用，当前开发目标）**：做一个个人可用的量化研究系统，并且系统本身能进行开发、支持多 Agent 交流协作。
   - 一期重点：多 Agent 交流协作（M04 任务状态机/讨论/群聊/唤醒/分派交接/执行回执/暂停恢复 + M14 公共群聊 + M12/M13 控制台）；个人量化研究（M05 本地数据/PIT → M06 实验登记 → M07 回测/样本外 → M09 回放 → M11 记忆 → 研究报告/导出）；所需本地工具链与模型接入（默认预算 0，不自动付费）。
   - 保留安全底线：不做实盘自动化交易、不开放真实订单/真实资金/对外生产 API、不自动产生真实费用、不伪造测试/数据/结果、凭证不入库。

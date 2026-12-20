@@ -17,11 +17,13 @@ import hashlib
 import json
 import re
 import uuid
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
 
 from sqlalchemy import create_engine
+from sqlalchemy.engine import Connection
 
 from poc.events.store import Event, OutboxStore
 from poc.scheduler.agent_roster import AgentId, WorkType, route_task
@@ -128,6 +130,7 @@ class SyntheticDiscussion:
         *,
         max_rounds: int = 3,
         now: datetime | None = None,
+        connection: Connection | None = None,
     ) -> dict:
         topic = _text(topic, "topic", minimum=3, maximum=200)
         goal = _text(goal, "goal", minimum=3, maximum=500)
@@ -140,7 +143,7 @@ class SyntheticDiscussion:
             raise DiscussionRejected(f"max rounds must be between 1 and {MAX_ROUNDS}")
         stamp = self._stamp(now or datetime.now(UTC))
         session_id = f"discussion-{uuid.uuid4().hex}"
-        with self.engine.begin() as conn:
+        with self.engine.begin() if connection is None else nullcontext(connection) as conn:
             conn.exec_driver_sql(
                 "INSERT INTO m04_discussion_sessions(session_id,topic,goal,end_condition,"
                 "max_rounds,round_no,status,event_version,created_at,updated_at)"
@@ -166,7 +169,7 @@ class SyntheticDiscussion:
                 },
                 stamp,
             )
-        return self.load(session_id)
+            return self.load(session_id, conn=conn)
 
     def statement(
         self,
@@ -176,11 +179,12 @@ class SyntheticDiscussion:
         evidence_refs: tuple[str, ...] = (),
         *,
         now: datetime | None = None,
+        connection: Connection | None = None,
     ) -> dict:
         claim = _text(claim, "claim", minimum=3, maximum=2000)
         refs = _refs(evidence_refs)
         stamp = self._stamp(now or datetime.now(UTC))
-        with self.engine.begin() as conn:
+        with self.engine.begin() if connection is None else nullcontext(connection) as conn:
             session = self._session(conn, session_id)
             self._require_open(session, "add a statement")
             if type(agent_id) is not AgentId or str(agent_id) not in session["participants"]:
@@ -304,6 +308,7 @@ class SyntheticDiscussion:
         work_type: WorkType | None = None,
         dissent: tuple[str, ...] = (),
         now: datetime | None = None,
+        connection: Connection | None = None,
     ) -> dict:
         """Record the research conclusion and, when requested, a structured task draft."""
         conclusion = _text(conclusion, "conclusion", minimum=3, maximum=2000)
@@ -311,11 +316,13 @@ class SyntheticDiscussion:
             raise DiscussionRejected("only the coordinator may close a discussion")
         if work_type is not None and type(work_type) is not WorkType:
             raise DiscussionRejected("typed work type required for a task draft")
+        if connection is not None and work_type is not None:
+            raise DiscussionRejected("transactional discussion leaves task creation to its caller")
         if not isinstance(dissent, (tuple, list)):
             raise DiscussionRejected("dissent must list recorded statement identifiers")
         moment = now or datetime.now(UTC)
         stamp = self._stamp(moment)
-        with self.engine.begin() as conn:
+        with self.engine.begin() if connection is None else nullcontext(connection) as conn:
             session = self._session(conn, session_id)
             if session["status"] not in (DiscussionStatus.OPEN, DiscussionStatus.BLOCKED):
                 raise DiscussionRejected("discussion is already closed")

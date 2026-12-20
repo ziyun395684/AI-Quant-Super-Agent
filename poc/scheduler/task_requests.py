@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Mapping
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -31,6 +32,8 @@ _MAX_PAYLOAD_CHARS = 8192
 _MAX_SUMMARY = 2000
 _MAX_PATH = 512
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+
+LAB_TASK_PREFIX = "lab-"
 
 _REQUEST_TABLE = "aqs_task_requests"
 _RESULT_TABLE = "aqs_task_results"
@@ -171,6 +174,7 @@ def save_task_request(
     payload: Mapping[str, Any],
     source_message_id: str | None = None,
     now: datetime | int | None = None,
+    connection: Connection | None = None,
 ) -> TaskRequest:
     """Persist one immutable typed request for an existing local task."""
     if not isinstance(journal, SyntheticTaskJournal):
@@ -178,14 +182,18 @@ def save_task_request(
     checked_id, clean_payload, source_id = _validate_request(
         _validate_task_id(task_id), kind, payload, source_message_id
     )
-    try:
-        journal.load(checked_id)
-    except TransitionDenied as exc:
-        raise TaskRequestRejected("task does not exist in the local journal") from exc
+    if connection is not None and (
+        connection.engine is not journal.engine or not connection.in_transaction()
+    ):
+        raise TaskRequestRejected("task request requires an active journal transaction")
     request = TaskRequest(checked_id, kind, clean_payload, source_id)
     encoded = json.dumps(clean_payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     stamp = _stamp(now).isoformat()
-    with journal.engine.begin() as conn:
+    with journal.engine.begin() if connection is None else nullcontext(connection) as conn:
+        try:
+            journal.load(checked_id, connection=conn)
+        except TransitionDenied as exc:
+            raise TaskRequestRejected("task does not exist in the local journal") from exc
         _ensure_tables(conn)
         existing = (
             conn.execute(
@@ -262,6 +270,7 @@ def record_task_result(
     result: TaskExecutionResult,
     *,
     now: datetime | int | None = None,
+    connection: Connection | None = None,
 ) -> None:
     """Persist the truthful summary reported by a local tool executor."""
     if not isinstance(journal, SyntheticTaskJournal):
@@ -270,7 +279,11 @@ def record_task_result(
         raise TaskRequestRejected("typed TaskExecutionResult required")
     checked_id = _validate_task_id(task_id)
     stamp = _stamp(now).isoformat()
-    with journal.engine.begin() as conn:
+    if connection is not None and (
+        connection.engine is not journal.engine or not connection.in_transaction()
+    ):
+        raise TaskRequestRejected("task result requires an active journal transaction")
+    with journal.engine.begin() if connection is None else nullcontext(connection) as conn:
         _ensure_tables(conn)
         conn.execute(
             text(

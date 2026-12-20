@@ -22,6 +22,7 @@ from poc.scheduler.agent_roster import Assignment, WorkType, route_task
 from poc.scheduler.task_journal import SyntheticTaskJournal
 from poc.scheduler.task_recovery import SyntheticTaskRecovery, TaskRecoveryRejected
 from poc.scheduler.task_requests import (
+    LAB_TASK_PREFIX,
     TaskExecutionResult,
     TaskRequest,
     TaskRequestRejected,
@@ -137,7 +138,7 @@ class LocalSyntheticWorker:
     def _next_dispatch(
         self, task_now: int, *, skipped: set[str], quarantined: list[str]
     ) -> tuple[AgentDispatch | None, str]:
-        tasks = self._journal.list_tasks()
+        tasks = [task for task in self._journal.list_tasks() if not task.task_id.startswith(LAB_TASK_PREFIX)]
         running = self._order(
             [
                 task

@@ -249,6 +249,8 @@ class SyntheticRAdmissionAuthority:
     ) -> tuple[str | None, GateEvidence | None]:
         try:
             review: ReviewRecord = self._reviews.get(review_id)
+            if review.decision is ReviewDecision.PASS and self._reviews.has_veto(review):
+                return "REVIEW_VETO", None
         except KeyError:
             return "REVIEW_MISSING", None
         except ReviewRejected as exc:

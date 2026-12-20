@@ -45,6 +45,7 @@ class StrategyLogic:
     entry_rule: str
     exit_rule: str
     risk_rule: str
+    reference_field: str = "reference_ticks"
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,8 +81,12 @@ def design_strategy_logic(
     fee_per_change: int = 5,
     initial_cash: int = 100_000,
     max_drawdown_pct: int = 20,
+    reference_field: str = "reference_ticks",
 ) -> StrategyLogic:
     """Derive one deterministic rule description from declared spec parameters."""
+    if reference_field not in ("reference_ticks", "prior_open_ticks"):
+        raise ForgeRejected("unknown strategy reference field")
+    reference = "参考收盘价" if reference_field == "reference_ticks" else "上一交易日开盘价"
     if mode not in MODES:
         raise ForgeRejected(f"mode must be one of: {', '.join(MODES)}")
     threshold = _bounded_int(threshold_ticks, "threshold_ticks", low=1, high=10_000)
@@ -89,9 +94,9 @@ def design_strategy_logic(
     cash = _bounded_int(initial_cash, "initial_cash", low=1, high=1_000_000_000_000)
     drawdown = _bounded_int(max_drawdown_pct, "max_drawdown_pct", low=1, high=100)
     if mode == "breakout":
-        entry = f"收盘价较参考收盘价上涨 ≥ {threshold} 跳产生 BUY，下跌 ≥ {threshold} 跳产生 SELL"
+        entry = f"收盘价较{reference}上涨 ≥ {threshold} 跳产生 BUY，下跌 ≥ {threshold} 跳产生 SELL"
     else:
-        entry = f"收盘价较参考收盘价下跌 ≥ {threshold} 跳产生 BUY，上涨 ≥ {threshold} 跳产生 SELL"
+        entry = f"收盘价较{reference}下跌 ≥ {threshold} 跳产生 BUY，上涨 ≥ {threshold} 跳产生 SELL"
     return StrategyLogic(
         mode=mode,
         threshold_ticks=threshold,
@@ -101,6 +106,7 @@ def design_strategy_logic(
         entry_rule=entry,
         exit_rule="空仓遇 BUY 开多（OPEN_LONG），持多遇 SELL 平仓（CLOSE_LONG），其余保持",
         risk_rule=f"回撤百分比 ≤ {drawdown}% 时允许继续持有或开仓",
+        reference_field=reference_field,
     )
 
 
@@ -123,7 +129,7 @@ def generate_strategy_code(logic: StrategyLogic) -> str:
         "\n"
         "def generate_signal(context):\n"
         '    close_ticks = int(context["close_ticks"])\n'
-        '    reference_ticks = int(context["reference_ticks"])\n'
+        f"    reference_ticks = int(context[{json.dumps(logic.reference_field)}])\n"
         "    change_ticks = close_ticks - reference_ticks\n"
         '    threshold_ticks = PARAMETERS["threshold_ticks"]\n'
         '    if PARAMETERS["mode"] == "breakout":\n'
@@ -416,6 +422,12 @@ def _signal_test(code: str, logic: StrategyLogic) -> SelfTestResult:
     try:
         for change, expected in cases:
             context = {"reference_ticks": 1000, "close_ticks": 1000 + change}
+            if logic.reference_field == "prior_open_ticks":
+                context = {
+                    "reference_ticks": 1001,
+                    "prior_open_ticks": 1000,
+                    "close_ticks": 1000 + change,
+                }
             actual = evaluate_strategy_function(code, "generate_signal", context)
             if actual != expected:
                 return SelfTestResult(
@@ -526,6 +538,7 @@ def forge_strategy(
     initial_cash: int = 100_000,
     max_drawdown_pct: int = 20,
     candidate_code: str | None = None,
+    reference_field: str = "reference_ticks",
 ) -> ForgedStrategy:
     """Design -> generate/candidate -> self-test -> at most one mechanical repair."""
     logic = design_strategy_logic(
@@ -534,6 +547,7 @@ def forge_strategy(
         fee_per_change=fee_per_change,
         initial_cash=initial_cash,
         max_drawdown_pct=max_drawdown_pct,
+        reference_field=reference_field,
     )
     code = generate_strategy_code(logic) if candidate_code is None else candidate_code
     if not isinstance(code, str):

@@ -1,6 +1,6 @@
 """A fixed, single-instrument accounting fixture, not a market execution engine."""
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from fractions import Fraction
@@ -58,6 +58,14 @@ class FixtureResult:
     max_drawdown: Fraction
 
 
+@dataclass(frozen=True, slots=True)
+class CloseObservation:
+    key: PointKey
+    step: CloseStep
+    dataset_version: int
+    close_ticks: int
+
+
 def accounts_at_next_close(
     store: SyntheticSnapshotStore,
     steps: Iterable[CloseStep],
@@ -71,6 +79,43 @@ def accounts_at_next_close(
     trade is skipped and the pending target is tried again on a later step.
     """
     schedule = tuple(steps)
+    if eligibility is not None and len(eligibility) != len(schedule):
+        raise ValueError("eligibility must align with the fixture schedule")
+    return account_close_observations(
+        _snapshot_closes(store, schedule), config, eligibility=eligibility
+    )
+
+
+def _snapshot_closes(
+    store: SyntheticSnapshotStore, schedule: tuple[CloseStep, ...]
+) -> Iterator[CloseObservation]:
+    for step in schedule:
+        snapshot = store.get(step.snapshot_id)
+        if snapshot.as_of != step.decision_time:
+            raise NotAvailable("fixture requires an exact decision-time snapshot")
+        rows = snapshot.read(decision_time=step.decision_time)
+        if len(rows) != 1:
+            raise ValueError("each fixture step requires exactly one close")
+        point = rows[0]
+        yield CloseObservation(point.row.key, step, snapshot.dataset_version, point.close_ticks)
+
+
+def validate_sell_surcharge(value: int) -> None:
+    if type(value) is not int or not 0 <= value <= 1_000:
+        raise ValueError("fixture sell surcharge must be 0–1,000 ticks per unit")
+
+
+def account_close_observations(
+    observations: Iterable[CloseObservation],
+    config: FixedThreshold,
+    *,
+    eligibility: Sequence[tuple[bool, bool]] | None = None,
+    decide: Callable[[EquityPoint, Fraction], int] | None = None,
+    sell_surcharge: int = 0,
+) -> FixtureResult:
+    """Apply a signal only at the following close; default to the historical fixture rule."""
+    validate_sell_surcharge(sell_surcharge)
+    schedule = tuple(observations)
     if eligibility is not None and len(eligibility) != len(schedule):
         raise ValueError("eligibility must align with the fixture schedule")
     inventory = None
@@ -87,20 +132,13 @@ def accounts_at_next_close(
     units = pending_target = total_fees = 0
     drawdown = Fraction(0)
 
-    for index, step in enumerate(schedule):
-        snapshot = store.get(step.snapshot_id)
-        if snapshot.as_of != step.decision_time:
-            raise NotAvailable("fixture requires an exact decision-time snapshot")
-        rows = snapshot.read(decision_time=step.decision_time)
-        if len(rows) != 1:
-            raise ValueError("each fixture step requires exactly one close")
-        point = rows[0]
-        key, price = point.row.key, point.close_ticks
-        if version is not None and (snapshot.dataset_version != version or key.symbol != symbol):
+    for index, observation in enumerate(schedule):
+        key, step, price = observation.key, observation.step, observation.close_ticks
+        if version is not None and (observation.dataset_version != version or key.symbol != symbol):
             raise ValueError("one fixture symbol and dataset version required")
         if prior_decision is not None and key.event_time <= prior_decision:
             raise NotAvailable("prior signal must strictly precede the next close event")
-        version, symbol = snapshot.dataset_version, key.symbol
+        version, symbol = observation.dataset_version, key.symbol
 
         traded = pending_target - units
         day = step.decision_time.astimezone(SHANGHAI).date() if inventory is not None else None
@@ -112,7 +150,7 @@ def accounts_at_next_close(
                 # A-share T+1: lots bought today cannot be sold today.
                 sellable = inventory.sellable(day)
                 traded = -min(-traded, sellable)
-        fee = config.fee_per_change * abs(traded)
+        fee = config.fee_per_change * abs(traded) + sell_surcharge * max(-traded, 0)
         cash -= traded * price + fee
         if cash < 0:
             raise ValueError("fixture cannot borrow cash")
@@ -123,12 +161,20 @@ def accounts_at_next_close(
                 inventory.sell(day, -traded)
         units += traded
         equity = cash + units * price
-        points.append(EquityPoint(key, step, price, units, traded, fee, cash, equity))
+        point = EquityPoint(key, step, price, units, traded, fee, cash, equity)
+        points.append(point)
         peak = max(peak, equity)
-        drawdown = max(drawdown, Fraction(peak - equity, peak))
+        current_drawdown = Fraction(peak - equity, peak)
+        drawdown = max(drawdown, current_drawdown)
         total_fees += fee
 
-        pending_target = int(price >= config.threshold_ticks)
+        pending_target = (
+            int(price >= config.threshold_ticks)
+            if decide is None
+            else decide(point, current_drawdown)
+        )
+        if type(pending_target) is not int or pending_target not in (0, 1):
+            raise ValueError("close strategy must target zero or one unit")
         prior_decision = step.decision_time
 
     if version is None:

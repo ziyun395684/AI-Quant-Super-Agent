@@ -1,0 +1,1490 @@
+import json
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+from sqlalchemy import create_engine
+
+from poc.data.local_daily import SHANGHAI
+from poc.data.synthetic_ohlcv import FrozenOHLCVStore
+from poc.model_gateway.offline import Fixture, Outcome, Usage
+from poc.research.lab_mission import LabMission
+from poc.scheduler.agent_roster import AgentId
+from poc.scheduler.task_journal import Action, Command, SyntheticTaskJournal
+from poc.scheduler.task_requests import load_task_request
+from poc.security.control import OperationBlocked, SafetyControl
+
+
+@pytest.fixture
+def lab(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'tasks.db'}")
+    journal = SyntheticTaskJournal(engine)
+    journal.initialize()
+    control = SafetyControl(engine, services=("scheduler",), local_fixture=True)
+    control.initialize()
+    control.acknowledge_stopped(service_id="scheduler", fencing_token=0)
+    running = control.recover(actor="test", reason="offline", human_confirmed=True)
+    sessions = tuple(datetime(2026, 1, day, 15, tzinfo=SHANGHAI) for day in (5, 6, 7))
+    root = tmp_path / "data"
+    root.mkdir()
+    for code, closes in (("000001", (10, 11, 12)), ("000002", (10, 9, 8))):
+        rows = [f"{day.date()},{code},{p},{p},{p},{p},100\n" for day, p in zip(sessions, closes)]
+        (root / f"{code}.csv").write_text(
+            "日期,股票代码,开盘,收盘,最高,最低,成交量\n" + "".join(rows), encoding="utf-8"
+        )
+    store = FrozenOHLCVStore(tmp_path / "bars.db")
+
+    def mission(
+        name,
+        mock,
+        *,
+        symbols=("000002", "000001"),
+        as_of=sessions[-1],
+        oos_sessions=(),
+        training_sessions=sessions,
+        **options,
+    ):
+        return LabMission(
+            journal,
+            control,
+            store,
+            fence=running.fencing_token,
+            mission_id=name,
+            root=root,
+            symbols=symbols,
+            sessions=training_sessions,
+            as_of=as_of,
+            mock=mock,
+            oos_sessions=oos_sessions,
+            **options,
+        )
+
+    yield journal, control, mission, sessions
+    engine.dispose()
+
+
+def response(body):
+    return Fixture(Outcome.RESPONSE, "review", json.dumps(body), Usage(5, 5))
+
+
+def picker(symbol, *, seen=None):
+    def mock(req, messages):
+        if seen is not None:
+            seen.append(req.role)
+        if req.role is AgentId.A01:
+            features = json.loads(messages[-1].content)
+            return response(
+                {"ref": next(ref for ref, values in features.items() if values[0] == symbol)}
+            )
+        assert json.loads(messages[-1].content)[0] == symbol
+        return response({"decision": "SELECT", "ref": req.refs[0]})
+
+    return mock
+
+
+def test_offline_choice_and_dedupe_survive_reconstruction(lab, tmp_path):
+    journal, _, mission, sessions = lab
+    seen = []
+    m1 = mission("m1", picker("000001", seen=seen))
+    assert m1.start().status == "READY"
+    first = m1.tick()
+    assert first.status == "QUEUED"
+    rebuilt = mission("m1", lambda *_: pytest.fail("duplicate mock call"))
+    assert rebuilt.start() == rebuilt.status() == rebuilt.tick() == first
+    assert seen == [AgentId.A01, AgentId.A00]
+    pending = load_task_request(journal, first.task_id)
+    assert pending.kind == "lab_hypothesis" and pending.source_message_id is None
+    assert pending.payload["symbol"] == "000001" and pending.payload["method"] == "MOMENTUM"
+    assert pending.payload["selection"][0] == "r1-select"
+    task = journal.load(first.task_id)
+    claims = journal.transition(
+        task.task_id, Command(Action.CLAIM, task.revision, task.updated_at, worker_id="A02")
+    )
+    failed = journal.transition(
+        task.task_id, Command(Action.FAIL, claims.revision, claims.updated_at, lease=claims.lease)
+    )
+    final_claim = journal.transition(
+        task.task_id, Command(Action.CLAIM, failed.revision, failed.ready_at, worker_id="A02")
+    )
+    journal.transition(
+        task.task_id,
+        Command(Action.FAIL, final_claim.revision, final_claim.updated_at, lease=final_claim.lease),
+    )
+    duplicate = mission("later", picker("000001"), as_of=sessions[-1] + timedelta(hours=1))
+    duplicate.start()
+    assert duplicate.tick().reason == "DUPLICATE_RESEARCH"
+    different = mission("different", picker("000002"))
+    different.start()
+    second = different.tick()
+    assert second.status == "QUEUED" and second.task_id != first.task_id
+    assert load_task_request(journal, second.task_id).payload["method"] == "REVERSION"
+    assert len(journal.list_tasks()) == 2
+    assert task.priority.name == "NEW_OPPORTUNITY"
+    assert pending.payload["research_value"]["max_fixture_fee_ticks"] == 21
+    assert pending.payload["research_value"]["provider_cost_cents"] == 0
+    assert "parent_research" not in pending.payload
+
+    path = tmp_path / "data" / "000001.csv"
+    path.write_text(
+        path.read_text(encoding="utf-8").replace(",12,12,12,12,", ",13,13,13,13,"), encoding="utf-8"
+    )
+    revised = mission("changed-data", picker("000001"), as_of=sessions[-1] + timedelta(hours=1))
+    revised.start()
+    queued = revised.tick()
+    assert queued.status == "QUEUED" and queued.task_id != first.task_id
+    revision = load_task_request(journal, queued.task_id).payload
+    assert revision["parent_research"] == {
+        "task_id": first.task_id,
+        "fingerprint": pending.payload["fingerprint"],
+        "change": "DATA",
+    }
+    assert revision["research_value"]["novelty"] == "REVISION"
+    assert journal.load(queued.task_id).priority.name == "ACTIVE_RESEARCH"
+
+
+@pytest.mark.parametrize(
+    "weights,symbol,invalidate",
+    [
+        (None, "000001", False),
+        ((0, 0, 0, 1), "000001", False),
+        ((1, 0, 0, 0), "000002", False),
+        (None, "000001", True),
+    ],
+)
+def test_only_as_of_shared_experiments_reach_hypothesis(
+    lab, tmp_path, weights, symbol, invalidate, monkeypatch
+):
+    from poc.memory.synthetic_store import MemoryType, MemoryVisibility, SyntheticMemoryStore
+    from scripts.run_autonomous_research import _mock
+
+    journal, _, mission, sessions = lab
+    path = tmp_path / "memories.db"
+    store = SyntheticMemoryStore(path)
+    past, cutoff = sessions[0], sessions[-1]
+    future = cutoff + timedelta(days=1)
+    for key, kind, visibility, created, verified in (
+        ("PRIVATE", MemoryType.EXPERIMENT, MemoryVisibility.PRIVATE, past, past),
+        ("RESTRICTED", MemoryType.EXPERIMENT, MemoryVisibility.RESTRICTED, past, past),
+        ("UNRELATED", MemoryType.MARKET, MemoryVisibility.SHARED, past, past),
+        ("FUTURE", MemoryType.EXPERIMENT, MemoryVisibility.SHARED, future, future),
+        ("LATE", MemoryType.EXPERIMENT, MemoryVisibility.SHARED, past, future),
+        ("VALID", MemoryType.EXPERIMENT, MemoryVisibility.SHARED, past, cutoff),
+    ):
+        store.add(
+            f"MEM-{key}",
+            kind,
+            "A00",
+            visibility,
+            "000001 never forward this prose",
+            "a" * 64,
+            experiment_digest="b" * 64,
+            created_at=created,
+            confidence=0.5,
+            event_id=f"ADD-{key}",
+        )
+        store.verify(
+            f"MEM-{key}",
+            reviewer_agent="A06",
+            verified_at=verified,
+            accepted=True,
+            event_id=f"VFY-{key}",
+        )
+
+    expected = [["MEM-VALID", "a" * 64, "b" * 64]]
+    pick = picker("000001")
+
+    def mock(req, messages):
+        if req.role is AgentId.A02:
+            assert not invalidate, "invalid memory must not reach model"
+            assert json.loads(messages[-1].content)["prior_experiments"] == expected
+            assert "never forward" not in messages[-1].content
+            assert json.loads(_mock(req, messages).summary)["method"] == "MOMENTUM"
+            return response({"ref": req.refs[0], "method": "REVERSION"})
+        return pick(req, messages)
+
+    oos = tuple(cutoff + timedelta(days=day) for day in (1, 2, 3))
+    options = {"memory_database": path, "oos_sessions": oos}
+    run = mission("with-history", _mock if weights else mock, value_weights=weights, **options)
+    run.start()
+    queued = run.tick()
+    assert queued.status == "QUEUED", queued.reason
+    pending = load_task_request(journal, queued.task_id).payload
+    assert pending["symbol"] == symbol
+    if weights:
+        first, second = pending["candidate_ranking"]["ranked"]
+        assert first[0] == pending["opportunity_id"]
+        assert first[2]["affordability"] == "4979/5000"
+        assert (first[3], second[3]) == (
+            (["MEM-VALID"], []) if symbol == "000001" else ([], ["MEM-VALID"])
+        )
+        assert "never forward" not in json.dumps(pending)
+        with pytest.raises(ValueError, match="scope changed"):
+            mission("with-history", _mock, value_weights=(0, 1, 0, 0), **options).status()
+        return
+    assert pending["prior_experiments"] == expected
+    if invalidate:
+        store.invalidate(
+            "MEM-VALID", reason_digest="a" * 64, at=datetime.now(UTC), event_id="INVALID-VALID"
+        )
+        assert run.tick().status == "QUEUED"
+        task = journal.load(queued.task_id)
+        assert task.state.name == "RETRY_WAIT"
+        monkeypatch.setattr("poc.research.lab_mission.time", lambda: task.ready_at)
+        assert run.tick().status == "FAILED"
+        assert len(journal.list_tasks()) == 1
+        return
+    draft = run.tick()
+    assert draft.status == "DRAFTED"
+    frozen_draft = load_task_request(journal, draft.task_id).payload["draft"]
+    assert frozen_draft["method"] == "REVERSION"
+    assert frozen_draft["prior_experiments"] == expected
+
+
+@pytest.mark.parametrize("weights", [(0, 0, 0, 0), (1, 2), (True, 1, 1, 1), (101, 0, 0, 0)])
+def test_invalid_value_weights_are_rejected(lab, weights):
+    _, _, mission, _ = lab
+    with pytest.raises(ValueError, match="four integer value weights"):
+        mission("invalid-weights", picker("000001"), value_weights=weights)
+
+
+@pytest.mark.parametrize("case", ["empty", "invalid", "stop", "race"])
+def test_selection_has_no_unauthorized_task_side_effect(lab, case):
+    journal, control, mission, _ = lab
+
+    def mock(request, messages):
+        if case == "empty":
+            pytest.fail("empty candidate pool must not wake a role")
+        if case == "invalid":
+            return response({"ref": "invented", "command": "ignored"})
+        if case == "stop":
+            control.stop(actor="test", reason="stop in selection")
+        if case == "race" and request.role is AgentId.A01:
+            assert mission("m1", mock).tick().status == "SELECTING"
+        return picker("000001")(request, messages)
+
+    runner = mission("m1", mock, **({"symbols": ("000003",)} if case == "empty" else {}))
+    runner.start()
+    if case == "stop":
+        with pytest.raises(OperationBlocked):
+            runner.tick()
+    else:
+        assert (
+            runner.tick().status == {"empty": "NO_OP", "invalid": "FAILED", "race": "QUEUED"}[case]
+        )
+    assert len(journal.list_tasks()) == (1 if case == "race" else 0)
+
+
+def test_cli_selects_without_chat(lab, capsys):
+    from scripts.run_autonomous_research import main
+
+    journal, control, _, sessions = lab
+    db = Path(journal.engine.url.database)
+    args = [
+        "--mock",
+        "--database",
+        str(db),
+        "--root",
+        str(db.parent / "data"),
+        "--snapshots",
+        str(db.parent / "bars.db"),
+        "--mission",
+        "cli",
+        "--fence",
+        str(control.snapshot().fencing_token),
+        "--symbols",
+        "000001",
+        "000002",
+        "--as-of",
+        sessions[-1].isoformat(),
+        "--sessions",
+        *(s.isoformat() for s in sessions),
+    ]
+    for action, expected in (("start", "READY"), ("tick", "QUEUED"), ("status", "QUEUED")):
+        main([action, *args])
+        assert json.loads(capsys.readouterr().out)["status"] == expected
+    assert len(journal.list_tasks()) == 1
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "continue",
+        "no_fill",
+        "stop",
+        "tamper",
+        "overlap",
+        "invalid_memory",
+        "private_memory",
+        "expired_memory",
+        "tampered_memory",
+        "cancel",
+    ],
+)
+def test_cli_two_round_feedback_counterfactual(lab, capsys, monkeypatch, case):
+    from poc.research.synthetic_experiment_register import SyntheticExperimentRegister
+    from scripts.run_autonomous_research import main
+
+    journal, control, _, sessions = lab
+    db = Path(journal.engine.url.database)
+    root = db.parent / "data"
+    fills_first = case != "no_fill"
+    first_oos, second, second_oos = (
+        tuple(day + timedelta(days=offset) for day in sessions) for offset in (7, 14, 21)
+    )
+    for symbol in ("000001", "000002"):
+        with (root / f"{symbol}.csv").open("a", encoding="utf-8") as stream:
+            for window, prices in (
+                (first_oos, (10, 10.5, 11) if fills_first else (10, 10, 10)),
+                (second, (10, 10.2, 10.4) if symbol == "000001" else (10, 9.5, 9)),
+                (second_oos, (10, 10.5, 11)),
+            ):
+                stream.writelines(
+                    f"{day.date()},{symbol},{p},{p},{p},{p},100\n"
+                    for day, p in zip(window, prices, strict=True)
+                )
+    args = [
+        "run",
+        "--mock",
+        "--database",
+        str(db),
+        "--root",
+        str(root),
+        "--snapshots",
+        str(db.parent / "bars.db"),
+        "--mission",
+        "dual",
+        "--fence",
+        str(control.snapshot().fencing_token),
+        "--symbols",
+        "000001",
+        "000002",
+        "--as-of",
+        sessions[-1].isoformat(),
+    ]
+    for flag, dates in (
+        ("--sessions", sessions),
+        ("--oos-sessions", first_oos),
+        ("--second-sessions", second),
+        ("--second-oos-sessions", second_oos),
+    ):
+        args.extend((flag, *(day.isoformat() for day in dates)))
+    if case == "cancel":
+        advance = LabMission._advance_research
+
+        def cancel(self):
+            task = journal.load(self.status().task_id)
+            journal.transition(task.task_id, Command(Action.CANCEL, task.revision, task.updated_at))
+            return advance(self)
+
+        monkeypatch.setattr(LabMission, "_advance_research", cancel)
+        main(args)
+        output = json.loads(capsys.readouterr().out)
+        assert output["status"] == "CANCELLED"
+        assert len(output["archives"]) == 1
+        assert output["archives"][0]["archive"]["failure_codes"] == ["CANCELLED"]
+        assert len(journal.list_tasks()) == 1
+        main(args)
+        assert json.loads(capsys.readouterr().out) == output
+        return
+    if case == "overlap":
+        args[args.index("--second-sessions") + 1] = first_oos[-1].isoformat()
+        with pytest.raises(ValueError, match="strictly after first OOS"):
+            main(args)
+        assert not journal.list_tasks()
+        return
+    if case in (
+        "stop",
+        "tamper",
+        "invalid_memory",
+        "private_memory",
+        "expired_memory",
+        "tampered_memory",
+    ):
+        archive = LabMission._archive_terminal
+
+        def interrupt(self):
+            state = archive(self)
+            if case == "stop":
+                control.stop(actor="test", reason="stop between rounds")
+            elif case == "invalid_memory":
+                from poc.memory.synthetic_store import SyntheticMemoryStore
+
+                stored = self.archive()
+                SyntheticMemoryStore(db).invalidate(
+                    stored["archive"]["memory_id"],
+                    reason_digest=stored["digest"],
+                    at=datetime.now(UTC),
+                    event_id="INVALID_LAB_FEEDBACK",
+                )
+            else:
+                with journal.engine.begin() as conn:
+                    if case == "tamper":
+                        conn.exec_driver_sql("UPDATE aqs_lab_archives SET payload=?", (b"{}",))
+                    elif case == "private_memory":
+                        conn.exec_driver_sql("UPDATE synthetic_memories SET owner_agent='A02'")
+                    elif case == "expired_memory":
+                        conn.exec_driver_sql(
+                            "UPDATE synthetic_memories SET created_at=?",
+                            (
+                                (datetime.now(UTC) - timedelta(days=8)).isoformat(
+                                    timespec="microseconds"
+                                ),
+                            ),
+                        )
+                    else:
+                        conn.exec_driver_sql("UPDATE synthetic_memories SET content='tampered'")
+            return state
+
+        monkeypatch.setattr(LabMission, "_archive_terminal", interrupt)
+        with pytest.raises(OperationBlocked if case == "stop" else ValueError) as error:
+            main(args)
+        if case == "tamper":
+            assert "archive evidence mismatch" in str(error.value)
+        elif case == "expired_memory":
+            assert "feedback expired" in str(error.value)
+        elif case != "stop":
+            assert "private experiment feedback unavailable" in str(error.value)
+        with journal.engine.connect() as conn:
+            assert not conn.exec_driver_sql(
+                "SELECT 1 FROM aqs_lab_model_calls WHERE round_no=2"
+            ).scalar()
+        assert len(journal.list_tasks()) == 4
+        return
+    main(args)
+    output = json.loads(capsys.readouterr().out)
+    assert output["assets_admitted"] == 0 and output["model_source"] == "MOCK"
+    first, last = output["archives"]
+    a, b = first["archive"], last["archive"]
+    assert a["mission_id"] == b["mission_id"] == "dual"
+    assert (a["round_no"], b["round_no"]) == (1, 2)
+    assert b["previous_archive_digest"] == first["digest"]
+    assert a["evaluation"]["oos"]["fills"] == int(fills_first)
+    assert a["method"] == "MOMENTUM"
+    assert b["admission"] == a["admission"] == "INELIGIBLE"
+    register = SyntheticExperimentRegister(db)
+    with journal.engine.connect() as conn:
+        calls = conn.exec_driver_sql(
+            "SELECT round_no, prompt_digest FROM aqs_lab_model_calls "
+            "WHERE mission='dual' AND call_id='r2-select'"
+        ).one()
+        assert tuple(calls) == (2, b["selection"][2])
+    if fills_first:
+        assert output["status"] == "BACKTESTED" and b["method"] == "REVERSION"
+        assert b["evaluation"]["oos"]["fills"] == 0
+        evidence = [
+            json.loads(register.evidence(arc["attempts"][0]["evidence_digest"])) for arc in (a, b)
+        ]
+        assert evidence[0]["code_digest"] != evidence[1]["code_digest"]
+        assert evidence[0]["symbol"] == "000001" and evidence[1]["symbol"] == "000002"
+        assert [ledger["oos"]["rows"][-1]["equity"] for ledger in evidence] == [9993, 10000]
+    else:
+        assert output["status"] == "NO_OP" and b["task_id"] is None
+        assert output["reason"] == "MODEL_DECLINED" and b["attempt_count"] == 0
+    assert len(register.protocol_ids()) == (2 if fills_first else 1)
+    task_count = len(journal.list_tasks())
+    main(args)
+    assert json.loads(capsys.readouterr().out) == output
+    assert len(journal.list_tasks()) == task_count == (8 if fills_first else 4)
+    from poc.memory.synthetic_store import SyntheticMemoryStore
+
+    SyntheticMemoryStore(db).invalidate(
+        a["memory_id"], reason_digest=first["digest"], at=datetime.now(UTC), event_id="RETIRED_LAB"
+    )
+    main(args)
+    assert json.loads(capsys.readouterr().out) == output
+    assert len(journal.list_tasks()) == task_count
+
+
+def _research(lab, mock, *, write_oos=True, oos_prices=(33, 33, 33), first_open=None, **scope):
+    journal, _, mission, sessions = lab
+    oos = tuple(day + timedelta(days=7) for day in sessions)
+    if write_oos:
+        path = Path(journal.engine.url.database).parent / "data" / "000001.csv"
+        with path.open("a", encoding="utf-8") as stream:
+            stream.writelines(
+                f"{day.date()},000001,{o},{p},{max(o, p)},{min(o, p)},100\n"
+                for day, p in zip(oos, oos_prices, strict=True)
+                for o in (first_open if day == oos[0] and first_open is not None else p,)
+            )
+    runner = mission("r105", mock, oos_sessions=oos, **scope)
+    runner.start()
+    return runner, oos
+
+
+def _hypothesis(req, messages):
+    if req.role is AgentId.A02:
+        assert json.loads(messages[-1].content) == [
+            "000001",
+            "1/5",
+            "0",
+            "-1/110",
+            "ABOVE",
+            "CLOSE_RISE",
+        ]
+        return response({"ref": req.refs[0], "method": "REVERSION"})
+    return picker("000001")(req, messages)
+
+
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_r2_stock_evaluation_uses_frozen_version_and_rejects_losing_oos(
+    lab, monkeypatch, interrupt
+):
+    from poc.research.synthetic_experiment_register import SyntheticExperimentRegister
+
+    journal, control, mission, sessions = lab
+    root = Path(journal.engine.url.database).parent
+    config = root / "evaluation.json"
+    config.write_bytes(Path("config/evaluation_defaults.json").read_bytes())
+    calendar = tuple(sessions[0] + timedelta(days=i) for i in range(23))
+    train, oos = calendar[:12], calendar[13:]
+    prices = (
+        10,
+        10.01,
+        9.99,
+        9.98,
+        10.4,
+        10.5,
+        10.6,
+        10.7,
+        10.8,
+        10.9,
+        11,
+        11.1,
+        10,
+        10.1,
+        10.2,
+        9.8,
+        9.7,
+        9.6,
+        9.5,
+        9.4,
+        9.3,
+        9.2,
+    )
+    (root / "data" / "000001.csv").write_text(
+        "日期,股票代码,开盘,收盘,最高,最低,成交量\n"
+        + "".join(
+            f"{day.date()},000001,{p},{p},{p},{p},100\n"
+            for day, p in zip(train + oos, prices, strict=True)
+        ),
+        encoding="utf-8",
+    )
+
+    def mock(req, messages):
+        if req.role is AgentId.A02:
+            return response({"ref": req.refs[0], "method": "MOMENTUM"})
+        if req.role is AgentId.A04:
+            features = json.loads(messages[-1].content)
+            assert len(features["training_closes"]) == 12 and "oos" not in features
+            return response({"operator": "MOMENTUM", "window": 2})
+        return picker("000001")(req, messages)
+
+    opts = {
+        "symbols": ("000001",),
+        "training_sessions": train,
+        "as_of": train[-1],
+        "oos_sessions": oos,
+        "session_calendar": calendar,
+        "evaluation_config": config,
+    }
+    with pytest.raises(ValueError, match="contiguous"):
+        mission("gap", mock, **{**opts, "oos_sessions": oos[:-2] + oos[-1:]})
+    runner = mission("r205", mock, **opts)
+    runner.start()
+    for _ in range(4):
+        ready = runner.tick()
+    assert ready.status == "STRATEGY_READY"
+    strategy = load_task_request(journal, ready.task_id).payload["strategy"]
+    register = SyntheticExperimentRegister(Path(journal.engine.url.database))
+    params = json.loads(register.evidence(strategy["parameters_ref"]))
+    policy = params["draft"]["evaluation_policy"]
+    assert policy["max_oos_evaluations"] == 1 and policy["max_training_diagnostics"] == 2
+    changed = json.loads(config.read_text())
+    changed["strategy"]["max_drawdown_pct"] = "1"
+    config.write_text(json.dumps(changed))
+    with pytest.raises(ValueError, match="scope changed"):
+        mission("r205", mock, **opts).start()
+    if interrupt:
+        from poc.backtest import lab_stock_backtest
+
+        original = lab_stock_backtest.evaluate_window
+        calls = 0
+
+        def stop(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                control.stop(actor="test", reason="stop during registered diagnostic")
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(lab_stock_backtest, "evaluate_window", stop)
+        with pytest.raises(OperationBlocked):
+            runner.tick()
+        children = [pid for pid in register.protocol_ids() if pid.startswith("SYNTH-WF-")]
+        assert len(children) == 1
+        (record,) = register.attempts(children[0])
+        assert record.outcome is None
+        with pytest.raises(OperationBlocked):
+            runner.tick()
+        assert len(register.attempts(children[0])) == 1
+        return
+    # Change source holdout after freeze: the executor must consume old content-addressed refs.
+    source = root / "data" / "000001.csv"
+    source.write_text(
+        source.read_text(encoding="utf-8").replace(
+            f"{oos[-1].date()},000001,9.2,9.2,9.2,9.2,100",
+            f"{oos[-1].date()},000001,99,99,99,99,100",
+        ),
+        encoding="utf-8",
+    )
+    assert runner.tick().status == "BACKTESTED"
+    assert runner.tick().status == "BACKTESTED"
+    archive = runner.archive()["archive"]
+    evaluation = archive["evaluation"]
+    assert evaluation is not None
+    from fractions import Fraction
+
+    assert Fraction(evaluation["training"]["net_return"]) > 0
+    assert Fraction(evaluation["oos"]["net_return"]) < 0
+    summary = evaluation["stock_evaluation"]
+    assert summary["status"] == "FAIL" and "RETURN_HARD_LINE" in summary["failure_codes"]
+    assert summary["admission"] == archive["admission"] == "INELIGIBLE"
+    assert len(summary["dimensions"]) == 8 and len(summary["folds"]) == 2
+    assert summary["dimensions"]["statistical_credibility"]["dsr"] is None
+    assert summary["dimensions"]["robustness"]["bootstrap"]["status"] == "DESCRIPTIVE_ONLY"
+    assert archive["attempt_count"] == 1
+    ledger = json.loads(register.evidence(archive["attempts"][0]["evidence_digest"]))
+    assert ledger["oos"]["rows"][-1]["price"] == 920
+    from poc.replay.lab_stock_replay import replay_stock_fixture
+
+    replay = replay_stock_fixture(
+        journal,
+        FrozenOHLCVStore(root / "bars.db"),
+        root / "long-replay.sqlite",
+        runner.archive()["archive"]["task_id"],
+    )
+    assert replay["replay"]["window"] == ledger["oos"]
+    assert any(row["fill_units"] == -1 for row in ledger["oos"]["rows"])
+    from dataclasses import replace
+    from hashlib import sha256
+
+    from poc.audit.lab_stock_review import review_stock_archive
+    from poc.audit.synthetic_review import ReviewDecision, ReviewRejected, SyntheticReviewLedger
+    from poc.research.lab_strategy import encode
+    from poc.research.local_strategy_registry import LocalStrategyRegistry
+
+    db = Path(journal.engine.url.database)
+    reviews = SyntheticReviewLedger(root / "audit.db")
+    store = FrozenOHLCVStore(root / "bars.db")
+    now = datetime.now(UTC)
+    args = (journal, register, LocalStrategyRegistry(db), store, reviews)
+    record = review_stock_archive(*args, runner.archive(), now=now)
+    assert record.decision is ReviewDecision.INCONCLUSIVE
+    assert review_stock_archive(*args, runner.archive(), now=now) == record
+    with pytest.raises(ReviewRejected, match="cannot pass"):
+        reviews.append(replace(record, review_id="SYNTH-FORGED-PASS", decision=ReviewDecision.PASS))
+    forged = json.loads(encode(archive))
+    forged["attempts"] = []
+    bad = review_stock_archive(
+        *args, {"archive": forged, "digest": sha256(encode(forged)).hexdigest()}, now=now
+    )
+    assert bad.decision is ReviewDecision.REJECT
+    assert reviews.verify() == 2
+    # An unreported child protocol is independently discovered even when the original archive is unchanged.
+    extra_manifest = encode(
+        {
+            "parent": strategy["protocol_id"],
+            "kind": "UNREPORTED",
+            "refs": params["draft"]["train"],
+            "strategy_digest": sha256(encode(strategy)).hexdigest(),
+        }
+    )
+    extra_ref = sha256(extra_manifest).hexdigest()
+    extra = replace(
+        register.protocol(strategy["protocol_id"]),
+        protocol_id="SYNTH-WF-" + extra_ref[:40].upper(),
+        parameters_ref=extra_ref,
+    )
+    with journal.engine.begin() as conn:
+        conn.exec_driver_sql("BEGIN IMMEDIATE")
+        register.freeze_ohlcv(
+            extra,
+            parameters=extra_manifest,
+            store=store,
+            connection=conn.connection.driver_connection,
+        )
+    assert review_stock_archive(*args, runner.archive(), now=now).decision is ReviewDecision.REJECT
+    assert reviews.verify() == 3
+    assert [d["status"] for d in ledger["diagnostics"]] == ["COMPLETED", "COMPLETED"]
+    assert all(d["parent_code_digest"] == strategy["code_digest"] for d in ledger["diagnostics"])
+    assert ledger["diagnostics"][0]["window"]["fees"] == 2 * ledger["training"]["fees"]
+    assert ledger["diagnostics"][1]["code_digest"] != strategy["code_digest"]
+    assert len(ledger["rolling_training"]) == 2
+    first_fold = ledger["rolling_training"][0]
+    assert first_fold["selected_offset"] == 1
+    assert first_fold["validation"]["code_digest"] == ledger["diagnostics"][1]["code_digest"]
+    assert Fraction(first_fold["fit"][1]["window"]["net_return"]) > Fraction(
+        first_fold["fit"][0]["window"]["net_return"]
+    )
+    for fold in ledger["rolling_training"]:
+        assert fold["selected_offset"] in (0, 1)
+        assert (
+            fold["fit"][0]["window"]["rows"][-1]["time"]
+            < fold["validation"]["window"]["rows"][0]["time"]
+        )
+        for item in (*fold["fit"], fold["validation"]):
+            (record,) = register.attempts(item["protocol_id"])
+            assert (
+                record.attempt_id == item["attempt_id"] and record.outcome.kind.value == "COMPLETED"
+            )
+    assert len(evaluation["rolling_training"]) == 2
+    assert evaluation["rolling_training"][0]["attempt_ids"] == [
+        item["attempt_id"]
+        for item in (
+            *ledger["rolling_training"][0]["fit"],
+            ledger["rolling_training"][0]["validation"],
+        )
+    ]
+    assert (
+        runner.tick().status == "BACKTESTED"
+        and len(register.attempts(strategy["protocol_id"])) == 1
+    )
+
+
+def test_calendar_policy_is_enforced_and_frozen(lab):
+    from poc.research.synthetic_experiment_register import SyntheticExperimentRegister
+
+    journal, _, _, train = lab
+    oos = tuple(day + timedelta(days=7) for day in train)
+    with pytest.raises(ValueError, match="overlaps OOS"):
+        _research(lab, _hypothesis, write_oos=False, session_calendar=train + oos)
+    assert not journal.list_tasks()
+    gap = (train[-1] + timedelta(days=1), train[-1] + timedelta(days=2))
+    blind_gap = (oos[-1] + timedelta(days=1), oos[-1] + timedelta(days=2))
+    blind = (oos[-1] + timedelta(days=3),)
+    calendar = train + gap + oos + blind_gap + blind
+    with pytest.raises(ValueError, match="overlaps OOS"):
+        _research(
+            lab,
+            _hypothesis,
+            write_oos=False,
+            session_calendar=calendar,
+            blind_sessions=oos,
+            blind_manifest_digest="a" * 64,
+        )
+    assert not journal.list_tasks()
+    runner, _ = _research(
+        lab,
+        _hypothesis,
+        session_calendar=calendar,
+        embargo_sessions=1,
+        blind_sessions=blind,
+        blind_manifest_digest="a" * 64,
+    )
+    for _ in range(3):
+        state = runner.tick()
+    assert state.status == "FROZEN"
+    data = load_task_request(journal, state.task_id).payload
+    register = SyntheticExperimentRegister(Path(journal.engine.url.database))
+    params = json.loads(register.evidence(data["parameters_ref"]))
+    policy = params["split_policy"]
+    assert policy["label_horizon"] == policy["embargo_sessions"] == 1
+    assert len(policy["calendar_digest"]) == 64
+    assert set(policy["blind"]) == {"manifest_digest", "window_digest", "status"}
+    assert policy["blind"]["manifest_digest"] == "a" * 64
+    assert policy["blind"]["status"] == "NOT_RUN"
+    assert blind[0].date().isoformat() not in json.dumps(params)
+    train_quality, oos_quality = params["draft"]["training_quality"], params["oos_quality"]
+    assert train_quality["source"] == oos_quality["source"] == "PRIMARY"
+    assert train_quality["batch_digest"] != oos_quality["batch_digest"]
+    assert train_quality["score"] == oos_quality["score"] == "100.00"
+
+
+def test_research_freezes_only_after_explicit_disjoint_oos(lab):
+    from poc.research.synthetic_experiment_register import SyntheticExperimentRegister
+    from poc.scheduler.task_state import TaskState
+
+    journal, _, mission, sessions = lab
+    with pytest.raises(ValueError, match="strictly after"):
+        mission("overlap", _hypothesis, oos_sessions=sessions)
+    future = tuple(day + timedelta(days=36500) for day in sessions)
+    with pytest.raises(ValueError, match="historical"):
+        mission("future", _hypothesis, oos_sessions=future)
+    runner, oos = _research(lab, _hypothesis)
+    queued = runner.tick()
+    drafted = runner.tick()
+    assert drafted.status == "DRAFTED"
+    assert journal.assignment(queued.task_id)["agent_id"] == "A02"
+    draft = load_task_request(journal, drafted.task_id).payload["draft"]
+    assert draft["method"] == "REVERSION" and draft["baseline"] == "FLAT_CASH"
+    assert draft["falsified_if"] and draft["max_trials"] == 1
+    selected = load_task_request(journal, queued.task_id).payload
+    assert draft["selection_calls"] == {key: selected[key] for key in ("scout", "selection")}
+    assert len(journal.list_tasks()) == 2
+    register = SyntheticExperimentRegister(Path(journal.engine.url.database))
+    assert register.protocol_ids() == ()
+    frozen = runner.tick()
+    assert frozen.status == "FROZEN" and runner.status() == frozen
+    assert journal.assignment(drafted.task_id)["agent_id"] == "A03"
+    assert journal.load(drafted.task_id).state is TaskState.SUCCEEDED
+    proposal = load_task_request(journal, frozen.task_id)
+    protocol = register.protocol(proposal.payload["protocol_id"])
+    params = json.loads(register.evidence(protocol.parameters_ref))
+    assert proposal.kind == "lab_strategy" and "oos" not in proposal.payload
+    assert set(protocol.snapshot_ids) == set(draft["train"] + params["oos"])
+    assert set(draft["train"]).isdisjoint(params["oos"])
+    store = FrozenOHLCVStore(Path(journal.engine.url.database).parent / "bars.db")
+    with pytest.raises(ValueError, match="newer than decision"):
+        store.get(params["oos"][0], decision_time=sessions[-1])
+    assert [store.get(ref, decision_time=oos[-1]).bar.event_time for ref in params["oos"]] == list(
+        oos
+    )
+    assert params["g6"] == "NOT_RUN" and params["admission"] == "INELIGIBLE"
+    assert params["draft"] == draft
+    assert len(journal.list_tasks()) == 3 and register.attempts(protocol.protocol_id) == ()
+
+
+@pytest.mark.parametrize("fault", ["different_parent", "different_owner"])
+def test_freeze_rejects_cross_task_or_cross_role_handoff(lab, fault):
+    from poc.research.synthetic_experiment_register import SyntheticExperimentRegister
+
+    journal, _, _, _ = lab
+    runner, _ = _research(lab, _hypothesis)
+    queued = runner.tick()
+    drafted = runner.tick()
+    if fault == "different_parent":
+        from poc.scheduler.agent_dispatcher import SyntheticAgentDispatcher
+        from poc.scheduler.agent_roster import WorkType
+
+        other = journal.create(
+            "other-task", now=0, max_attempts=1, lease_duration=60, retry_delay=1
+        )
+        worker = SyntheticAgentDispatcher(journal).claim(
+            other.task_id, WorkType.HYPOTHESIS, revision=other.revision, now=0
+        )
+        journal.transition(
+            other.task_id,
+            Command(
+                Action.SUCCEED,
+                worker.task.revision,
+                1,
+                lease=worker.lease,
+                digest=journal.load(queued.task_id).result,
+            ),
+        )
+    with journal.engine.begin() as conn:
+        if fault == "different_parent":
+            result = conn.exec_driver_sql(
+                "UPDATE aqs_task_requests SET payload_json=json_set(payload_json,'$.parent','other-task') "
+                "WHERE task_id=?",
+                (drafted.task_id,),
+            )
+        else:
+            result = conn.exec_driver_sql(
+                "UPDATE aqs_synthetic_task_assignment SET binding=json_set(binding,'$.agent_id','A00') "
+                "WHERE json_extract(binding,'$.agent_id')='A02'"
+            )
+        assert result.rowcount == 1
+    rejected = runner.tick()
+    assert rejected.status == "FAILED" and rejected.reason == "DATA_OR_PROTOCOL_REJECTED"
+    assert runner.tick() == rejected
+    assert journal.load(queued.task_id).result
+    assert len(journal.list_tasks()) == (3 if fault == "different_parent" else 2)
+    assert SyntheticExperimentRegister(Path(journal.engine.url.database)).protocol_ids() == ()
+
+
+@pytest.mark.parametrize(("mode", "expected"), [("MOMENTUM", [1, 1]), ("REVERSION", [0, 0])])
+def test_a04_versions_drive_distinct_training_signals(lab, mode, expected):
+    from sqlalchemy import text
+
+    from poc.research.lab_strategy import load_lab_strategy, target_units
+    from poc.research.local_strategy_registry import LocalStrategyRegistry
+    from poc.research.synthetic_experiment_register import SyntheticExperimentRegister
+
+    journal, _, _, sessions = lab
+
+    def mock(req, messages):
+        if req.role is AgentId.A02:
+            return response({"ref": req.refs[0], "method": mode})
+        if req.role is AgentId.A04:
+            assert json.loads(messages[-1].content) == {
+                "operator": mode,
+                "window": 2,
+                "training_closes": ["10", "11", "12"],
+                "training_opens": ["10", "11", "12"],
+                "allowed_features": ["CLOSE_DELTA", "OPEN_DELTA"],
+            }
+            return response({"operator": mode, "window": 2})
+        return picker("000001")(req, messages)
+
+    runner, _ = _research(lab, mock)
+    assert [runner.tick().status for _ in range(3)] == ["QUEUED", "DRAFTED", "FROZEN"]
+    strategy_task = runner.status().task_id
+    ready = runner.tick()
+    assert ready.status == "STRATEGY_READY" and runner.status() == ready
+    assert journal.assignment(strategy_task)["agent_id"] == "A04"
+    req = load_task_request(journal, ready.task_id)
+    assert req.kind == "lab_backtest" and req.payload["parent"] == strategy_task
+    evidence = req.payload["strategy"]
+    assert evidence["training_targets"] == expected
+    db = Path(journal.engine.url.database)
+    register, registry = SyntheticExperimentRegister(db), LocalStrategyRegistry(db)
+    digest = journal.load(strategy_task).result
+    code = load_lab_strategy(registry, register, evidence, expected_digest=digest)
+    assert not register.attempts(evidence["protocol_id"])
+    store = FrozenOHLCVStore(db.parent / "bars.db")
+    train = load_task_request(journal, strategy_task).payload["train"]
+    a, b, _ = [store.get(ref, decision_time=sessions[-1]).bar for ref in train]
+    with pytest.raises(ValueError, match="future bar"):
+        target_units(code, (a, b), decision_time=a.available_at, units=0, drawdown_pct=0)
+    assert target_units(code, (a, b), decision_time=b.available_at, units=1, drawdown_pct=21) == 0
+    with pytest.raises(ValueError, match="evidence mismatch"):
+        load_lab_strategy(registry, register, {**evidence, "tests": []}, expected_digest=digest)
+    with journal.engine.begin() as conn:
+        conn.execute(text("UPDATE local_strategy_versions SET code = 'changed'"))
+    with pytest.raises(ValueError, match="version, code"):
+        load_lab_strategy(registry, register, evidence, expected_digest=digest)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"operator": "REVERSION", "window": 3},
+        {"operator": "MOMENTUM", "window": 2},
+        {"operator": "REVERSION", "window": 2, "code": "import socket"},
+        {"operator": "REVERSION", "window": 2, "feature": "NEXT_OPEN"},
+    ],
+)
+def test_a04_rejects_out_of_protocol_specs(lab, bad):
+    journal, _, _, _ = lab
+
+    def mock(req, messages):
+        return response(bad) if req.role is AgentId.A04 else _hypothesis(req, messages)
+
+    runner, _ = _research(lab, mock)
+    for _ in range(3):
+        runner.tick()
+    failure = runner.tick()
+    assert failure.status == "FAILED" and failure.reason == "STRATEGY_REJECTED"
+    assert len(journal.list_tasks()) == 3
+    assert runner.tick() == failure
+    archive = runner.archive()["archive"]
+    assert archive["attempt_count"] == 0 and archive["evaluation"] is None
+    statuses = [attempt["status"] for attempt in archive["strategy_attempts"]]
+    if bad["window"] == 3:
+        assert statuses == ["LOOKBACK_MISMATCH", "REPAIR_EXHAUSTED"]
+    else:
+        assert statuses == [
+            "GATEWAY_REJECTED" if "code" in bad or "feature" in bad else "SPEC_REJECTED"
+        ]
+    assert runner.tick() == failure
+
+
+def test_a04_repairs_only_lookback_and_binds_attempts_to_real_backtest(lab):
+    journal, _, _, _ = lab
+
+    def mock(req, messages):
+        if req.role is not AgentId.A04:
+            return _hypothesis(req, messages)
+        repair = req.call_id.endswith("-repair")
+        context = json.loads(messages[-1].content)
+        assert context.get("repair_reason") == ("LOOKBACK_MISMATCH" if repair else None)
+        assert "oos" not in context
+        return response({"operator": "REVERSION", "window": 2 if repair else 3})
+
+    runner, _ = _research(lab, mock)
+    for _ in range(4):
+        state = runner.tick()
+    assert state.status == "STRATEGY_READY"
+    attempt_records = load_task_request(journal, state.task_id).payload["strategy"][
+        "strategy_attempts"
+    ]
+    assert [a["status"] for a in attempt_records] == ["LOOKBACK_MISMATCH", "SELF_TEST_PASSED"]
+    assert attempt_records[0]["response_digest"] != attempt_records[1]["response_digest"]
+    assert runner.tick().status == "BACKTESTED"
+    assert runner.tick().status == "BACKTESTED"
+    archive = runner.archive()["archive"]
+    assert archive["strategy_attempts"] == attempt_records
+    assert archive["attempt_count"] == 1 and archive["evaluation"] is not None
+
+
+@pytest.mark.parametrize(
+    ("mode", "feature", "min_volume", "order", "fill", "cash", "equity", "fees", "net"),
+    [
+        ("MOMENTUM", "CLOSE_DELTA", 1, 1, 1, 8893, 9993, 7, "-7/10000"),
+        ("MOMENTUM", "OPEN_DELTA", 1, 0, 0, 10000, 10000, 0, "0"),
+        ("REVERSION", "CLOSE_DELTA", 1, 0, 0, 10000, 10000, 0, "0"),
+        ("MOMENTUM", "CLOSE_DELTA", 100, 1, 1, 8893, 9993, 7, "-7/10000"),
+        ("MOMENTUM", "CLOSE_DELTA", 101, 1, 0, 10000, 10000, 0, "0"),
+    ],
+)
+def test_a05_next_close_ledger_and_single_oos(
+    lab, mode, feature, min_volume, order, fill, cash, equity, fees, net, monkeypatch
+):
+    from poc.backtest.lab_stock_backtest import EXECUTION_PROFILE, evaluate_backtest
+    from poc.research.lab_strategy import load_lab_strategy
+    from poc.research.local_strategy_registry import LocalStrategyRegistry
+    from poc.research.synthetic_experiment_register import OutcomeKind, SyntheticExperimentRegister
+
+    journal, _, _, sessions = lab
+
+    def mock(req, messages):
+        if req.role is AgentId.A02:
+            return response({"ref": req.refs[0], "method": mode})
+        if req.role is AgentId.A04:
+            return response({"operator": mode, "window": 2, "feature": feature})
+        return picker("000001")(req, messages)
+
+    surcharge = 5 if min_volume == 100 else 0
+    runner, oos = _research(
+        lab,
+        mock,
+        oos_prices=(10, 10.5, 11),
+        first_open=10.6,
+        min_volume_lots=min_volume,
+        sell_surcharge_ticks=surcharge,
+    )
+    if surcharge:
+        with pytest.raises(ValueError, match="scope changed"):
+            lab[2]("r105", mock, oos_sessions=oos, min_volume_lots=min_volume).status()
+    if min_volume > 1:
+        with pytest.raises(ValueError, match="scope changed"):
+            lab[2]("r105", mock, oos_sessions=oos).status()
+    assert [runner.tick().status for _ in range(4)] == [
+        "QUEUED",
+        "DRAFTED",
+        "FROZEN",
+        "STRATEGY_READY",
+    ]
+    ready = runner.status()
+    db = Path(journal.engine.url.database)
+    request = load_task_request(journal, ready.task_id)
+    strategy = request.payload["strategy"]
+    register = SyntheticExperimentRegister(db)
+    done = runner.tick()
+    assert done.status == "BACKTESTED" and runner.tick() == done
+    assert journal.assignment(done.task_id)["agent_id"] == "A05"
+    (attempt,) = register.attempts(strategy["protocol_id"])
+    assert attempt.outcome.kind is OutcomeKind.COMPLETED
+    evidence = register.evidence(attempt.outcome.detail)
+    assert journal.load(done.task_id).result == attempt.outcome.detail
+    archived = runner.archive()
+    archive = archived["archive"]
+    assert archive["admission"] == "INELIGIBLE" and archive["audit"] == archive["g6"] == "NOT_RUN"
+    assert archive["attempt_count"] == 1 and archive["excluded_count"] == 0
+    assert archive["attempts"][0]["attempt_id"] == attempt.attempt_id
+    assert archive["attempts"][0]["evidence_digest"] == attempt.outcome.detail
+    assert archive["evaluation"]["oos"]["net_return"] == net
+    assert "CASH_BASELINE_NOT_EXCEEDED" in archive["failure_codes"]
+    assert "TOO_FEW_COMPLETED_TRADES" in archive["failure_codes"]
+    assert runner.tick() == done and runner.archive() == archived
+    with journal.engine.connect() as conn:
+        row = conn.exec_driver_sql(
+            "SELECT status, visibility, source_digest, experiment_digest FROM synthetic_memories WHERE memory_id=?",
+            (archive["memory_id"],),
+        ).one()
+    assert tuple(row) == ("PENDING", "PRIVATE", archived["digest"], attempt.outcome.detail)
+    ledger = json.loads(evidence)
+    assert ledger["admission"] == "INELIGIBLE" and ledger["g6"] == "NOT_RUN"
+    assert ledger["hypothesis_outcome"] == "FALSIFIED_ON_FIXTURE"
+    assessment = ledger["execution_assessment"]
+    assert assessment == archive["evaluation"]["execution_assessment"]
+    assert assessment["evidence_class"] == "EXPLORATORY"
+    assert assessment["market_executability"] == "NOT_EVALUATED"
+    assert "HISTORICAL_RULES_AND_LOT_SIZES_NOT_VERIFIED" in assessment["limitations"]
+    oos_result = ledger["oos"]
+    assert [row["fill_units"] for row in oos_result["rows"]] == [0, 0, fill]
+    assert [row["equity"] for row in oos_result["rows"]] == [10000, 10000, equity]
+    last = oos_result["rows"][-1]
+    assert (last["price"], last["order_units"], last["units"], last["cash"], last["fee"]) == (
+        1100,
+        order,
+        fill,
+        cash,
+        fees,
+    )
+    if min_volume > 1:
+        assert last["volume_lots"] == 100
+    assert (oos_result["fees"], oos_result["net_return"], oos_result["max_drawdown"]) == (
+        fees,
+        net,
+        net.lstrip("-"),
+    )
+    parent_digest = journal.load(request.payload["parent"]).result
+    code = load_lab_strategy(
+        LocalStrategyRegistry(db), register, strategy, expected_digest=parent_digest
+    )
+    params = json.loads(register.evidence(strategy["parameters_ref"]))
+    assert params["execution_profile"] == EXECUTION_PROFILE
+    assert params["draft"].get("min_volume_lots", 1) == min_volume
+    assert params["draft"]["cost"].get("sell_surcharge_ticks_per_unit", 0) == surcharge
+    assert params["draft"]["allowed_features"] == ["CLOSE_DELTA", "OPEN_DELTA"]
+    if feature == "OPEN_DELTA":
+        from poc.research.lab_strategy import compile_strategy, read_strategy_input
+
+        source = read_strategy_input(register, strategy["protocol_id"], strategy["parameters_ref"])
+        baseline = compile_strategy(source, {**strategy["spec"], "feature": "CLOSE_DELTA"})
+        assert (strategy["compiler"], strategy["code_digest"] != baseline.code_digest) == (
+            "lab-forge-ast-v2",
+            True,
+        )
+        source.draft.pop("allowed_features")
+        with pytest.raises(ValueError, match="preregistered bounds"):
+            compile_strategy(source, strategy["spec"])
+    store = FrozenOHLCVStore(db.parent / "bars.db")
+
+    def reproduce(parameters):
+        return evaluate_backtest(
+            code, parameters, strategy, store=store, train_sessions=sessions, oos_sessions=oos
+        )
+
+    assert reproduce(params) == evidence
+    from poc.replay.lab_stock_replay import replay_stock_fixture
+
+    replay_db = db.parent / "replay.sqlite"
+    actual = replay_stock_fixture(journal, store, replay_db, done.task_id)
+    assert actual["replay"]["window"] == oos_result
+    assert actual["replay"]["g7a"] == "NOT_RUN"
+    assert replay_stock_fixture(journal, store, replay_db, done.task_id) == actual
+    if min_volume == 100:
+        import sqlite3
+
+        with sqlite3.connect(replay_db) as conn:
+            conn.execute("UPDATE lab_stock_replays SET payload=?", (b"{}",))
+        with pytest.raises(ValueError, match="persisted evidence mismatch"):
+            replay_stock_fixture(journal, store, replay_db, done.task_id)
+        with pytest.raises(ValueError, match="completed stock backtest required"):
+            replay_stock_fixture(journal, store, replay_db, request.payload["parent"])
+        with pytest.raises(ValueError, match="separate replay database"):
+            replay_stock_fixture(journal, store, db, done.task_id)
+        original_snapshot = store.get(params["oos"][0], decision_time=oos[-1]).manifest()
+        with sqlite3.connect(store.path) as conn:
+            conn.execute(
+                "UPDATE synthetic_ohlcv SET manifest=? WHERE id=?", (b"{}", params["oos"][0])
+            )
+        with pytest.raises(ValueError, match="integrity failure"):
+            replay_stock_fixture(journal, store, db.parent / "bad_replay.sqlite", done.task_id)
+        assert not (db.parent / "bad_replay.sqlite").exists()
+        with sqlite3.connect(store.path) as conn:
+            conn.execute(
+                "UPDATE synthetic_ohlcv SET manifest=? WHERE id=?",
+                (original_snapshot, params["oos"][0]),
+            )
+    if min_volume == 100:
+        from poc.research.lab_archive import _metrics, summarize_attempts
+
+        with pytest.raises(ValueError, match="violates minimum volume"):
+            _metrics(oos_result, params["oos"], 7, 10000, 101)
+        with pytest.raises(ValueError, match="unknown LAB execution profile"):
+            reproduce({**params, "execution_profile": "VERIFIED_MARKET"})
+        legacy = {key: value for key, value in params.items() if key != "execution_profile"}
+        assert json.loads(reproduce(legacy)) == {
+            key: value for key, value in ledger.items() if key != "execution_assessment"
+        }
+
+        read_evidence = register.evidence
+        altered = json.dumps(
+            {**ledger, "execution_assessment": {**assessment, "market_executability": "PASS"}}
+        ).encode()
+        monkeypatch.setattr(
+            register,
+            "evidence",
+            lambda digest: altered if digest == attempt.outcome.detail else read_evidence(digest),
+        )
+        assert (
+            summarize_attempts(
+                register,
+                strategy["protocol_id"],
+                result_digest=attempt.outcome.detail,
+                strategy=strategy,
+            )[2]
+            is None
+        )
+
+
+def test_a05_stop_after_reservation_cannot_publish_or_repeat(lab, monkeypatch):
+    from poc.research.synthetic_experiment_register import SyntheticExperimentRegister
+    from poc.scheduler.task_requests import load_task_result
+
+    journal, control, _, _ = lab
+
+    def mock(req, messages):
+        if req.role is AgentId.A04:
+            return response({"operator": "REVERSION", "window": 2})
+        return _hypothesis(req, messages)
+
+    runner, _ = _research(lab, mock)
+    for _ in range(4):
+        ready = runner.tick()
+    strategy = load_task_request(journal, ready.task_id).payload["strategy"]
+    register = SyntheticExperimentRegister(Path(journal.engine.url.database))
+
+    def stop(*args, **kwargs):
+        assert len(register.attempts(strategy["protocol_id"])) == 1
+        control.stop(actor="test", reason="stop at backtest")
+        return b"not published"
+
+    monkeypatch.setattr("poc.research.lab_mission.evaluate_backtest", stop)
+    for _ in range(2):
+        with pytest.raises(OperationBlocked):
+            runner.tick()
+    (attempt,) = register.attempts(strategy["protocol_id"])
+    assert attempt.outcome is None and load_task_result(journal, ready.task_id) is None
+
+
+def test_a05_failed_evaluation_is_registered_without_retry(lab):
+    from sqlalchemy import text
+
+    from poc.research.synthetic_experiment_register import OutcomeKind, SyntheticExperimentRegister
+
+    journal, _, _, _ = lab
+
+    def mock(req, messages):
+        return (
+            response({"operator": "REVERSION", "window": 2})
+            if req.role is AgentId.A04
+            else _hypothesis(req, messages)
+        )
+
+    runner, _ = _research(lab, mock)
+    for _ in range(4):
+        ready = runner.tick()
+    strategy = load_task_request(journal, ready.task_id).payload["strategy"]
+    db = Path(journal.engine.url.database)
+    register = SyntheticExperimentRegister(db)
+    params = json.loads(register.evidence(strategy["parameters_ref"]))
+    snapshots = create_engine(f"sqlite:///{db.parent / 'bars.db'}")
+    with snapshots.begin() as conn:
+        conn.execute(text("DELETE FROM synthetic_ohlcv WHERE id=:id"), {"id": params["oos"][0]})
+    snapshots.dispose()
+    failed = runner.tick()
+    assert failed.status == "FAILED" and runner.tick() == failed
+    (attempt,) = register.attempts(strategy["protocol_id"])
+    assert attempt.outcome.kind is OutcomeKind.FAILED
+    assert journal.load(ready.task_id).result is None
+    archive = runner.archive()["archive"]
+    assert archive["evaluation"] is None and archive["failure_codes"] == ["BACKTEST_REJECTED"]
+    assert archive["attempts"] == [
+        {
+            "attempt_id": attempt.attempt_id,
+            "status": "FAILED",
+            "failure_code": "INVALID_INPUT",
+            "evidence_digest": None,
+        }
+    ]
+
+
+@pytest.mark.parametrize("fault", ["missing", "limit", "stop", "rollback"])
+def test_archive_fail_closed_and_atomic(lab, monkeypatch, fault):
+    from poc.memory.synthetic_store import SyntheticMemoryStore
+    from poc.research.synthetic_experiment_register import SyntheticExperimentRegister
+
+    journal, control, _, _ = lab
+
+    def mock(req, messages):
+        if req.role is AgentId.A04:
+            return response({"operator": "REVERSION", "window": 2})
+        return _hypothesis(req, messages)
+
+    runner, _ = _research(lab, mock)
+    for _ in range(5):
+        done = runner.tick()
+    assert done.status == "BACKTESTED"
+    with pytest.raises(KeyError, match="not published"):
+        runner.archive()
+    strategy = load_task_request(journal, done.task_id).payload["strategy"]
+    register = SyntheticExperimentRegister(Path(journal.engine.url.database))
+    (attempt,) = register.attempts(strategy["protocol_id"])
+    if fault == "stop":
+        control.stop(actor="test", reason="stop before archival")
+        with pytest.raises(OperationBlocked):
+            runner.tick()
+        with pytest.raises(KeyError):
+            runner.archive()
+        return
+    if fault == "rollback":
+        add = SyntheticMemoryStore.add
+
+        def abort(*args, **kwargs):
+            add(*args, **kwargs)
+            raise RuntimeError("after memory insert")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(SyntheticMemoryStore, "add", abort)
+            with pytest.raises(RuntimeError, match="after memory insert"):
+                runner.tick()
+        with pytest.raises(KeyError):
+            runner.archive()
+        with journal.engine.connect() as conn:
+            assert conn.exec_driver_sql("SELECT COUNT(*) FROM synthetic_memories").scalar() == 0
+        assert runner.tick() == done and runner.archive()["archive"]["evaluation"] is not None
+        return
+    if fault == "missing":
+        with journal.engine.begin() as conn:
+            conn.exec_driver_sql(
+                "DELETE FROM synthetic_experiment_evidence WHERE digest=?",
+                (attempt.outcome.detail,),
+            )
+    else:
+        register.start("SYNTH-EXCESS", strategy["protocol_id"], started_at=attempt.started_at)
+    assert runner.tick() == done
+    archive = runner.archive()["archive"]
+    assert archive["admission"] == "INELIGIBLE" and archive["evaluation"] is None
+    assert archive["failure_codes"] == [
+        "ATTEMPT_LIMIT_EXCEEDED" if fault == "limit" else "EVIDENCE_MISSING_OR_INVALID"
+    ]
+    assert archive["excluded_count"] == (1 if fault == "limit" else 0)
+    assert len(register.attempts(strategy["protocol_id"])) == archive["attempt_count"]
+
+
+def test_a04_rejects_tampered_protocol_before_invoking_model(lab):
+    from sqlalchemy import text
+
+    journal, _, _, _ = lab
+
+    def mock(req, messages):
+        assert req.role is not AgentId.A04
+        return _hypothesis(req, messages)
+
+    runner, _ = _research(lab, mock)
+    for _ in range(3):
+        runner.tick()
+    with journal.engine.begin() as conn:
+        conn.execute(text("UPDATE synthetic_experiment_evidence SET payload = X'00'"))
+    assert runner.tick().reason == "STRATEGY_REJECTED"
+    with journal.engine.connect() as conn:
+        assert (
+            conn.execute(
+                text("SELECT COUNT(*) FROM aqs_lab_model_calls WHERE role='A04'")
+            ).scalar_one()
+            == 0
+        )
+
+
+def test_a04_strategy_version_rolls_back_with_successor(lab, monkeypatch):
+    from poc.research.local_strategy_registry import LocalStrategyRegistry
+    from poc.scheduler.task_requests import load_task_result
+
+    journal, _, _, _ = lab
+
+    def mock(req, messages):
+        return (
+            response({"operator": "REVERSION", "window": 2})
+            if req.role is AgentId.A04
+            else _hypothesis(req, messages)
+        )
+
+    runner, _ = _research(lab, mock)
+    for _ in range(3):
+        frozen = runner.tick()
+
+    def fail(*args, **kwargs):
+        raise OSError("backtest enqueue failed")
+
+    monkeypatch.setattr("poc.research.lab_mission.save_task_request", fail)
+    with pytest.raises(OSError, match="backtest enqueue"):
+        runner.tick()
+    registry = LocalStrategyRegistry(Path(journal.engine.url.database))
+    assert not registry.list_strategies() and len(journal.list_tasks()) == 3
+    assert load_task_result(journal, frozen.task_id) is None
+
+
+def test_missing_oos_archives_failure_without_strategy(lab):
+    from poc.scheduler.task_requests import load_task_result
+
+    journal, _, _, _ = lab
+    runner, _ = _research(lab, _hypothesis, write_oos=False)
+    runner.tick()
+    drafted = runner.tick()
+    failure = runner.tick()
+    assert failure.status == "FAILED" and failure.reason == "DATA_OR_PROTOCOL_REJECTED"
+    assert runner.tick() == failure and len(journal.list_tasks()) == 2
+    assert not load_task_result(journal, drafted.task_id).ok
+
+
+def test_stop_during_hypothesis_prevents_publication(lab):
+    journal, control, _, _ = lab
+
+    def mock(req, messages):
+        if req.role is AgentId.A02:
+            control.stop(actor="test", reason="stop during hypothesis")
+        return _hypothesis(req, messages)
+
+    runner, _ = _research(lab, mock)
+    queued = runner.tick()
+    with pytest.raises(OperationBlocked):
+        runner.tick()
+    assert runner.status() == queued and len(journal.list_tasks()) == 1
+
+
+def test_freeze_rolls_back_if_successor_cannot_publish(lab, monkeypatch):
+    from poc.research.synthetic_experiment_register import SyntheticExperimentRegister
+    from poc.scheduler.task_requests import load_task_result
+    from poc.scheduler.task_state import TaskState
+
+    journal, _, _, _ = lab
+    runner, _ = _research(lab, _hypothesis)
+    runner.tick()
+    drafted = runner.tick()
+
+    def fail(*args, **kwargs):
+        raise OSError("strategy enqueue failed")
+
+    monkeypatch.setattr("poc.research.lab_mission.save_task_request", fail)
+    with pytest.raises(OSError, match="strategy enqueue"):
+        runner.tick()
+    register = SyntheticExperimentRegister(Path(journal.engine.url.database))
+    assert register.protocol_ids() == () and len(journal.list_tasks()) == 2
+    assert journal.load(drafted.task_id).state is TaskState.RUNNING
+    assert load_task_result(journal, drafted.task_id) is None
+
+
+def test_task_request_failure_rolls_back_task_creation(lab, monkeypatch):
+    journal, _, mission, sessions = lab
+    oos = tuple(sessions[-1] + timedelta(days=day) for day in (1, 2, 3))
+    runner = mission("m1", picker("000001"), oos_sessions=oos)
+    runner.start()
+
+    def fail(*args, **kwargs):
+        raise OSError("simulated request storage failure")
+
+    monkeypatch.setattr("poc.research.lab_mission.save_task_request", fail)
+    with pytest.raises(OSError, match="storage failure"):
+        runner.tick()
+    assert journal.list_tasks() == [] and runner.status().status == "SELECTING"
+    with journal.engine.connect() as conn:
+        assert (
+            conn.exec_driver_sql("SELECT COUNT(*) FROM m04_discussion_sessions").scalar_one() == 0
+        )
+
+
+@pytest.mark.parametrize("middle, expected", [(10, "NO_OP"), (11, "QUEUED")])
+def test_viability_discussion_changes_task_admission(lab, tmp_path, middle, expected):
+    from poc.scheduler.discussion import SyntheticDiscussion
+
+    journal, _, mission, sessions = lab
+    path = tmp_path / "data" / "000001.csv"
+    header = path.read_text(encoding="utf-8").splitlines()[0]
+    rows = [
+        f"{day.date()},000001,{close},{close},{close},{close},100"
+        for day, close in zip(sessions, (10, middle, 10), strict=True)
+    ]
+    path.write_text("\n".join([header, *rows]) + "\n", encoding="utf-8")
+    seen = []
+    oos = tuple(sessions[-1] + timedelta(days=day) for day in (1, 2, 3))
+    run = mission("viability", picker("000001", seen=seen), oos_sessions=oos)
+    run.start()
+    state = run.tick()
+    assert state.status == expected and seen == [AgentId.A01, AgentId.A00]
+    if expected == "NO_OP":
+        assert state.reason == "UNINFORMATIVE_TRAINING" and journal.list_tasks() == []
+    else:
+        assert len(journal.list_tasks()) == 1
+    with journal.engine.connect() as conn:
+        raw = conn.exec_driver_sql("SELECT evidence FROM aqs_lab_selection").scalar_one()
+    evidence = json.loads(raw)
+    review = evidence["viability_review"]
+    session = SyntheticDiscussion(Path(journal.engine.url.database)).load(review["session_id"])
+    assert session["status"] == "CONCLUDED" and session["max_rounds"] == 1
+    assert session["statements"][0]["evidence_refs"] == evidence["snapshot_refs"]
+    assert review["decision"] == ("PROCEED" if expected == "QUEUED" else "REJECT")

@@ -43,6 +43,19 @@ def test_register_candidate_and_attach_passing_synthetic_review(tmp_path):
     assert len(registry.events("SYNTH-ASSET")) == 2
 
 
+def test_old_pass_with_later_veto_cannot_promote(tmp_path):
+    from dataclasses import replace
+
+    registry, reviews = setup(tmp_path)
+    add_pass(reviews)
+    reviews.append(replace(reviews.get("SYNTH-REVIEW"), review_id="SYNTH-VETO",
+                           decision=ReviewDecision.REJECT, hard_failures=("LOOKAHEAD",)))
+    registry.register("SYNTH-ASSET", D1, D2, event_id="SYNTH-EVENT-1", now=NOW)
+    with pytest.raises(AssetRejected, match="veto"):
+        registry.attach_review("SYNTH-ASSET", "SYNTH-REVIEW", event_id="SYNTH-EVENT-2", now=NOW)
+    assert registry.get("SYNTH-ASSET").state == AssetState.CANDIDATE
+
+
 def test_rejected_review_cannot_promote_candidate(tmp_path):
     registry, reviews = setup(tmp_path)
     reviews.append(ReviewRecord(

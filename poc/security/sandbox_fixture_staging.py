@@ -36,8 +36,8 @@ def _single_regular(info: os.stat_result) -> bool:
     return stat.S_ISREG(info.st_mode) and not _reparse(info) and info.st_nlink == 1
 
 
-def _read_slot(directory: Path, name: str, limit: int) -> bytes:
-    path = directory / name
+def read_staged_file(path: Path, limit: int) -> bytes:
+    """Read one bounded, trusted-host path from a private staging directory."""
     # Windows DirEntry.stat may omit link count and file identity. Check the
     # opened handle below; lstat is used here to avoid opening special files.
     before = path.lstat()
@@ -84,7 +84,7 @@ def _read_directory(directory: Path, limits: dict[str, int]) -> dict[str, bytes]
     remaining = _MAX_BATCH
     result = {}
     for name, limit in sorted(limits.items()):
-        data = _read_slot(directory, name, min(remaining, limit))
+        data = read_staged_file(directory / name, min(remaining, limit))
         remaining -= len(data)
         result[name] = data
     return result

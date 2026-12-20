@@ -1,0 +1,15 @@
+## 1. 接管及运行底座
+
+- [x] 1.1 R1-00：同步调度入口并核查本地底座及股票入口；证据见 [接管基线](../../../docs/AUTONOMOUS-BASELINE.md)。
+- [x] 1.2 R1-01：接入受控 TaskRequest handler，验证读取与证据发布、重复 tick、STOP、失联及旧租约。证据见 [R1-01 检查点](../../../DEVELOPMENT_PROGRESS.md)。
+- [x] 1.3 R1-02：接入五角色严格契约与显式 Mock，验证有界输出及零真实传输。证据见 [R1-02 检查点](../../../DEVELOPMENT_PROGRESS.md)。
+
+## 2. L1 股票研究与实际反馈
+
+- [x] 2.1a R1-03：合成股票时点扫描、坏数据拒绝与固定回测对账。证据见 [R1-03 检查点](../../../DEVELOPMENT_PROGRESS.md)。
+- [x] 2.1b R1-04：Mission 单轮启动、Mock 选题和原子派发；见 [验证记录](../../../DEVELOPMENT_PROGRESS.md)。
+- [x] 2.1c R1-05：A02 假设、授权非盲切分与事务冻结；见 [验证记录](../../../DEVELOPMENT_PROGRESS.md)。
+- [x] 2.2a R1-06：A04 生成、自检并登记冻结协议绑定的策略版本；见 [验证记录](../../../DEVELOPMENT_PROGRESS.md)。
+- [x] 2.2b R1-07：冻结策略驱动下一收盘交易，手算对账及单次非盲 OOS；见 [验证记录](../../../DEVELOPMENT_PROGRESS.md)。
+- [x] 2.3a R1-08：读取 M06 账本，确定性评价、成败归档、待验证记忆；O-01 选用有界原生摘要，见 [验证记录](../../../DEVELOPMENT_PROGRESS.md)。
+- [x] 2.3b R1-09：两轮反馈实际改变选择或停止；L1 离线机制与 AQH-05 原生等价行为通过，见 [验证记录](../../../DEVELOPMENT_PROGRESS.md)。

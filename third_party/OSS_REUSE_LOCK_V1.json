@@ -1,0 +1,291 @@
+{
+  "schema_version": 1,
+  "as_of": "2026-12-17",
+  "project_baseline": "2d4f2a00866591d078630e986b8684e368efdfae",
+  "license_policy": "MIT upstream license preserved; no copying reference files into runtime. All selected copies subject to local tests.",
+  "repositories": [
+    {
+      "key": "rdagent",
+      "repository": "microsoft/RD-Agent",
+      "git_url": "https://github.com/microsoft/RD-Agent.git",
+      "commit": "484776c211e4fbbeef03e0ec00d6bbee7362a4f4",
+      "upstream_version": "1.0.0",
+      "license": "MIT",
+      "reuse_mode": "REFERENCE_PLUS_ISOLATED_POC",
+      "files": [
+        {
+          "path": "LICENSE",
+          "git_blob_sha": "9e841e7a26e4eb057b24511e7b92d42b257a80e5",
+          "action": "license",
+          "destination": "third_party/licenses/rdagent/LICENSE"
+        },
+        {
+          "path": "pyproject.toml",
+          "git_blob_sha": "264950892c0814375eaa049e1b60993257db24da",
+          "action": "reference"
+        },
+        {
+          "path": "requirements.txt",
+          "git_blob_sha": "f853ede5a1ce80a5b8b1305e5dcadcce88f50308",
+          "action": "reference"
+        },
+        {
+          "path": "rdagent/app/qlib_rd_loop/quant.py",
+          "git_blob_sha": "e26972ef686f7d0010997ebb5fd667f3c328523f",
+          "action": "reference"
+        },
+        {
+          "path": "rdagent/app/qlib_rd_loop/factor.py",
+          "git_blob_sha": "7f7736a41bb4cb208a2454ba124a8e7a0044f438",
+          "action": "reference"
+        },
+        {
+          "path": "rdagent/app/qlib_rd_loop/conf.py",
+          "git_blob_sha": "13dade7c9ac1157ce508f432ef2c0110082ebaf1",
+          "action": "reference"
+        },
+        {
+          "path": "rdagent/components/workflow/rd_loop.py",
+          "git_blob_sha": "f93c51f95bf24737a79a414c4e5436e4bef2a91f",
+          "action": "reference"
+        },
+        {
+          "path": "rdagent/core/proposal.py",
+          "git_blob_sha": "39cd0523c8075347171863b1f11cba669034c170",
+          "action": "reference"
+        },
+        {
+          "path": "rdagent/scenarios/qlib/proposal/bandit.py",
+          "git_blob_sha": "f5584974fcde2f449e1039c6bc01253bfcc0e110",
+          "action": "reference"
+        },
+        {
+          "path": "rdagent/scenarios/qlib/proposal/quant_proposal.py",
+          "git_blob_sha": "b61ce4c0ee74a61154d5a08797aa16412801b2fe",
+          "action": "reference"
+        },
+        {
+          "path": "rdagent/scenarios/qlib/developer/factor_runner.py",
+          "git_blob_sha": "c6b58d35ba7afa116f1d98db797a05977f9e388b",
+          "action": "reference"
+        },
+        {
+          "path": "rdagent/scenarios/qlib/experiment/factor_experiment.py",
+          "git_blob_sha": "3fecf60ef23de457ea3ee7b03beadf407b22f95b",
+          "action": "reference"
+        },
+        {
+          "path": "rdagent/scenarios/qlib/experiment/factor_template/conf_combined_factors.yaml",
+          "git_blob_sha": "df5356946372af2244e26d71f2257ad7b36f208d",
+          "action": "reference"
+        },
+        {
+          "path": "rdagent/components/coder/factor_coder/factor.py",
+          "git_blob_sha": "398e966e225dacecb4dcff97b3706d28edda5323",
+          "action": "reference"
+        },
+        {
+          "path": "rdagent/oai/llm_utils.py",
+          "git_blob_sha": "ccbe73e12268045abb380387f1fa9df50ad5f23d",
+          "action": "reference"
+        }
+      ]
+    },
+    {
+      "key": "agentquant",
+      "repository": "OnePunchMonk/AgentQuant",
+      "git_url": "https://github.com/OnePunchMonk/AgentQuant.git",
+      "commit": "11eb7bdde027061e06fd083882059b317f5d37f7",
+      "upstream_version": "0.3.3",
+      "license": "MIT",
+      "reuse_mode": "SELECTIVE_VENDOR",
+      "files": [
+        {
+          "path": "LICENSE",
+          "git_blob_sha": "4587291dc10460f0a06922414ac47a71aa473726",
+          "action": "license",
+          "destination": "third_party/licenses/agentquant/LICENSE"
+        },
+        {
+          "path": "pyproject.toml",
+          "git_blob_sha": "9afd334ee18d503a1e12313e4472eb99a9937a1b",
+          "action": "reference"
+        },
+        {
+          "path": "src/agent/attempt_history.py",
+          "git_blob_sha": "57d7e43f8235f0c217220e87b5a16fc8ff08a1f5",
+          "action": "copy_with_wrapper",
+          "destination": "poc/_vendor/agentquant/attempt_history.py"
+        },
+        {
+          "path": "src/gate/dsr.py",
+          "git_blob_sha": "ebb7637952eb14ce3f532ea304d495058e563780",
+          "action": "copy_with_wrapper",
+          "destination": "poc/_vendor/agentquant/dsr.py"
+        },
+        {
+          "path": "src/gate/bootstrap.py",
+          "git_blob_sha": "f8431d472a7454da803595fd91c5b2b76ea885c7",
+          "action": "optional_copy_with_wrapper",
+          "destination": "poc/_vendor/agentquant/bootstrap.py"
+        },
+        {
+          "path": "src/gate/gate.py",
+          "git_blob_sha": "17d14fd7d3813c90505f8c42dc6d881d0eb52c7a",
+          "action": "reference"
+        },
+        {
+          "path": "src/gate/ledger.py",
+          "git_blob_sha": "4e4b5ec2961cfc4b9d6d0d7ab8a0e9a8c84eda2a",
+          "action": "reference"
+        },
+        {
+          "path": "src/gate/__init__.py",
+          "git_blob_sha": "8d72cc311c75b846d0c937be594570215d90907e",
+          "action": "reference"
+        },
+        {
+          "path": "src/gate/prospective.py",
+          "git_blob_sha": "908eb716e4367334f0bcea3756b5c7c22a05ee75",
+          "action": "reference"
+        },
+        {
+          "path": "src/agent/selection.py",
+          "git_blob_sha": "d4a6138550e3d4d245ab2d156e775f29360a6fc3",
+          "action": "reference"
+        },
+        {
+          "path": "src/agent/episode_splits.py",
+          "git_blob_sha": "c80f3898bff1ac7cdeef0dbe7408f4dce29d3217",
+          "action": "reference"
+        },
+        {
+          "path": "src/memory/models.py",
+          "git_blob_sha": "8df1fe467c11942fbdae525c12f167323a7f2240",
+          "action": "reference"
+        },
+        {
+          "path": "src/backtest/pit_view.py",
+          "git_blob_sha": "8162461f34cb1a0734f3f006a5fa66105757fcb9",
+          "action": "reference"
+        },
+        {
+          "path": "tests/test_gate.py",
+          "git_blob_sha": "ca3cd3b2776c405cd3ac7e39f3e2e55f428edfb5",
+          "action": "reference"
+        }
+      ]
+    },
+    {
+      "key": "factorminer",
+      "repository": "minihellboy/factorminer",
+      "git_url": "https://github.com/minihellboy/factorminer.git",
+      "commit": "d0be2b5c129fe04fcc5432449d7a451c42aafe25",
+      "upstream_version": "0.1.0",
+      "license": "MIT",
+      "reuse_mode": "SELECTIVE_VENDOR_AND_OPTIONAL_ISOLATED_WORKER",
+      "files": [
+        {
+          "path": "LICENSE",
+          "git_blob_sha": "9fd90c23c4c7303ce4965e916c9cb2f002ed2671",
+          "action": "license",
+          "destination": "third_party/licenses/factorminer/LICENSE"
+        },
+        {
+          "path": "pyproject.toml",
+          "git_blob_sha": "38a23db7a789a677cbff78ba2970e3e949eddd10",
+          "action": "reference"
+        },
+        {
+          "path": "factorminer/memory/memory_store.py",
+          "git_blob_sha": "6de80cc62c69800484a5068025cc68682248d9fd",
+          "action": "copy_with_wrapper",
+          "destination": "poc/_vendor/factorminer/memory_store.py"
+        },
+        {
+          "path": "factorminer/__init__.py",
+          "git_blob_sha": "d79e5c5c8a1a56b0dae1f8a1e5a89d857689ca85",
+          "action": "optional_copy_isolated",
+          "destination": "third_party/factorminer_worker/upstream/factorminer/__init__.py"
+        },
+        {
+          "path": "factorminer/_lazy_exports.py",
+          "git_blob_sha": "0b44d8f5635fe87849067fa12cba95281ce01262",
+          "action": "optional_copy_isolated",
+          "destination": "third_party/factorminer_worker/upstream/factorminer/_lazy_exports.py"
+        },
+        {
+          "path": "factorminer/core/__init__.py",
+          "git_blob_sha": "74c2e60a5fb94e9890d3c4e6e75bcc30b11c2dc1",
+          "action": "optional_copy_isolated",
+          "destination": "third_party/factorminer_worker/upstream/factorminer/core/__init__.py"
+        },
+        {
+          "path": "factorminer/core/types.py",
+          "git_blob_sha": "6a2100bb7a2e082763fd6b7a390ddb64954669c8",
+          "action": "optional_copy_isolated",
+          "destination": "third_party/factorminer_worker/upstream/factorminer/core/types.py"
+        },
+        {
+          "path": "factorminer/core/expression_tree.py",
+          "git_blob_sha": "be572eb5f601af20a947e6ef53547e022892e5ff",
+          "action": "optional_copy_isolated",
+          "destination": "third_party/factorminer_worker/upstream/factorminer/core/expression_tree.py"
+        },
+        {
+          "path": "factorminer/core/parser.py",
+          "git_blob_sha": "fa91cf41842ba71272ad3982542b76e5274056b3",
+          "action": "optional_copy_isolated",
+          "destination": "third_party/factorminer_worker/upstream/factorminer/core/parser.py"
+        },
+        {
+          "path": "factorminer/core/canonicalizer.py",
+          "git_blob_sha": "8c031855d536fa275736f4009240b6729edf3e28",
+          "action": "optional_copy_isolated",
+          "destination": "third_party/factorminer_worker/upstream/factorminer/core/canonicalizer.py"
+        },
+        {
+          "path": "factorminer/evaluation/correlation.py",
+          "git_blob_sha": "e90174eb7612aafafed7944e836929db18e7e3a7",
+          "action": "optional_copy_isolated",
+          "destination": "third_party/factorminer_worker/upstream/factorminer/evaluation/correlation.py"
+        },
+        {
+          "path": "factorminer/architecture/skill_memory.py",
+          "git_blob_sha": "da98bcc0888225047105e0d178088cae625be299",
+          "action": "reference"
+        },
+        {
+          "path": "factorminer/architecture/memory_policy.py",
+          "git_blob_sha": "909f0f4b0d6b5dc8d3f3e3bb2f4e2f9c5afc45b6",
+          "action": "reference"
+        },
+        {
+          "path": "factorminer/core/ralph_loop.py",
+          "git_blob_sha": "77a4198af95500e26b2a68497618b467f6ddb9c9",
+          "action": "reference"
+        },
+        {
+          "path": "factorminer/agent/factor_generator.py",
+          "git_blob_sha": "f44b4a3bd71c13994209989820536e06c0856d14",
+          "action": "reference"
+        },
+        {
+          "path": "factorminer/agent/output_parser.py",
+          "git_blob_sha": "e9092a9154e48b3cb677a5b10c15ca35c9b6cfde",
+          "action": "reference"
+        },
+        {
+          "path": "factorminer/memory/formation.py",
+          "git_blob_sha": "af5ce2a071dbf495c4bba393e37c281394e69fc3",
+          "action": "reference"
+        },
+        {
+          "path": "factorminer/memory/evolution.py",
+          "git_blob_sha": "7fa8c72e2033d311932fa8902e4702210c7b5d1c",
+          "action": "reference"
+        }
+      ]
+    }
+  ]
+}

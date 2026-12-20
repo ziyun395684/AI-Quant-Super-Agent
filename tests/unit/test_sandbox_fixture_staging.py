@@ -141,5 +141,5 @@ def test_file_growth_is_caught_by_actual_bounded_read(tmp_path, monkeypatch):
 
     monkeypatch.setattr(staging.os, "fstat", append_after_initial_stat)
     with pytest.raises(ArtifactRejected, match="read exceeded byte budget"):
-        staging._read_slot(tmp_path, path.name, 8)
+        staging.read_staged_file(path, 8)
     assert path.stat().st_size == 130

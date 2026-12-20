@@ -133,8 +133,8 @@ class SyntheticAssetRegistry:
                       now: datetime) -> AssetSnapshot:
         _id(asset_id); _id(review_id); now = _utc(now)
         review = self._reviews.get(review_id)
-        if review.decision is not ReviewDecision.PASS:
-            raise AssetRejected("only a passing synthetic review can mark an asset reviewed")
+        if review.decision is not ReviewDecision.PASS or self._reviews.has_veto(review):
+            raise AssetRejected("only a passing synthetic review without a veto can mark an asset reviewed")
         review_manifest = review.manifest()
         review_digest = sha256(review_manifest).hexdigest()
         with closing(self._connect()) as conn:

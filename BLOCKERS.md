@@ -1,5 +1,11 @@
 # 阻塞及风险台账
 
+**B13 — RESOLVED（2026-12-20，R2-09 独立盲测安全域实机通过；仅限定合成 worker 容器，正式盲测/G6 仍 NOT_RUN）**：P2-06.2 / G6。恢复条件已满足并完成实机：空闲物理内存 3,957,844 KiB（PowerShell 22:09）/ 3,790,412 KiB（探针 pwsh），高于 2,097,152 KiB 门槛；`docker context show` = desktop-linux，client/server 29.6.2（Docker Desktop 4.85.0）。运行 `PYTHONUTF8=1 C:\Users\hbq\.conda\envs\p311\python.exe scripts/r209_blind_domain_probe.py` → exit 0、PASS（[evidence](artifacts/r209-blind-domain/run-93d4gti7/evidence.json)）。固定镜像 `aqs-poc-blind-worker:r209` = sha256:a43152ed362ebab06cd57c8baf665b11c430a28b9b22b53c6ba78ebf9d8ad3e1。实机证据：worker 容器仅挂 `/aqs-input`、`/aqs-output`、`/aqs-blind`（盲库只读）、network none、只读根文件系统、128MiB/0.5CPU/32PID、cap-drop ALL/no-new-privileges，exit 0 无 OOM 无日志；同镜像 research 探针六项隔离全真（盲目录/盲库/输入/输出/Docker socket 不可见、网络不可达）；**容器内失败仅类别**负面测试（篡改冻结 code）得 NOT_EVALUATED/DATA_REJECTED 且无原始行情/窗口/符号/失败细节泄漏；原子拒重复（换 lineage/protocol/盲集 ID 后二次预留被拒），台账仅一条 COMPLETED 尝试。过程修复两项真实 Docker 问题：Docker 29.6.2 对可写挂载省略 `ReadOnly=false` 导致校验误报（已按字段存在性归一化，不改变只读安全语义）；校验失败前容器未登记清理导致泄漏（已改为创建后立即登记，已清理该一次性容器并确认无 r209 泄漏）。8 项单测重跑 1.90s exit 0（[JUnit](artifacts/phase2-r209-unit.xml)），Ruff check 通过，OpenSpec m08 strict valid。镜像固定 digest 本地已存在、离线构建未联网；未触碰其他项目容器/卷，未停止服务、未删除卷、未用 broad prune。限定范围：这是固定合成 worker 的 LAB 实机隔离，不是正式盲测、不是受保护独立部署、不等于 G6/AT05 通过；正式身份、可信谱系、审计否决不可绕过与生产隔离留二期 M17-V（M08 2.1/2.2）。B13 仅就 R2-09 切片实机阻塞解除，不扩大到其他阻塞。
+
+**B12 — BLOCKED_EXTERNAL（2026-12-18，R2-04 真实期货路径）**：P2-05.2 / BT-001/002/003/004/005/006/012。合成两合约及独立会计对照通过（[JUnit](artifacts/phase2-r204-accept.xml)），但未获得可核验且获授权的到期合约链、对应结算行情/日历、历史乘数/最小价位/保证金/手续费及交易限制。主连仅探索，真实合约入口不开放。M05/M07 得到完整授权及历史规则核验后补验真实合约及双路径，最迟 M17-V；不阻塞 R2-05F 的独立合成评价及股票路径。关联 M07 OpenSpec 3.21。
+
+**B11 — OPEN（2026-12-17，仓库全量安全扫描）**：[R1-09 全量报告](artifacts/phase2-r109-full.xml) 的 `test_offline_security_scan_passes` 在既有 HEAD `2d4f2a0` 的测试文件内容与历史中命中凭证模式。尚未逐项确认来源/性质，不标误报、不放宽扫描、不改历史；它不改变 LAB 双轮的离线机制证据，但阻塞仓库全量全绿及正式安全验收。M02/M16 安全/发布负责人核准测试夹具或凭证处置后复验，最迟 M17-V；本轮未打印凭证值。
+
 > 一期/二期范围（2026-12-14 用户决定）：一期为个人使用，目标是可开发、可进行量化研究并支持多 Agent 交流协作；企业级治理与正式验收项统一延后到二期，不再作为一期阻塞理由。二期范围包括：B02 正式供应链/许可、B05 正式数据授权与再分发、B07 受保护身份、B10 证据工件边界审核、M10 任务 2.1/2.2 正式补验、M16 正式发布/灾备、M17-V 正式总验收及下表中所有“正式 NOT_RUN/PARTIAL”补验项。一期仅保留阻止个人使用与多 Agent 协作开发的技术/环境阻塞。
 
 | ID | 状态 | 事项 | 处理 |

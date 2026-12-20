@@ -10,6 +10,22 @@
 
 ## 3. 合成 G-A 后续切片
 
+- [x] 3.25 R2-05F / P2-05.3/05.4：独立单合约冻结策略族、训练选参、内层滚动、双倍成本及全额保证金压力、单次 OOS、M06 逐次登记及中断留痕；八维评价、负收益/回撤/交易次数硬线、保证金失败与样本不足拒资格。106 项相关回归、最终 11 项定向通过，[证据](../../../DEVELOPMENT_PROGRESS.md)。
+- [ ] 3.26 R2-05F 完整统计/业务补验（BT-007～011、AUD-007、RES-011/012/013、AUT-006/010）：真实合约 B12、完整外层独立滚动、多独立策略/OOS 试验族、有效样本及 DSR/PBO/配对多重检验、保护域任务栅栏/终态恢复与失败归档待 M05/M06/M07/M10；真实授权、统计及下游就绪补验，最迟 M17-V。当前单族 LAB 不授资格。
+
+- [x] 3.22 R2-05S / P2-05.3/05.4：登记策略长窗、冻结评价阈值与预算、训练两类诊断、单次 OOS 前推账本/八维评价、收益回撤硬线、描述性重采样与 DSR 样本不足拒绝；归档重核，113 项相关测试通过。O-02 native 数学核通过中心/门槛与非有限反例，见 [记录](../../../DEVELOPMENT_PROGRESS.md)。
+- [x] 3.23 R2-05S 本地滚动诊断：训练域内四日拟合、一日 purge、三日验证，两参数候选按拟合收益选参，逐折执行；每次运行通过安全栅栏和同一租约独立 M06 登记，STOP 保留未完成记录且不发布；归档复算选择并核对子协议。114 项回归及非默认选择/STOP 定向 2 项通过。
+- [ ] 3.24 P2-05.3/05.4 完整统计补验：全训练窗选定的策略族内滚动诊断不等于独立外层滚动研究；多个独立 OOS 策略试验族、完整有效样本和适用 DSR/PBO/多重检验、失败及取消终态恢复仍待 M06/M07/M10 核验，最迟 M17-V；单次 OOS 不足以计算统计资格，保持 NOT_EVALUATED。
+
+- [x] 3.20 V3.2 R2-04 / P2-05.2（BT-001/002/003/004/005/006/012）合成期货合约规格、长短仓、次日换月、乘数、滑点/费用、保证金、逐日结算及双会计路径；手算四日全账本与两路径一致，缺参数/缺价/日期/交易限制/资金不足拒绝，主连明确探索性。90 项相关测试通过，[证据](../../../DEVELOPMENT_PROGRESS.md)。
+- [ ] 3.21 R2-04 真实路径 BLOCKED_EXTERNAL：缺授权到期合约链、交易日历、可核验历史合约乘数/最小价位/保证金/手续费及结算/交易限制，真实合约不能运行。M05/M07 取得授权且时点与规则核验后接入并对照，最迟 M17-V；见 B12。此项不阻塞 LAB R2-05F。
+
+- [x] 3.19 V3.2 R2-03 / P2-05.1（BT-003/005/013）协议、回测、归档绑定探索性与市场执行未评估标记；篡改升级拒绝，历史回测复算兼容。见[检查点](../../../DEVELOPMENT_PROGRESS.md)。
+
+- [x] 3.18 V3.2 R2-03 / P2-05.1（BT-003/004/013）宿主冻结固定卖出附加费、按实际方向成交记账、恢复防改、归档重算；[检查点](../../../DEVELOPMENT_PROGRESS.md)。真实税费及交易制度未验。
+
+- [x] 3.17 V3.2 R2-03 / P2-05.1（BT-003/004/005/013）成交量门槛：冻结宿主政策、在实际下一收盘限买卖、逐行证据和归档验证；[检查点](../../../DEVELOPMENT_PROGRESS.md)。本项不是 R2-03 整体验收，不证明真实流动性或容量。
+
 - [x] 3.1 Independent batch arithmetic versus sequential fixed close fixture, exact full-result reconciliation and mismatch rejection. CI 49092016845 PASS; formal dual engine remains open.
 
 - [x] 3.2 Require exact dual-path reconciliation in registered experiment execution; version evaluation reference, persist successful reconciliation marker and distinct mismatch failure reason. CI 49092399087 PASS.

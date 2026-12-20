@@ -12,7 +12,7 @@ from __future__ import annotations
 import ast
 import re
 import sqlite3
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -320,8 +320,15 @@ class LocalStrategyRegistry:
         return _version_record(row)
 
     def list_versions(self, strategy_id: str) -> tuple[StrategyVersion, ...]:
+        return self._list_versions(strategy_id)
+
+    def _list_versions(
+        self,
+        strategy_id: str,
+        connection: sqlite3.Connection | None = None,
+    ) -> tuple[StrategyVersion, ...]:
         strategy = _code_label(strategy_id, "strategy id")
-        with closing(self._connect()) as conn:
+        with closing(self._connect()) if connection is None else nullcontext(connection) as conn:
             rows = conn.execute(
                 f"SELECT {_VERSION_COLUMNS} FROM local_strategy_versions "
                 "WHERE strategy_id = ? ORDER BY version",
@@ -359,8 +366,15 @@ class LocalStrategyRegistry:
             ).fetchall()
         return tuple(_iteration_record(row) for row in rows)
 
-    def _insert_version(self, record: StrategyVersion) -> None:
-        with closing(self._connect()) as conn, conn:
+    def _insert_version(
+        self,
+        record: StrategyVersion,
+        connection: sqlite3.Connection | None = None,
+    ) -> None:
+        with (
+            closing(self._connect()) if connection is None else nullcontext(connection) as conn,
+            conn if connection is None else nullcontext(),
+        ):
             conn.execute(
                 "INSERT INTO local_strategy_versions "
                 "(strategy_id, version, code, code_digest, parent_version, message, created_at) "
@@ -419,13 +433,27 @@ def register_strategy_version(
     parent_version: int | None = None,
     message: str = "",
     created_at: datetime | None = None,
+    connection: sqlite3.Connection | None = None,
 ) -> tuple[StrategyVersion, bool]:
     """Register the next immutable code version of a strategy (linear lineage)."""
+    if connection is not None:
+        main = connection.execute(
+            "SELECT file FROM pragma_database_list WHERE name='main'"
+        ).fetchone()
+        if (
+            not connection.in_transaction
+            or not main
+            or not main[0]
+            or not registry._path.samefile(main[0])
+        ):
+            raise StrategyRegistryRejected(
+                "strategy registration requires the active registry transaction"
+            )
     strategy = _code_label(strategy_id, "strategy id")
     normalized, digest = validate_strategy_code(code, require_interfaces=True)
     cleaned_message = _clean_text(message, "message", max_length=500, allow_empty=True)
     moment = _timestamp(created_at)
-    versions = registry.list_versions(strategy)
+    versions = registry._list_versions(strategy, connection)
     latest = versions[-1] if versions else None
     if latest is not None and latest.code_digest == digest:
         if latest.message == cleaned_message:
@@ -449,7 +477,7 @@ def register_strategy_version(
         message=cleaned_message,
         created_at=moment,
     )
-    registry._insert_version(record)
+    registry._insert_version(record, connection)
     return record, True
 
 

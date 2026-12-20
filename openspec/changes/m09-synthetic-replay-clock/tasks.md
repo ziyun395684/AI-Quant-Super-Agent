@@ -59,3 +59,13 @@ un_local_replay 新增可选 max_drawdown_pct（正 Decimal 比例）；每日�
 ## 9. 模拟盘自动评价报告（2026-12-15，一期）
 
 - [x] 9.1 模拟盘自动评价报告（SIM-011 本地合成切片，2026-12-15）：新增 `poc/replay/local_replay_evaluation.py`，从本地回放账本自动汇总账户/成交/费用/已实现与未实现盈亏/净盈亏/权益/对账残差（空仓用 flat-account，持仓用 CSV 最后收盘价 closing-marks），复用 TBD-006 非最终门槛给出 SATISFIED/NOT_SATISFIED/UNEVALUATED 结论，输出确定性证据摘要与 Markdown 报告；`scripts/run_local_research.py` 新增 `--replay-evaluation`/`--replay-max-drawdown-pct`，`scripts/run_local_runbook.py` 研究链同步带上；`tests/unit/test_local_replay_evaluation.py` 15 项通过。仅本地合成账本评价，不是正式 SIM-011 验收或真实账户对账。
+
+## 10. V3.2 R2-08S 同股票策略历史回放
+
+- [x] 10.1 P2-06.3 / AT06：受信宿主读取完成任务、冻结版本与非盲 OOS，按合成逐日可用时间执行相同策略、独立现金/持仓/费用会计，与原回测逐行一致。验证两种特征、流动性边界、实际卖出、损坏快照、错任务、重读幂等与结果损坏拒绝。完成结果独立库原子登记，`artifacts/phase2-r208s-final.xml` 85 passed。不是正式 G7-A。
+- [ ] 10.2 PARTIAL：M09/M07/M02/M08，真实授权历史及逐时点版本计划、独立运行时/账户/游标和 STOP 原子接线、逐笔恢复及正式 G7-A 未验证。仅合成同收盘可用字段从窗口冻结清单逐日交付；不修改原 PIT 门，不读盲数。B05、受保护运行时及 R2-09 就绪后补验，最迟 M17-V。
+
+## 11. V3.2 R2-08F 同期货策略历史回放
+
+- [x] 11.1 P2-06.3 / AT06：受信宿主 `poc/replay/lab_futures_replay.py` 核验冻结合约及代码/政策摘要，按训练登记选参，读取原非盲 OOS 每日快照与成交限制，重跑原事件会计，逐行对照原双引擎结果及指标；含多空、保证金、费用、滑点。拒绝未完成/额外试验、损坏原账本/快照、对账差异；独立结果库原子登记、幂等重读。`artifacts/phase2-r208f-final.xml` 53 passed；G7-A NOT_RUN。
+- [ ] 11.2 PARTIAL：M09/M07/M02/M08，真实合约数据/规则 B12、多合约换月策略、持久逐日账户/时钟/STOP 栅栏及增量恢复、正式 G7-A 均未验证。真实授权规格和独立运行时、R2-09 就绪后补验，最迟 M17-V。当前仅单合约合成非盲、无真实订单。
