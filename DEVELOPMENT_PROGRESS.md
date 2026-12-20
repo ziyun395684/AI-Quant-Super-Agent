@@ -10,7 +10,8 @@
 - **首次推送后 CI 仍红（run `50650263087`，2 failed/1511 passed/7 skipped）**：依赖安装与 `pip check` 均通过、收集错误归零，但暴露两个本地未复现问题，逐项修复：(1) `credential_url DEVELOPMENT_PROGRESS.md [HEAD]` —— 本人在进度记录里写了测试负例 URL 字面量，被扫描器判真实凭证，改写为文字描述（不再含字面量）；该字面量已随 `f1a3e6f` 进入不可改写历史，用 commit 限定的 `HISTORY_FIXTURE_ALLOW` 条目（`(DEVELOPMENT_PROGRESS.md, credential_url, f1a3e6f)`）豁免历史命中，HEAD 已干净。(2) `test_rotated_history_credential_is_absent_from_head` `assert 128 == 0` —— CI `actions/checkout` 默认 fetch-depth=1 缺 `d775b34` 历史提交；按 T02 卡"完整历史扫描、浅克隆不冒充全历史"要求，python-unit job 的 checkout 改 `fetch-depth: 0`，未改测试。
 - **二次推送 CI（run `50651474367`）**：从 2 failed 降到 1 failed / 1512 passed / 7 skipped。剩余 `test_rotated_history_credential_is_absent_from_head` `assert 128 == 0` —— `d775b34` 仅被本地 `archive/local-master` 引用、从未推送远端，GitHub 干净 clone 无法解析（远端只有 develop/main）。第三次修复：该测试先判断旧提交在当前 clone 是否可达，可达则验证轮换前证据（本地完整历史），不可达则跳过该证据断言，但**始终断言 HEAD 不含已轮换凭证**（核心安全不变量不降低）。以 `--single-branch --branch develop` 模拟 GitHub 独占 clone（`d775b34` 不可达）验证：安全扫描 3 项 + T02 定向 3 项 = 6 passed。
 - **本地验证汇总**：完整历史 clone（239 commits，`d775b34` 可达）与 GitHub 独占 clone（`d775b34` 不可达）两种环境均 6 passed；本地扫描器 PASS（tracked=751/history=239），Ruff 通过，V3.3 检查器 `--receipts` 通过。修复后全量单测 1520 passed/0 failed（[JUnit](artifacts/v33/T02/unit-full-final.xml)）。
-- 证据目录 `artifacts/v33/T02/`（JUnit、basetemp、完整历史 clone 模拟）。独立 venv 置于项目外，未进入 Git、未改共享 p311、未调用真实模型/付费/实盘。用户在授权范围内提交并推送 develop（未合并 main、未强推）。
+- **最终 CI（三次推送 `83590fb`，run `50651867703`）全绿**：conclusion=success；Python 3.11 unit tests 1513 passed / 0 failed / 7 skipped（skipif 为本地数据文件缺，预期），Frontend typecheck and production build success；依赖安装与 `pip check` 通过。B14 完全闭合。提交链：`f1a3e6f`（依赖统一+首次修复）→ `70aa363`（完整历史 checkout+扫描器历史豁免）→ `83590fb`（旋转凭证测试兼容干净 clone）。远端 develop = `83590fb` = 本地，ahead/behind=0；未合并 main、未强推。
+- 证据目录 `artifacts/v33/T02/`（JUnit、basetemp、完整历史/GitHub 独占 clone 模拟）。独立 venv 置于项目外，未进入 Git、未改共享 p311、未调用真实模型/付费/实盘。
 
 ## 2026-12-20 — 研发前专项整理（文档治理；无业务开发增量）
 
