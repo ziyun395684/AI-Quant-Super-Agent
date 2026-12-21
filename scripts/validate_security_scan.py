@@ -20,17 +20,21 @@ PATTERNS = {
     "openai_key": r"\bsk-[A-Za-z0-9_-]{20,}\b",
     "slack_token": r"\bxox[baprs]-[A-Za-z0-9-]{10,}",
     "google_api_key": r"\bAIza[0-9A-Za-z_-]{35}\b",
-    "credential_url": r"\b(?:mysql|postgres(?:ql)?|mongodb|redis|amqp|https?)://[^/\s:@]+:[^/\s@]+@",
+    "credential_url": (
+        r"\b(?:mysql|postgres(?:ql)?|mongodb|redis|amqp|https?)://[^/\s:@]+:(?P<value>[^/\s@]+)@"
+    ),
     "assigned_password": (
         r"(?i)\b(?:password|passwd|pwd|secret|api_key|apikey|access_token|auth_token|"
-        r"client_secret)\b\s*[:=]\s*['\"][^'\"\s]{4,}['\"]"
+        r"client_secret)\b\s*[:=]\s*['\"](?P<value>[^'\"\s]{4,})['\"]"
     ),
     "assigned_password_env": (
         r"(?i)\b(?:MYSQL_ROOT_PASSWORD|MYSQL_PASSWORD|MYSQL_APP_PASSWORD|REDIS_PASSWORD|"
-        r"DB_PASSWORD|TEST_PASSWORD)\b[ \t]*[:=][ \t]*['\"]?[^\s'\"$#]{4,}"
+        r"DB_PASSWORD|TEST_PASSWORD)\b[ \t]*[:=][ \t]*['\"]?(?P<value>[^\s'\"$#]{4,})"
     ),
-    "bearer_literal": r"(?i)Authorization\s*[:=]\s*['\"]Bearer\s+[A-Za-z0-9._-]{20,}",
-    "high_entropy_secret": r"(?i)(?:token|secret|password)\s*=\s*['\"][A-Za-z0-9+/=_-]{32,}['\"]",
+    "bearer_literal": (r"(?i)Authorization\s*[:=]\s*['\"]Bearer\s+(?P<value>[A-Za-z0-9._-]{20,})"),
+    "high_entropy_secret": (
+        r"(?i)(?:token|secret|password)\s*=\s*['\"](?P<value>[A-Za-z0-9+/=_-]{32,})['\"]"
+    ),
 }
 COMPILED = {k: re.compile(v) for k, v in PATTERNS.items()}
 PLACEHOLDER = re.compile(
@@ -86,6 +90,11 @@ def git(*args: str) -> subprocess.CompletedProcess:
 
 
 def classify(match_text: str) -> str:
+    # Only the credential value can be a placeholder, never its key or URL username.
+    for rx in COMPILED.values():
+        if "value" in rx.groupindex and (match := rx.fullmatch(match_text)):
+            match_text = match["value"]
+            break
     return "placeholder" if PLACEHOLDER.search(match_text) else "literal"
 
 

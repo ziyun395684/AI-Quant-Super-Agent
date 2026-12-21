@@ -1,3 +1,7 @@
+## 2026-12-21 — T06 专项复核（a7f2e88，PASS）
+
+- 凭证占位符仅判断捕获的值，不再因 TEST_PASSWORD 字段名或 URL 用户名中的 test 误豁免。真实临时 Git 仓库红测 3 failed/1 passed；修复后扫描/配置回归 52 passed（57.68s），完整历史扫描 exit 0，250 commits、762 跟踪文件，13 个既有历史处置、7 项既有警告。[证据与命令](artifacts/v33/REVIEW-a7f2e88/T06/result.json)。原始历史及收据不变。T08 暂停，单独本地提交，不推送。
+
 ## 2026-12-21 — V3.3 T07 版本化 Mission 规格与运行入口（DEV PASS）
 
 - 基线 `e960371`。新增 `poc/research/mission_spec.py` 严格不可变规格、`poc/research/mission_service.py` 复用 LAB 任务与独立控制；新 CLI 由可信宿主注册表（本地 `AQS_V33_LAB_HOST`，`AQS.LocalFixtureHost.v1`）提供数据、控制账本、日历与策略引用，Mission JSON 不接受任意路径、标的、日期、命令或凭证。默认样例仅元数据干跑；预置宿主的干跑以 SQLite 只读连接读取消费窗口，库字节不变。

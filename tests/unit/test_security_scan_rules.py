@@ -25,6 +25,56 @@ def test_placeholder_matches_are_not_literal_secrets():
     assert scan.classify("password=" + "'" + "a" * 40 + "'") == "literal"
 
 
+@pytest.mark.parametrize(
+    "prefix,suffix,rule",
+    [
+        ("TEST_PASSWORD=", "", "assigned_password_env"),
+        ("TEST_PASSWORD: '", "'", "assigned_password_env"),
+        ("https://test:", "@host.invalid", "credential_url"),
+        ("https://u:", "@example.invalid", "credential_url"),
+    ],
+)
+def test_review_placeholder_scope(tmp_path, monkeypatch, capsys, prefix, suffix, rule):
+    scan = _scan_module()
+    monkeypatch.setattr(scan, "ROOT", tmp_path)
+    monkeypatch.setattr(scan, "config_checks", lambda: ([], []))
+
+    def git(*args):
+        return subprocess.run(["git", *args], cwd=tmp_path, capture_output=True, check=True)
+
+    git("init", "-q")
+    git("config", "user.name", "Fixture")
+    git("config", "user.email", "fixture@example.invalid")
+    target = tmp_path / "synthetic.txt"
+    value = "Z" * 24
+    target.write_text(prefix + "change-me" + suffix + "\n", encoding="utf-8")
+    git("add", "--", target.name)
+    git("commit", "-qm", "placeholder")
+    assert not scan.scan_tracked()[1]
+    assert not scan.scan_history()[1]
+    assert scan.main() == 0
+    capsys.readouterr()
+
+    target.write_text(prefix + value + suffix + "\n", encoding="utf-8")
+    git("add", "--", target.name)
+    git("commit", "-qm", "synthetic negative")
+    assert scan.main() == 1
+    output = capsys.readouterr().out
+    assert value not in output
+    assert f"tracked file: {rule} {target.name}" in output
+    assert f"history: {rule} {target.name}" in output
+
+    target.write_text("clean\n", encoding="utf-8")
+    git("add", "--", target.name)
+    git("commit", "-qm", "remove synthetic negative")
+    assert not scan.scan_tracked()[1]
+    assert scan.main() == 1
+    output = capsys.readouterr().out
+    assert value not in output
+    assert "tracked file:" not in output
+    assert f"history: {rule} {target.name}" in output
+
+
 def test_rotated_history_credential_is_absent_from_head():
     allowed = _scan_module().ROTATED_HISTORY_ALLOW
     path, name, sha = next(iter(allowed))
