@@ -11,7 +11,7 @@ from typing import Literal
 from uuid import uuid4
 
 from sqlalchemy import Column, DateTime, MetaData, String, Table, insert, select, update
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import Connection, Engine
 
 from poc.security.authz import Action, ServerAuthorizer
 
@@ -123,9 +123,16 @@ class BoundApprovalLedger:
 
     def get(self, approval_id: str) -> ApprovalSnapshot:
         with self.engine.connect() as conn:
-            row = conn.execute(
-                select(approval_records).where(approval_records.c.approval_id == approval_id)
-            ).first()
+            return self._get(conn, approval_id)
+
+    def get_in_transaction(self, conn: Connection, approval_id: str) -> ApprovalSnapshot:
+        if conn.engine is not self.engine or not conn.in_transaction():
+            raise ApprovalError("approval read requires a transaction on its authority")
+        return self._get(conn, approval_id, lock=True)
+
+    def _get(self, conn: Connection, approval_id: str, *, lock: bool = False) -> ApprovalSnapshot:
+        query = select(approval_records).where(approval_records.c.approval_id == approval_id)
+        row = conn.execute(query.with_for_update() if lock else query).first()
         if row is None:
             raise ApprovalNotFound("approval request not found")
         return self._snapshot(row)

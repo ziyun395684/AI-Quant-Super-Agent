@@ -3,8 +3,8 @@
 Each agent role (A00–A09) owns one model configuration: provider preset, base URL, model
 name, sampling limits and an optional encrypted API key reference. API keys live only in
 ``LocalModelSecretStore``; the SQLite database stores a secret reference plus a masked hint.
-Connectivity checks send one minimal OpenAI-compatible chat completion request and refuse
-redirects so a configured key cannot be forwarded to another host.
+Connectivity checks are closed until a gated real adapter is wired. Explicit injected
+fixture transports can exercise the OpenAI-compatible protocol without network access.
 """
 
 from __future__ import annotations
@@ -15,7 +15,6 @@ import re
 import sqlite3
 import time
 import urllib.error
-import urllib.request
 from collections.abc import Callable, Mapping
 from contextlib import closing
 from dataclasses import dataclass
@@ -142,6 +141,7 @@ class ConnectionTestResult:
     message: str
     model: str
     tested_at: str
+    model_source: str = "NONE"
 
     def to_payload(self) -> dict[str, Any]:
         return {
@@ -151,6 +151,7 @@ class ConnectionTestResult:
             "message": self.message,
             "model": self.model,
             "testedAt": self.tested_at,
+            "modelSource": self.model_source,
         }
 
 
@@ -220,23 +221,14 @@ def _validate_int(value: Any, name: str, *, minimum: int, maximum: int) -> int:
     return value
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
-        return None
+_EGRESS_CLOSED = "真实模型调用已关闭：必须通过 call_gate"
 
 
 def _http_post_json(
     url: str, payload: dict[str, Any], headers: dict[str, str], timeout: float
 ) -> tuple[int, bytes]:
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
-    request = urllib.request.Request(
-        url,
-        data=json.dumps(payload, separators=(",", ":")).encode("utf-8"),
-        headers=headers,
-        method="POST",
-    )
-    with opener.open(request, timeout=timeout) as response:
-        return int(response.status), response.read(_MAX_RESPONSE_BYTES)
+    """Former real HTTP boundary; only a future gated adapter may send."""
+    raise ModelConfigRejected(_EGRESS_CLOSED)
 
 
 def _sanitize(message: str, api_key: str | None) -> str:
@@ -687,6 +679,21 @@ class RoleModelConfigService:
         config = self.get_role(agent)
         if not config.configured:
             raise ModelConfigRejected("role model config is not set")
+        if transport is None or transport is _http_post_json:
+            self._record_audit(
+                agent.value,
+                normalized_actor,
+                {
+                    "ok": False,
+                    "statusCode": None,
+                    "latencyMs": 0,
+                    "reason": "call_gate_required",
+                    "modelSource": "NONE",
+                },
+            )
+            return ConnectionTestResult(
+                False, None, None, _EGRESS_CLOSED, config.model, self._now()
+            )
         ref = self._server_ref(agent.value)
         preset = PROVIDER_PRESETS[config.provider]
         key: str | None = None
@@ -715,7 +722,7 @@ class RoleModelConfigService:
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
         if key:
             headers["Authorization"] = f"Bearer {key}"
-        call = transport or _http_post_json
+        call = transport
         started = time.monotonic()
 
         def elapsed() -> int:
@@ -770,6 +777,9 @@ class RoleModelConfigService:
                 "statusCode": status_code,
                 "latencyMs": latency,
                 "model": config.model,
+                "modelSource": "TEST_TRANSPORT",
             },
         )
-        return ConnectionTestResult(ok, latency, status_code, message, config.model, tested_at)
+        return ConnectionTestResult(
+            ok, latency, status_code, message, config.model, tested_at, "TEST_TRANSPORT"
+        )

@@ -7,6 +7,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
+from sqlalchemy.engine import Connection
+
 from poc.budget.ledger import BudgetLedger, Reservation
 from poc.security.approval import ApprovalError, ApprovalSnapshot, BoundApprovalLedger
 from poc.security.control import SafetyControl
@@ -64,12 +66,21 @@ class PaidResearchGate:
         )
 
     def _approved(
-        self, approval_id: str | None, amount_cents: int, moment: datetime
+        self,
+        approval_id: str | None,
+        amount_cents: int,
+        moment: datetime,
+        *,
+        conn: Connection | None = None,
     ) -> ApprovalSnapshot:
         if not approval_id:
             raise PaidCallRejected("approval mode requires a bound human approval")
         try:
-            approval = self._approvals.get(approval_id)
+            approval = (
+                self._approvals.get_in_transaction(conn, approval_id)
+                if conn is not None
+                else self._approvals.get(approval_id)
+            )
         except ApprovalError as exc:
             raise PaidCallRejected("approval request not found") from exc
         if approval.approval_state != "APPROVED":
@@ -77,6 +88,8 @@ class PaidResearchGate:
         if approval.execution_state not in ("NOT_STARTED", "RUNNING"):
             raise PaidCallRejected("approval has already been executed")
         binding = json.loads(approval.binding_json)
+        if conn is None and binding["content"].startswith("model-call:"):
+            raise PaidCallRejected("model-call approvals require the unified call gate")
         if amount_cents > int(binding["budget_ceiling_minor"]):
             raise PaidCallRejected("approved budget ceiling is lower than the requested amount")
         expires_at = datetime.fromisoformat(binding["expires_at"])

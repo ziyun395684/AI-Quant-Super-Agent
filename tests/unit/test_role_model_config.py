@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import json
 import sqlite3
-import threading
 from contextlib import closing
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Self
+from urllib.parse import urlsplit
 
 import pytest
 from fastapi.testclient import TestClient
@@ -34,56 +33,26 @@ class _ModelServer:
     def __init__(self, responses: list[tuple[int, Any, dict[str, str]]]) -> None:
         self.responses = list(responses)
         self.requests: list[dict[str, Any]] = []
-        state = self
 
-        class Handler(BaseHTTPRequestHandler):
-            protocol_version = "HTTP/1.1"
+    def __call__(self, url, payload, headers, timeout):
+        self.requests.append(
+            {
+                "path": urlsplit(url).path,
+                "authorization": headers.get("Authorization"),
+                "content_type": headers.get("Content-Type"),
+                "body": payload,
+            }
+        )
+        status, body, _extra = self.responses.pop(0)
+        return status, body if isinstance(body, bytes) else json.dumps(body).encode("utf-8")
 
-            def do_POST(self) -> None:
-                length = int(self.headers.get("Content-Length", "0"))
-                body = self.rfile.read(length)
-                state.requests.append(
-                    {
-                        "path": self.path,
-                        "authorization": self.headers.get("Authorization"),
-                        "content_type": self.headers.get("Content-Type"),
-                        "body": json.loads(body),
-                    }
-                )
-                status, payload, extra = (
-                    state.responses.pop(0)
-                    if state.responses
-                    else (200, {"choices": [{"message": {"content": "pong"}}]}, {})
-                )
-                encoded = (
-                    payload if isinstance(payload, bytes) else json.dumps(payload).encode("utf-8")
-                )
-                self.send_response(status)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(encoded)))
-                for key, value in extra.items():
-                    self.send_header(key, value)
-                self.end_headers()
-                self.wfile.write(encoded)
-
-            def log_message(self, _format: str, *_args: object) -> None:
-                return
-
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
-
-    @property
-    def base_url(self) -> str:
-        return f"http://127.0.0.1:{self.server.server_port}/v1"
+    base_url = "http://127.0.0.1:11434/v1"
 
     def __enter__(self) -> Self:
-        self.thread.start()
         return self
 
     def __exit__(self, *_exc: object) -> None:
-        self.server.shutdown()
-        self.server.server_close()
-        self.thread.join(timeout=5)
+        pass
 
 
 def _audits(database: Path) -> list[tuple[str, str]]:
@@ -325,6 +294,44 @@ def test_unknown_agent_is_rejected(tmp_path):
         )
 
 
+@pytest.mark.parametrize(
+    "provider,base_url,key",
+    [
+        ("openai_compatible", "https://api.example.com/v1", SECRET),
+        ("ollama", "http://127.0.0.1:11434/v1", None),
+    ],
+)
+def test_v33_t08_default_connection_test_closed(tmp_path, monkeypatch, provider, base_url, key):
+    service, _database, _secrets = _service(tmp_path)
+    service.update_role(
+        "A02", provider=provider, base_url=base_url, model="fixture", enabled=True, api_key=key
+    )
+    calls = []
+
+    def forbidden(*args, **kwargs):
+        calls.append(args)
+        pytest.fail("legacy connection test attempted real transport")
+
+    monkeypatch.setattr("urllib.request.build_opener", forbidden)
+    monkeypatch.setattr(service.secrets, "get", forbidden)
+    result = service.test_connection("A02")
+    assert not result.ok
+    assert result.status_code is None
+    assert "call_gate" in result.message
+    assert not calls
+
+
+def test_v33_t08_old_raw_sender_closed(monkeypatch):
+    from poc.model_gateway.role_model_config import _http_post_json
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("legacy HTTP sender attempted real transport")
+
+    monkeypatch.setattr("urllib.request.build_opener", forbidden)
+    with pytest.raises(ModelConfigRejected, match="call_gate"):
+        _http_post_json("https://api.example.com/v1", {}, {}, 1.0)
+
+
 def test_connection_success_sends_minimal_request_and_audits(tmp_path):
     service, database, _secrets = _service(tmp_path)
     with _ModelServer([(200, {"choices": [{"message": {"content": "pong"}}]}, {})]) as server:
@@ -339,8 +346,9 @@ def test_connection_success_sends_minimal_request_and_audits(tmp_path):
             enabled=True,
             api_key=SECRET,
         )
-        result = service.test_connection("A02", actor="HUMAN-LOCAL")
+        result = service.test_connection("A02", actor="HUMAN-LOCAL", transport=server)
     assert result.ok is True
+    assert result.model_source == result.to_payload()["modelSource"] == "TEST_TRANSPORT"
     assert result.status_code == 200
     assert result.message == "pong"
     assert result.model == "mock-model"
@@ -374,7 +382,7 @@ def test_connection_http_error_is_sanitized(tmp_path):
             enabled=True,
             api_key=SECRET,
         )
-        result = service.test_connection("A02")
+        result = service.test_connection("A02", transport=server)
     assert result.ok is False
     assert result.status_code == 401
     assert "HTTP 401" in result.message
@@ -395,7 +403,7 @@ def test_connection_refuses_redirect_without_following(tmp_path):
             enabled=True,
             api_key=SECRET,
         )
-        result = service.test_connection("A02")
+        result = service.test_connection("A02", transport=server)
     assert result.ok is False
     assert result.status_code == 302
     assert "重定向" in result.message
@@ -413,14 +421,14 @@ def test_connection_invalid_response_shape_and_missing_key(tmp_path):
             enabled=True,
             api_key=SECRET,
         )
-        result = service.test_connection("A02")
+        result = service.test_connection("A02", transport=server)
     assert result.ok is False
     assert result.status_code == 200
     assert "choices" in result.message
 
     (secrets_dir / "role-model-A02.secret").unlink()
     assert service.get_role("A02").api_key_configured is False
-    missing = service.test_connection("A02")
+    missing = service.test_connection("A02", transport=server)
     assert missing.ok is False
     assert missing.status_code is None
     assert "密钥未配置" in missing.message
@@ -504,7 +512,10 @@ def test_api_lists_updates_masks_and_tests(tmp_path):
 
             tested = client.post(f"{CONFIG_PATH}/A02/test")
             assert tested.status_code == 200
-            assert tested.json()["ok"] is True
+            assert tested.json()["ok"] is False
+            assert tested.json()["modelSource"] == "NONE"
+            assert "call_gate" in tested.json()["message"]
+            assert server.requests == []
             assert SECRET not in tested.text
 
         bad = client.put(

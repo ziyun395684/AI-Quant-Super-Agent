@@ -146,6 +146,7 @@ def _build_app(
     bars: int = len(FUTURES_BARS),
     include_if: bool = False,
     include_tdx: bool = True,
+    default_router: bool = False,
 ):
     tmp_path.mkdir(parents=True, exist_ok=True)
     tdx = tmp_path / "tdx"
@@ -163,6 +164,8 @@ def _build_app(
     router, transport, service = _router(
         tmp_path, replies, configure=configure_model, status=status
     )
+    if default_router:
+        router = RoleModelRouter(service)
     tasks = tmp_path / "tasks.sqlite3"
     research = tmp_path / "research.sqlite3"
     out = tmp_path / "out"
@@ -759,6 +762,23 @@ def test_service_invalid_plan_posts_failure_card_without_task(tmp_path: Path):
     assert "A00 规划输出不合法" in card_message["card"]["result"]
     assert card_message["card"]["command_id"].startswith("PLAN-")
     assert _journal(env.tasks).list_tasks() == []
+
+
+def test_v33_t08_default_chat_route_does_not_dispatch(tmp_path: Path, monkeypatch):
+    env = _build_app(tmp_path, default_router=True)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("chat planning attempted real transport")
+
+    monkeypatch.setattr("urllib.request.build_opener", forbidden)
+    response = env.client.post("/api/chat/messages", json={"content": "研究一下螺纹钢"})
+    assert response.status_code == 200
+    messages = _messages(env.client)
+    assert [m["message_type"] for m in messages] == ["text", "control_card"]
+    assert "call_gate" in messages[1]["card"]["result"]
+    assert messages[1]["execution_status"] == "failed"
+    assert _journal(env.tasks).list_tasks() == []
+    assert env.transport.calls == []
 
 
 def test_service_unconfigured_model_and_transport_failure_do_not_create_tasks(tmp_path: Path):

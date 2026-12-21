@@ -101,6 +101,32 @@ def _messages() -> list[RoleMessage]:
     ]
 
 
+@pytest.mark.parametrize(
+    "provider,base_url,key",
+    [
+        ("openai_compatible", "https://api.example.com/v1", SECRET_A),
+        ("ollama", "http://127.0.0.1:11434/v1", None),
+    ],
+)
+def test_v33_t08_default_router_closed(tmp_path, monkeypatch, provider, base_url, key):
+    service = _service(tmp_path)
+    _configure(service, "A02", provider=provider, base_url=base_url, api_key=key)
+    calls = []
+
+    def forbidden(*args, **kwargs):
+        calls.append(args)
+        pytest.fail("legacy router attempted real transport")
+
+    monkeypatch.setattr("urllib.request.build_opener", forbidden)
+    monkeypatch.setattr(service.secrets, "get", forbidden)
+    router = RoleModelRouter(service)
+    with pytest.raises(RoleCallRejected, match="call_gate"):
+        router.invoke("A02", _messages())
+    with pytest.raises(RoleCallRejected, match="call_gate"):
+        router.preflight("A02")
+    assert not calls
+
+
 def test_invoke_routes_to_role_config_and_reports_metadata(tmp_path):
     service = _service(tmp_path)
     _configure(service, "A02", model="model-a", temperature=0.4, max_tokens=128)
@@ -122,6 +148,7 @@ def test_invoke_routes_to_role_config_and_reports_metadata(tmp_path):
     assert reply.output_tokens == 5
     assert reply.called_at == NOW.isoformat()
     assert reply.to_payload()["promptDigest"] == reply.prompt_digest
+    assert reply.model_source == reply.to_payload()["modelSource"] == "TEST_TRANSPORT"
     assert len(transport.calls) == 1
     call = transport.calls[0]
     assert call["url"] == "https://api.example.com/v1/chat/completions"

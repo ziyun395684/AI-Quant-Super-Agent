@@ -1,9 +1,9 @@
 """Role-routed model invocation using per-role model API configurations.
 
-Each call resolves the target Agent role's saved configuration, reads its API key from
-the local encrypted secret store at call time, sends one OpenAI-compatible
-``/chat/completions`` request and appends a non-sensitive audit row. Keys, prompts and
-model output never enter the database, audit rows or error messages.
+Real calls are closed until a gated adapter is wired. Explicit injected fixture
+transports exercise the OpenAI-compatible protocol and append non-sensitive audit
+rows; their source is TEST_TRANSPORT, not a real model or LAB Mock. Keys, prompts
+and model output never enter the database, audit rows or error messages.
 
 Pre-call problems (unknown/unconfigured/disabled role, unreadable or missing key,
 invalid messages) raise :class:`RoleCallRejected`; transport or protocol failures raise
@@ -24,6 +24,7 @@ from hashlib import sha256
 from typing import Any
 
 from poc.model_gateway.role_model_config import (
+    _EGRESS_CLOSED,
     PROVIDER_PRESETS,
     ModelConfigRejected,
     RoleModelConfig,
@@ -72,6 +73,7 @@ class RoleModelReply:
     input_tokens: int | None
     output_tokens: int | None
     called_at: str
+    model_source: str = "TEST_TRANSPORT"
 
     def to_payload(self) -> dict[str, Any]:
         return {
@@ -87,6 +89,7 @@ class RoleModelReply:
             "inputTokens": self.input_tokens,
             "outputTokens": self.output_tokens,
             "calledAt": self.called_at,
+            "modelSource": self.model_source,
         }
 
 
@@ -188,7 +191,7 @@ class RoleModelRouter:
             raise RoleCallRejected("configs must be a RoleModelConfigService")
         self.configs = configs
         self.secrets = configs.secrets
-        self._transport = transport or _http_post_json
+        self._transport = transport
         self._clock = clock or (lambda: datetime.now(UTC))
 
     def _now(self) -> str:
@@ -203,6 +206,8 @@ class RoleModelRouter:
             raise RoleCallRejected(f"角色 {config.agent_id} 的模型尚未配置")
         if not config.enabled:
             raise RoleCallRejected(f"角色 {config.agent_id} 的模型已停用")
+        if self._transport is None or self._transport is _http_post_json:
+            raise RoleCallRejected(_EGRESS_CLOSED)
         preset = PROVIDER_PRESETS[config.provider]
         key: str | None = None
         if config.api_key_configured:
@@ -261,6 +266,7 @@ class RoleModelRouter:
                     "ok": ok,
                     "provider": config.provider,
                     "model": config.model,
+                    "modelSource": "TEST_TRANSPORT",
                     "promptDigest": prompt_digest,
                     "latencyMs": elapsed(),
                     **detail,
@@ -268,6 +274,7 @@ class RoleModelRouter:
             )
 
         status_code: int | None = None
+        assert self._transport is not None  # checked before secret resolution in _resolve
         try:
             status, body = self._transport(url, payload, headers, config.timeout_seconds)
         except urllib.error.HTTPError as exc:

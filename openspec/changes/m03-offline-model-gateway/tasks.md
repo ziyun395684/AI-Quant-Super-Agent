@@ -5,6 +5,8 @@
 
 ## 2. 未完成验收（截止 M17-V）
 
+- [x] 2.4 V3.3 T08 DEV：同库原子价格/授权/预留/单次发送许可/收据结算；UNKNOWN 保留及重启不重发，默认旧角色/连接/群聊真实出口关闭。15 定向、87 预算相关、182 旧出口回归通过；[证据](../../../artifacts/v33/T08/T08-20261221/result.json)，[出口与恢复](../../../docs/T08-MODEL-EGRESS.md)。仅可信计数传输；真实适配器 T09、真实授权及 MySQL/实机验收保持未完成。
+
 - [x] 2.1a POC-09 阶段一：无网络固定子进程 Mock 的成功计量、发出前取消、超时和发出后取消通过。见 `artifacts/m03-process-fixture/affected.xml` 及 `docs/poc-reports/M03-PROCESS-FIXTURE-REPORT.md`。
 - [x] 2.1b POC-09 阶段一、M03-02：固定 LiteLLM 1.113.3 候选及 61 项 SHA-256 锁；OSV 查询 0 匹配；核查无 `.pth` 启动钩子并以 PRODUCTION 模式规避 DEV dotenv 加载；隔离本地 Mock 同用例对照成功，HTTP 500 单请求且零重试。未选为生产依赖；进程级 loopback guard 不是安全沙箱，真实授权/预算/审计接线仍未验。报告：`docs/poc-reports/M03-PROCESS-FIXTURE-REPORT.md`；锁：`poc/model_gateway/candidate/litellm-requirements.lock`；原型：`scripts/m03_litellm_candidate_probe.py`；日志：`artifacts/m03-litellm-candidate/`。
 - [x] 2.1c 本地角色模型配置、加密密钥存储与连通测试（2026-12-15，一期）：`poc/model_gateway/role_model_config.py` 为 A00–A09 十角色提供独立模型配置（提供方预设 openai_compatible/deepseek/dashscope/ollama/custom，Base URL 仅 HTTPS 或回环 HTTP 且禁止内嵌凭证/查询/片段，温度 0–2、最大 Token、超时、启用校验，启用需密钥提供方前必须有密钥），`poc/security/model_secret_store.py` 以 Windows DPAPI（非 Windows 0600 文件回退）本地加密保存密钥，数据库仅存 `api_key_ref` 与掩码提示，审计只记录配置摘要不含密钥，`test_connection` 发送最小 OpenAI 兼容 `/chat/completions` 请求并拒绝重定向、绕过环境代理、对错误消息脱敏；`poc/dashboard/model_config_service.py` 注册本地网关配置 API（见 `m12-readonly-console` 任务 1.17）；测试 `tests/unit/test_role_model_config.py` 40 项。边界：仅角色配置存储与连通测试，不构成动态模型路由、真实调用接线或正式凭证管理（B07）验收。

@@ -2,18 +2,17 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import sqlite3
 import subprocess
 import sys
-import threading
-from contextlib import closing
+from contextlib import closing, redirect_stderr, redirect_stdout
 from datetime import UTC, datetime
 from hashlib import sha256
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Self
+from typing import Any
 
 import pytest
 
@@ -382,52 +381,43 @@ class _ModelServer:
     def __init__(self, contents: list[str]) -> None:
         self.contents = list(contents)
         self.requests: list[dict[str, Any]] = []
-        state = self
 
-        class Handler(BaseHTTPRequestHandler):
-            protocol_version = "HTTP/1.1"
+    base_url = "http://127.0.0.1:11434/v1"
 
-            def do_POST(self) -> None:
-                length = int(self.headers.get("Content-Length", "0"))
-                body = self.rfile.read(length)
-                state.requests.append(
-                    {
-                        "path": self.path,
-                        "authorization": self.headers.get("Authorization"),
-                        "body": json.loads(body),
-                    }
-                )
-                content = state.contents.pop(0) if state.contents else "{}"
-                encoded = json.dumps(
-                    {"choices": [{"message": {"content": content}}]}, ensure_ascii=False
-                ).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(encoded)))
-                self.end_headers()
-                self.wfile.write(encoded)
+    def __call__(self, url, payload, headers, timeout):
+        self.requests.append({"authorization": headers.get("Authorization"), "body": payload})
+        content = self.contents.pop(0)
+        return 200, json.dumps(
+            {"choices": [{"message": {"content": content}}]}, ensure_ascii=False
+        ).encode("utf-8")
 
-            def log_message(self, _format: str, *_args: object) -> None:
-                return
-
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
-
-    @property
-    def base_url(self) -> str:
-        return f"http://127.0.0.1:{self.server.server_port}/v1"
-
-    def __enter__(self) -> Self:
-        self.thread.start()
+    def __enter__(self):
         return self
 
-    def __exit__(self, *_exc: object) -> None:
-        self.server.shutdown()
-        self.server.server_close()
-        self.thread.join(timeout=5)
+    def __exit__(self, *_exc):
+        pass
 
 
-def _cli(*args: str) -> subprocess.CompletedProcess[str]:
+def _cli(*args: str, fixture: _ModelServer | None = None) -> subprocess.CompletedProcess[str]:
+    if fixture is not None:
+        # Test-only in-process injection; the actual CLI has no transport option.
+        from scripts import run_local_discussion as entrypoint
+
+        out, err = io.StringIO(), io.StringIO()
+        with pytest.MonkeyPatch.context() as patch, redirect_stdout(out), redirect_stderr(err):
+            patch.setattr(sys, "argv", ["run_local_discussion", *args])
+            patch.setattr(
+                entrypoint,
+                "RoleModelRouter",
+                lambda service: RoleModelRouter(service, transport=fixture),
+            )
+            try:
+                entrypoint.main()
+            except SystemExit as exc:
+                code = int(exc.code or 0)
+            else:
+                code = 0
+        return subprocess.CompletedProcess(args, code, out.getvalue(), err.getvalue())
     env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
     return subprocess.run(
         [sys.executable, "-X", "utf8", str(ROOT / "scripts" / "run_local_discussion.py"), *args],
@@ -479,7 +469,10 @@ def test_cli_runs_round_with_per_role_models(tmp_path):
             "--model-secrets-dir",
             str(service.secrets.root),
         )
-        result = _cli(*base_args, "--evidence-ref", "local-csv:600000")
+        denied = _cli(*base_args, "--evidence-ref", "local-csv:600000")
+        assert denied.returncode == 2 and "call_gate" in denied.stderr
+        assert not db.exists() and not server.requests
+        result = _cli(*base_args, "--evidence-ref", "local-csv:600000", fixture=server)
         assert result.returncode == 0, result.stderr
         assert "讨论编号：" in result.stdout
         assert f"A02（openai_compatible / model-a）：{CLAIM_A}" in result.stdout
@@ -495,7 +488,7 @@ def test_cli_runs_round_with_per_role_models(tmp_path):
             f"Bearer {SECRET_B}",
         ]
 
-        blocked = _cli(*base_args)
+        blocked = _cli(*base_args, fixture=server)
         assert blocked.returncode == 0, blocked.stderr
         assert "讨论状态：BLOCKED" in blocked.stdout
         assert "阻塞原因：NO_NEW_EVIDENCE" in blocked.stdout
@@ -524,7 +517,7 @@ def test_cli_rejects_bad_participants_and_unconfigured_roles(tmp_path):
     bad = _cli(*common, "--participants", "A99")
     assert bad.returncode == 2
     assert "unknown agent id" in bad.stderr
-    unconfigured = _cli(*common, "--participants", "A02,A04")
+    unconfigured = _cli(*common, "--participants", "A04")
     assert unconfigured.returncode == 2
     assert "错误：" in unconfigured.stderr
     assert "角色 A04 的模型尚未配置" in unconfigured.stderr
@@ -557,6 +550,7 @@ def test_cli_database_records_generated_statements(tmp_path):
             str(service.database),
             "--model-secrets-dir",
             str(service.secrets.root),
+            fixture=server,
         )
         assert result.returncode == 0, result.stderr
     with closing(sqlite3.connect(db)) as conn:

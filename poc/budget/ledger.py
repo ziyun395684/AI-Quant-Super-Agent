@@ -23,7 +23,7 @@ from sqlalchemy import (
     select,
     update,
 )
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import IntegrityError, OperationalError
 
 metadata = MetaData()
@@ -264,92 +264,11 @@ class BudgetLedger:
         digest: str,
         low_priority: bool = False,
     ) -> Reservation:
-        rid = uuid4().hex
         try:
             with self.engine.begin() as conn:
-                prior = conn.execute(
-                    select(reservations).where(reservations.c.idempotency_key == idempotency_key)
-                ).first()
-                if prior is not None:
-                    if prior._mapping["request_hash"] != digest:
-                        raise IdempotencyConflict("idempotency key was used with different content")
-                    return self._reservation(prior)
-                locked = []
-                for tier in TIERS:
-                    row = conn.execute(
-                        select(accounts)
-                        .where(accounts.c.tier == tier, accounts.c.scope_key == scope_keys[tier])
-                        .with_for_update()
-                    ).first()
-                    if row is None:
-                        raise BudgetNotConfigured(f"budget account is not configured: {tier}")
-                    locked.append(row._mapping)
-                if low_priority and any(
-                    usage_of(r["limit_cents"], r["spent_cents"], r["reserved_cents"]).state
-                    == "RESTRICTED"
-                    for r in locked
-                ):
-                    raise BudgetExceeded("budget is restricted to high-priority work")
-                open_circuits = [
-                    tier
-                    for tier in TIERS
-                    if conn.execute(
-                        select(circuits).where(
-                            circuits.c.tier == tier,
-                            circuits.c.scope_key == scope_keys[tier],
-                        )
-                    ).first()
-                    is not None
-                ]
-                if open_circuits:
-                    raise BudgetExceeded(
-                        "budget circuit is open; increase the limit first: "
-                        + ", ".join(open_circuits)
-                    )
-                if any(
-                    r["limit_cents"] - r["spent_cents"] - r["reserved_cents"] < amount_cents
-                    for r in locked
-                ):
-                    raise BudgetExceeded("one or more budget levels have insufficient balance")
-                now = datetime.now(UTC)
-                conn.execute(
-                    insert(reservations).values(
-                        reservation_id=rid,
-                        idempotency_key=idempotency_key.strip(),
-                        request_hash=digest,
-                        amount_cents=amount_cents,
-                        scope_keys=json.dumps(scope_keys, sort_keys=True, separators=(",", ":")),
-                        status="RESERVED",
-                        settled_cents=0,
-                        created_at=now,
-                        settled_at=None,
-                    )
+                return self.reserve_in_transaction(
+                    conn, idempotency_key, amount_cents, scope_keys, low_priority=low_priority
                 )
-                for tier in TIERS:
-                    key = scope_keys[tier]
-                    conn.execute(
-                        update(accounts)
-                        .where(accounts.c.tier == tier, accounts.c.scope_key == key)
-                        .values(
-                            reserved_cents=accounts.c.reserved_cents + amount_cents,
-                            version=accounts.c.version + 1,
-                        )
-                    )
-                    conn.execute(
-                        insert(ledger).values(
-                            entry_id=uuid4().hex,
-                            reservation_id=rid,
-                            tier=tier,
-                            scope_key=key,
-                            action="RESERVE",
-                            amount_cents=amount_cents,
-                            created_at=now,
-                        )
-                    )
-                row = conn.execute(
-                    select(reservations).where(reservations.c.reservation_id == rid)
-                ).one()
-                return self._reservation(row)
         except IntegrityError:
             # Concurrent retry may win the unique idempotency key while this tx waits.
             with self.engine.connect() as conn:
@@ -362,117 +281,226 @@ class BudgetLedger:
                 raise IdempotencyConflict("idempotency key was used with different content")
             return self._reservation(prior)
 
+    def _require_transaction(self, conn: Connection) -> None:
+        if conn.engine is not self.engine or not conn.in_transaction():
+            raise BudgetError("budget effect requires an active transaction on its authority")
+        if conn.dialect.detect_autocommit_setting(conn.connection.dbapi_connection):
+            raise BudgetError("budget authority requires non-autocommit transactions")
+
+    def reserve_in_transaction(
+        self,
+        conn: Connection,
+        idempotency_key: str,
+        amount_cents: int,
+        scope_keys: dict[str, str],
+        *,
+        low_priority: bool = False,
+    ) -> Reservation:
+        """Use caller-owned authority transaction; caller must serialize SQLite writes."""
+        self._require_transaction(conn)
+        idempotency_key = idempotency_key.strip()
+        _, digest = self._normalize(idempotency_key, amount_cents, scope_keys)
+        rid = uuid4().hex
+        prior = conn.execute(
+            select(reservations).where(reservations.c.idempotency_key == idempotency_key)
+        ).first()
+        if prior is not None:
+            if prior._mapping["request_hash"] != digest:
+                raise IdempotencyConflict("idempotency key was used with different content")
+            return self._reservation(prior)
+        locked = []
+        for tier in TIERS:
+            row = conn.execute(
+                select(accounts)
+                .where(accounts.c.tier == tier, accounts.c.scope_key == scope_keys[tier])
+                .with_for_update()
+            ).first()
+            if row is None:
+                raise BudgetNotConfigured(f"budget account is not configured: {tier}")
+            locked.append(row._mapping)
+        if low_priority and any(
+            usage_of(r["limit_cents"], r["spent_cents"], r["reserved_cents"]).state == "RESTRICTED"
+            for r in locked
+        ):
+            raise BudgetExceeded("budget is restricted to high-priority work")
+        open_circuits = [
+            tier
+            for tier in TIERS
+            if conn.execute(
+                select(circuits).where(
+                    circuits.c.tier == tier,
+                    circuits.c.scope_key == scope_keys[tier],
+                )
+            ).first()
+            is not None
+        ]
+        if open_circuits:
+            raise BudgetExceeded(
+                "budget circuit is open; increase the limit first: " + ", ".join(open_circuits)
+            )
+        if any(
+            r["limit_cents"] - r["spent_cents"] - r["reserved_cents"] < amount_cents for r in locked
+        ):
+            raise BudgetExceeded("one or more budget levels have insufficient balance")
+        now = datetime.now(UTC)
+        conn.execute(
+            insert(reservations).values(
+                reservation_id=rid,
+                idempotency_key=idempotency_key.strip(),
+                request_hash=digest,
+                amount_cents=amount_cents,
+                scope_keys=json.dumps(scope_keys, sort_keys=True, separators=(",", ":")),
+                status="RESERVED",
+                settled_cents=0,
+                created_at=now,
+                settled_at=None,
+            )
+        )
+        for tier in TIERS:
+            key = scope_keys[tier]
+            conn.execute(
+                update(accounts)
+                .where(accounts.c.tier == tier, accounts.c.scope_key == key)
+                .values(
+                    reserved_cents=accounts.c.reserved_cents + amount_cents,
+                    version=accounts.c.version + 1,
+                )
+            )
+            conn.execute(
+                insert(ledger).values(
+                    entry_id=uuid4().hex,
+                    reservation_id=rid,
+                    tier=tier,
+                    scope_key=key,
+                    action="RESERVE",
+                    amount_cents=amount_cents,
+                    created_at=now,
+                )
+            )
+        row = conn.execute(select(reservations).where(reservations.c.reservation_id == rid)).one()
+        return self._reservation(row)
+
     def mark_unknown(self, reservation_id: str) -> Reservation:
         with self.engine.begin() as conn:
-            row = conn.execute(
-                select(reservations)
-                .where(reservations.c.reservation_id == reservation_id)
-                .with_for_update()
-            ).first()
-            if row is None:
-                raise InvalidSettlement("reservation not found")
-            if row._mapping["status"] == "SETTLED":
-                raise InvalidSettlement("settled reservation cannot become unknown")
-            if row._mapping["status"] == "UNKNOWN":
-                return self._reservation(row)
-            keys = json.loads(row._mapping["scope_keys"])
-            now = datetime.now(UTC)
-            for tier in TIERS:
-                conn.execute(
-                    insert(ledger).values(
-                        entry_id=uuid4().hex,
-                        reservation_id=reservation_id,
-                        tier=tier,
-                        scope_key=keys[tier],
-                        action="UNKNOWN",
-                        amount_cents=row._mapping["amount_cents"],
-                        created_at=now,
-                    )
-                )
+            return self.mark_unknown_in_transaction(conn, reservation_id)
+
+    def mark_unknown_in_transaction(self, conn: Connection, reservation_id: str) -> Reservation:
+        self._require_transaction(conn)
+        row = conn.execute(
+            select(reservations)
+            .where(reservations.c.reservation_id == reservation_id)
+            .with_for_update()
+        ).first()
+        if row is None:
+            raise InvalidSettlement("reservation not found")
+        if row._mapping["status"] == "SETTLED":
+            raise InvalidSettlement("settled reservation cannot become unknown")
+        if row._mapping["status"] == "UNKNOWN":
+            return self._reservation(row)
+        keys = json.loads(row._mapping["scope_keys"])
+        now = datetime.now(UTC)
+        for tier in TIERS:
             conn.execute(
-                update(reservations)
-                .where(reservations.c.reservation_id == reservation_id)
-                .values(status="UNKNOWN")
+                insert(ledger).values(
+                    entry_id=uuid4().hex,
+                    reservation_id=reservation_id,
+                    tier=tier,
+                    scope_key=keys[tier],
+                    action="UNKNOWN",
+                    amount_cents=row._mapping["amount_cents"],
+                    created_at=now,
+                )
             )
-            result = conn.execute(
-                select(reservations).where(reservations.c.reservation_id == reservation_id)
-            ).one()
-            return self._reservation(result)
+        conn.execute(
+            update(reservations)
+            .where(reservations.c.reservation_id == reservation_id)
+            .values(status="UNKNOWN")
+        )
+        result = conn.execute(
+            select(reservations).where(reservations.c.reservation_id == reservation_id)
+        ).one()
+        return self._reservation(result)
 
     def settle(self, reservation_id: str, actual_cents: int) -> Reservation:
+        with self.engine.begin() as conn:
+            return self.settle_in_transaction(conn, reservation_id, actual_cents)
+
+    def settle_in_transaction(
+        self, conn: Connection, reservation_id: str, actual_cents: int
+    ) -> Reservation:
+        self._require_transaction(conn)
         if type(actual_cents) is not int or actual_cents < 0:
             raise ValueError("actual_cents must be a non-negative integer")
-        with self.engine.begin() as conn:
-            row = conn.execute(
-                select(reservations)
-                .where(reservations.c.reservation_id == reservation_id)
+        row = conn.execute(
+            select(reservations)
+            .where(reservations.c.reservation_id == reservation_id)
+            .with_for_update()
+        ).first()
+        if row is None:
+            raise InvalidSettlement("reservation not found")
+        m = row._mapping
+        if m["status"] == "SETTLED":
+            if m["settled_cents"] != actual_cents:
+                raise IdempotencyConflict("reservation already settled with a different amount")
+            return self._reservation(row)
+        if actual_cents > m["amount_cents"]:
+            raise InvalidSettlement("confirmed cost exceeds reserved amount")
+        keys = json.loads(m["scope_keys"])
+        locked = []
+        for tier in TIERS:
+            account = conn.execute(
+                select(accounts)
+                .where(accounts.c.tier == tier, accounts.c.scope_key == keys[tier])
                 .with_for_update()
             ).first()
-            if row is None:
-                raise InvalidSettlement("reservation not found")
-            m = row._mapping
-            if m["status"] == "SETTLED":
-                if m["settled_cents"] != actual_cents:
-                    raise IdempotencyConflict("reservation already settled with a different amount")
-                return self._reservation(row)
-            if actual_cents > m["amount_cents"]:
-                raise InvalidSettlement("confirmed cost exceeds reserved amount")
-            keys = json.loads(m["scope_keys"])
-            locked = []
-            for tier in TIERS:
-                account = conn.execute(
-                    select(accounts)
-                    .where(accounts.c.tier == tier, accounts.c.scope_key == keys[tier])
-                    .with_for_update()
-                ).first()
-                if account is None:
-                    raise BudgetNotConfigured(f"budget account is missing: {tier}")
-                locked.append((tier, keys[tier]))
-            now = datetime.now(UTC)
-            for tier, key in locked:
-                conn.execute(
-                    update(accounts)
-                    .where(accounts.c.tier == tier, accounts.c.scope_key == key)
-                    .values(
-                        reserved_cents=accounts.c.reserved_cents - m["amount_cents"],
-                        spent_cents=accounts.c.spent_cents + actual_cents,
-                        version=accounts.c.version + 1,
-                    )
-                )
-                conn.execute(
-                    insert(ledger).values(
-                        entry_id=uuid4().hex,
-                        reservation_id=reservation_id,
-                        tier=tier,
-                        scope_key=key,
-                        action="SETTLE",
-                        amount_cents=actual_cents,
-                        created_at=now,
-                    )
-                )
-                consumed = conn.execute(
-                    select(
-                        accounts.c.limit_cents, accounts.c.spent_cents, accounts.c.reserved_cents
-                    ).where(accounts.c.tier == tier, accounts.c.scope_key == key)
-                ).one()
-                if (
-                    usage_of(
-                        consumed._mapping["limit_cents"],
-                        consumed._mapping["spent_cents"],
-                        consumed._mapping["reserved_cents"],
-                    ).state
-                    == "EXHAUSTED"
-                ):
-                    self._open_circuit(conn, tier, key, now)
+            if account is None:
+                raise BudgetNotConfigured(f"budget account is missing: {tier}")
+            locked.append((tier, keys[tier]))
+        now = datetime.now(UTC)
+        for tier, key in locked:
             conn.execute(
-                update(reservations)
-                .where(reservations.c.reservation_id == reservation_id)
-                .values(status="SETTLED", settled_cents=actual_cents, settled_at=now)
+                update(accounts)
+                .where(accounts.c.tier == tier, accounts.c.scope_key == key)
+                .values(
+                    reserved_cents=accounts.c.reserved_cents - m["amount_cents"],
+                    spent_cents=accounts.c.spent_cents + actual_cents,
+                    version=accounts.c.version + 1,
+                )
             )
-            result = conn.execute(
-                select(reservations).where(reservations.c.reservation_id == reservation_id)
+            conn.execute(
+                insert(ledger).values(
+                    entry_id=uuid4().hex,
+                    reservation_id=reservation_id,
+                    tier=tier,
+                    scope_key=key,
+                    action="SETTLE",
+                    amount_cents=actual_cents,
+                    created_at=now,
+                )
+            )
+            consumed = conn.execute(
+                select(
+                    accounts.c.limit_cents, accounts.c.spent_cents, accounts.c.reserved_cents
+                ).where(accounts.c.tier == tier, accounts.c.scope_key == key)
             ).one()
-            return self._reservation(result)
+            if (
+                usage_of(
+                    consumed._mapping["limit_cents"],
+                    consumed._mapping["spent_cents"],
+                    consumed._mapping["reserved_cents"],
+                ).state
+                == "EXHAUSTED"
+            ):
+                self._open_circuit(conn, tier, key, now)
+        conn.execute(
+            update(reservations)
+            .where(reservations.c.reservation_id == reservation_id)
+            .values(status="SETTLED", settled_cents=actual_cents, settled_at=now)
+        )
+        result = conn.execute(
+            select(reservations).where(reservations.c.reservation_id == reservation_id)
+        ).one()
+        return self._reservation(result)
 
     def account(self, tier: str, scope_key: str) -> dict[str, int]:
         with self.engine.connect() as conn:
