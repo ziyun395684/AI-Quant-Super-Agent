@@ -27,10 +27,17 @@ from poc.data.research_windows import validate_research_windows
 from poc.data.synthetic_ohlcv import FrozenOHLCVStore
 from poc.memory.local_research_memory import LOCAL_CONFIDENCE
 from poc.memory.synthetic_store import MemoryType, MemoryVisibility, SyntheticMemoryStore
-from poc.model_gateway.lab_roles import LabModelRequest, LabRoleGateway, MockFixture
+from poc.model_gateway.lab_roles import (
+    LabModelRequest,
+    LabRoleGateway,
+    LookbackMismatch,
+    MockFixture,
+)
 from poc.model_gateway.offline import GatewayError
 from poc.research.feedback_semantics import bound_context, legacy_codes, normalize_feedback
+from poc.research.hypothesis_claim import SIGNAL_BY_METHOD, claim_from_draft
 from poc.research.lab_archive import summarize_attempts
+from poc.research.lab_spec import FEATURE_SEMANTICS, LAB_SPEC
 from poc.research.lab_stock_scan import scan_lab_stocks
 from poc.research.lab_strategy import (
     STOCK_FEATURES,
@@ -42,6 +49,14 @@ from poc.research.lab_strategy import (
     target_units,
 )
 from poc.research.local_strategy_registry import LocalStrategyRegistry, register_strategy_version
+from poc.research.research_identity import (
+    IDENTITY_VERSION,
+    experiment_key,
+    hypothesis_key,
+    legacy_research_identity,
+    opportunity_key,
+    strategy_digest,
+)
 from poc.research.synthetic_experiment_register import (
     AttemptOutcome,
     FrozenProtocol,
@@ -311,6 +326,20 @@ class LabMission:
                 return self._second._state(conn)
             return first
 
+    def legacy_selection_identity(self) -> dict:
+        """View an old selection without changing its original fingerprint or archive."""
+        with self._journal.engine.connect() as conn:
+            self._state(conn)
+            row = conn.execute(
+                text("SELECT fingerprint, evidence FROM aqs_lab_selection WHERE mission=:id"),
+                {"id": self._id},
+            ).one()
+        if row.fingerprint is None:
+            raise ValueError("not a legacy selection")
+        return legacy_research_identity(
+            {**json.loads(row.evidence), "fingerprint": row.fingerprint}
+        )
+
     def start(self) -> MissionState:
         with self._authority() as conn:
             conn.execute(
@@ -458,9 +487,7 @@ class LabMission:
                 },
                 "new_data": {ref: item.data_digest for ref, item in candidates.items()},
             }
-            model_context = (
-                bound_context(context) if feedback is not None else features[nominated]
-            )
+            model_context = bound_context(context) if feedback is not None else features[nominated]
             selection = self._gateway.invoke(
                 LabModelRequest(
                     f"{prefix}-select",
@@ -488,16 +515,40 @@ class LabMission:
             if self._value_weights is not None
             else self._prior_experiments(item.symbol)
         )
-        method = "MOMENTUM" if item.close_change > 0 else "REVERSION"
         # Bind the actual bars rather than the scan cutoff or the display label.
         bars = tuple(self._store.get(ref, decision_time=self._as_of) for ref in item.snapshot_refs)
         bar_refs = [replace(frozen, as_of=frozen.ingested_at).snapshot_id for frozen in bars]
-        identity = [item.symbol, "1d", method, bar_refs]
-        if self._min_volume_lots > 1:
-            identity.append(self._min_volume_lots)
-        if self._sell_surcharge_ticks:
-            identity.append(["SELL_SURCHARGE_TICKS_PER_UNIT", self._sell_surcharge_ticks])
-        fingerprint = sha256(json.dumps(identity).encode()).hexdigest()
+        # The scan-slot claim is occupied before any method is chosen; the method belongs to A02.
+        opportunity = opportunity_key(
+            {
+                "schema": IDENTITY_VERSION,
+                "market": "STOCK",
+                "pool_ref": sha256(
+                    encode([item.symbol, "1d", [bar.bar.event_time.isoformat() for bar in bars]])
+                ).hexdigest(),
+                "candidates": [item.symbol],
+                "as_of": self._sessions[-1].astimezone(UTC).isoformat(),
+                "period": "1d",
+                "feature_refs": list(LAB_SPEC["features"]),
+                "regime": item.reason,
+                "quality_flags": sorted(
+                    flag
+                    for flag, on in (
+                        ("MIN_VOLUME_LOTS", self._min_volume_lots > 1),
+                        ("SELL_SURCHARGE", bool(self._sell_surcharge_ticks)),
+                    )
+                    if on
+                ),
+            }
+        )
+        claim = {
+            "opportunity": opportunity,
+            "direction": "LONG",
+            "logic": "method chosen by A02: trend continuation or mean reversion",
+            "holding": 1,
+            "baseline": "FLAT_CASH",
+            "falsifier": "net OOS return <= 0",
+        }
         evidence["research_value"] = {
             "policy": "LAB_VALUE_V1_PROVISIONAL",
             "falsification": "NET_RETURN_MUST_EXCEED_FLAT_CASH",
@@ -516,18 +567,24 @@ class LabMission:
             round_no=self._round,
             symbol=item.symbol,
             period="1d",
-            method=method,
             reason=item.reason,
             opportunity_id=chosen,
             as_of=item.as_of.isoformat(),
             data_digest=item.data_digest,
+            evidence_digest=sha256(encode(bar_refs)).hexdigest(),
             snapshot_refs=item.snapshot_refs,
             training_quality=item.quality,
             prior_memory_ids=[record[0] for record in prior],
             prior_experiments=prior,
-            fingerprint=fingerprint,
+            claim=claim,
+            keys={
+                "opportunity": opportunity,
+                "hypothesis_key": None,
+                "strategy_digest": None,
+                "experiment_key": None,
+            },
         )
-        return self._finish("QUEUED", "SELECTED", payload, fingerprint=fingerprint)
+        return self._finish("QUEUED", "SELECTED", payload, opportunity=opportunity)
 
     def _prior_experiments(self, symbol: str) -> list[list[str]]:
         if self._memory is None:
@@ -576,6 +633,7 @@ class LabMission:
         frozen = None
         strategy = None
         downstream = None
+        drafted_keys = None
         try:
             request = load_task_request(self._journal, task.task_id)
             if request is None or request.kind != expected_kind:
@@ -584,6 +642,7 @@ class LabMission:
                 payload = self._draft(request.payload, task.task_id, dispatch.task.attempts)
                 digest = sha256(encode(payload)).hexdigest()
                 downstream = ("lab_freeze", {"draft": payload, "parent": task.task_id}, "DRAFTED")
+                drafted_keys = payload["keys"]
             elif work is WorkType.DATA_RESEARCH:
                 draft = request.payload["draft"]
                 if (
@@ -603,6 +662,7 @@ class LabMission:
                         "hypothesis_ref": frozen.hypothesis_ref,
                         "method": draft["method"],
                         "train": draft["train"],
+                        "keys": draft["keys"],
                         "training_cutoff": self._as_of.isoformat(),
                         "parent": task.task_id,
                     },
@@ -640,6 +700,47 @@ class LabMission:
                 connection=conn,
             )
             record_task_result(self._journal, task.task_id, result, now=now, connection=conn)
+            if result.ok and work is WorkType.HYPOTHESIS:
+                actual_key = drafted_keys["hypothesis_key"]
+                occupied = conn.execute(
+                    text("""SELECT task_id FROM aqs_research_index
+                            WHERE hypothesis_key=:key AND evidence_digest=(
+                                SELECT evidence_digest FROM aqs_research_index WHERE task_id=:task
+                            )"""),
+                    {"key": actual_key, "task": task.task_id},
+                ).scalar_one_or_none()
+                if occupied is not None:
+                    conn.execute(
+                        text(
+                            "DELETE FROM aqs_research_index WHERE task_id=:task AND hypothesis_key IS NULL"
+                        ),
+                        {"task": task.task_id},
+                    )
+                else:
+                    registered = conn.execute(
+                        text("""UPDATE aqs_research_index SET hypothesis_key=:key, method=:method
+                                WHERE task_id=:task AND hypothesis_key IS NULL"""),
+                        {"key": actual_key, "method": payload["method"], "task": task.task_id},
+                    )
+                    if registered.rowcount != 1:
+                        raise ValueError("LAB opportunity reservation missing")
+                stored = conn.execute(
+                    text("SELECT evidence FROM aqs_lab_selection WHERE mission=:id"),
+                    {"id": self._id},
+                ).scalar_one()
+                evidence_now = json.loads(stored)
+                evidence_now["keys"] = drafted_keys
+                if occupied is not None:
+                    evidence_now["duplicate_task_id"] = occupied
+                conn.execute(
+                    text("UPDATE aqs_lab_selection SET evidence=:evidence WHERE mission=:id"),
+                    {
+                        "evidence": json.dumps(evidence_now, sort_keys=True, separators=(",", ":")),
+                        "id": self._id,
+                    },
+                )
+                if occupied is not None:
+                    return self._move(conn, "NO_OP", "DUPLICATE_RESEARCH", task.task_id)
             if downstream is None:
                 return (
                     self._move(conn, "FAILED", result.summary, task.task_id)
@@ -720,6 +821,20 @@ class LabMission:
             ).decode(),
         )
         method = reply.decision["method"]
+        stored = selection.get("claim")
+        if not isinstance(stored, dict):
+            raise TypeError("LAB selection carries no frozen claim")
+        claim = {
+            **stored,
+            "direction": "LONG" if method == "MOMENTUM" else "LONG_OR_FLAT",
+            "logic": "trend continuation: close change versus prior reference persists"
+            if method == "MOMENTUM"
+            else "mean reversion: close change versus prior reference reverts",
+            "holding": selection.get("horizon", 1) if selection.get("horizon") else 1,
+            "method": method,
+        }
+        keys = dict(selection["keys"])
+        keys["hypothesis_key"] = hypothesis_key(claim)
         return {
             "symbol": symbol,
             "opportunity": ref,
@@ -731,7 +846,10 @@ class LabMission:
                 reply.prompt_digest,
                 reply.response_digest,
             ],
+            "keys": keys,
+            "claim": claim,
             "train": selection["snapshot_refs"],
+            "evidence_digest": selection["evidence_digest"],
             **({"prior_experiments": prior} if prior else {}),
             **{
                 key: selection[key]
@@ -743,7 +861,7 @@ class LabMission:
                 if "training_quality" in selection
                 else {}
             ),
-            "lookback": [2, 2],
+            "lookback": list(LAB_SPEC["windows"]),
             "allowed_features": list(STOCK_FEATURES),
             "max_trials": _LAB_TRIALS,
             **(
@@ -752,11 +870,9 @@ class LabMission:
                 else {}
             ),
             "horizon": 1,
-            "direction": "LONG_OR_FLAT",
+            "direction": claim["direction"],
             "max_position_units": 1,
-            "signal": "follow close-to-close direction"
-            if method == "MOMENTUM"
-            else "fade close-to-close direction",
+            "signal": SIGNAL_BY_METHOD[method],
             "test": "net OOS return > flat cash return",
             "falsified_if": "net OOS return <= 0",
             "baseline": "FLAT_CASH",
@@ -882,6 +998,8 @@ class LabMission:
             or payload["train"] != draft["train"]
             or payload["method"] != draft["method"]
             or draft["symbol"] not in self._symbols
+            or hypothesis_key(claim_from_draft(draft)) != payload["keys"]["hypothesis_key"]
+            or hypothesis_key(draft.get("claim", {})) != payload["keys"]["hypothesis_key"]
         ):
             raise ValueError("LAB strategy input differs from frozen hypothesis")
         bars = tuple(self._store.get(ref, decision_time=self._as_of).bar for ref in draft["train"])
@@ -891,7 +1009,7 @@ class LabMission:
             raise ValueError("LAB strategy training window mismatch")
         features = {
             "operator": draft["method"],
-            "window": 2,
+            "window": draft["lookback"][0],
             "training_closes": [str(bar.close) for bar in bars],
             **(
                 {
@@ -918,24 +1036,27 @@ class LabMission:
                     ),
                     features=encode(features).decode(),
                 )
+            except LookbackMismatch as exc:
+                if exc.operator != draft["method"] or exc.feature not in draft.get(
+                    "allowed_features", ["CLOSE_DELTA"]
+                ):
+                    self._record_strategy_attempt(
+                        dispatch, {**attempt, "status": "GATEWAY_REJECTED"}
+                    )
+                    raise
+                attempt["response_digest"] = exc.response_digest
+                status = "LOOKBACK_MISMATCH" if ordinal == 1 else "REPAIR_EXHAUSTED"
+                self._record_strategy_attempt(dispatch, {**attempt, "status": status})
+                if ordinal == 2:
+                    raise ValueError("LAB strategy repair exhausted") from exc
+                attempts.append({**attempt, "status": status})
+                features["repair_reason"] = status
+                continue
             except GatewayError:
                 self._record_strategy_attempt(dispatch, {**attempt, "status": "GATEWAY_REJECTED"})
                 raise
             spec = reply.decision
             attempt["response_digest"] = reply.response_digest
-            if (
-                spec["window"] != 2
-                and spec["operator"] == draft["method"]
-                and spec.get("feature", "CLOSE_DELTA")
-                in draft.get("allowed_features", ["CLOSE_DELTA"])
-            ):
-                status = "LOOKBACK_MISMATCH" if ordinal == 1 else "REPAIR_EXHAUSTED"
-                self._record_strategy_attempt(dispatch, {**attempt, "status": status})
-                if ordinal == 2:
-                    raise ValueError("LAB strategy repair exhausted")
-                attempts.append({**attempt, "status": status})
-                features["repair_reason"] = status
-                continue
             try:
                 forged = compile_strategy(source, spec)
             except (KeyError, TypeError, ValueError):
@@ -946,6 +1067,7 @@ class LabMission:
             break
         units = 0
         targets = []
+        feature = spec.get("feature", "CLOSE_DELTA")
         for prev, bar in pairwise(bars):
             units = target_units(
                 forged.code,
@@ -953,17 +1075,47 @@ class LabMission:
                 decision_time=bar.available_at,
                 units=units,
                 drawdown_pct=0,
-                feature=spec.get("feature", "CLOSE_DELTA"),
+                feature=feature,
             )
             targets.append(units)
+        keys = dict(payload["keys"])
+        keys["strategy_digest"] = strategy_digest(forged.code_digest, strategy_compiler(spec))
+        frozen_params = json.loads(register.evidence(source.parameters_ref))
+        keys["experiment_key"] = experiment_key(
+            keys["strategy_digest"],
+            {
+                "data_ref": sha256(
+                    encode([draft["evidence_digest"], frozen_params["oos"]])
+                ).hexdigest(),
+                "cost_ref": sha256(encode(draft["cost"])).hexdigest(),
+                "execution_ref": sha256(
+                    encode(
+                        {
+                            "feature": feature,
+                            "lookback": draft["lookback"],
+                            "max_trials": draft["max_trials"],
+                            "engine": frozen_params["engine"],
+                            "execution_profile": frozen_params["execution_profile"],
+                            "min_volume_lots": draft.get("min_volume_lots", 1),
+                            "evaluation_policy": draft.get("evaluation_policy"),
+                            "split_policy": frozen_params.get("split_policy"),
+                        }
+                    )
+                ).hexdigest(),
+            },
+        )
+        if keys["hypothesis_key"] != hypothesis_key(claim_from_draft(draft)):
+            raise ValueError("LAB strategy hypothesis key mismatch")
         return forged, {
             "protocol_id": source.protocol_id,
             "parameters_ref": source.parameters_ref,
             "strategy_id": "LAB-" + sha256(task_id.encode()).hexdigest()[:40].upper(),
             "version": 1,
             "compiler": strategy_compiler(spec),
-            "spec": spec,
+            "spec": {**spec, "feature": feature},
+            "feature_meaning": FEATURE_SEMANTICS[feature],
             "code_digest": forged.code_digest,
+            "keys": keys,
             "call": [
                 reply.request.call_id,
                 reply.model_id,
@@ -1268,6 +1420,8 @@ class LabMission:
             strategy_attempts = []
             failed_strategy_task_id = None
             protocol_id = experiment_digest = method = None
+            keys = None
+            feature_meaning = None
             selected = json.loads(
                 conn.execute(
                     text("SELECT evidence FROM aqs_lab_selection WHERE mission=:id"),
@@ -1307,9 +1461,11 @@ class LabMission:
                         attempts, attempt_count, evaluation = summarize_attempts(
                             register, protocol_id, result_digest=task.result, strategy=strategy
                         )
+                        keys = source.get("keys")
                         if evaluation is not None:
                             experiment_digest = task.result
                             method = strategy["spec"]["operator"]
+                            feature_meaning = strategy.get("feature_meaning")
                 except (KeyError, TypeError, ValueError):
                     pass  # Missing or invalid linked evidence never becomes a positive evaluation.
             if attempt_count > 1:
@@ -1342,6 +1498,8 @@ class LabMission:
                     "mission_id": self._mission,
                     "round_no": self._round,
                     "method": method,
+                    **({"feature_meaning": feature_meaning} if feature_meaning is not None else {}),
+                    **({"keys": keys} if keys is not None else {}),
                     "selection": selected.get("selection"),
                     "previous_archive_digest": selected.get("feedback", {}).get("archive_digest"),
                     "terminal_status": state.status,
@@ -1437,53 +1595,96 @@ class LabMission:
         return viable
 
     def _finish(
-        self, status: str, reason: str, evidence: dict, *, fingerprint: str | None = None
+        self,
+        status: str,
+        reason: str,
+        evidence: dict,
+        *,
+        opportunity: str | None = None,
+        claim: dict | None = None,
     ) -> MissionState:
+        claim = claim if claim is not None else evidence.get("claim")
         discussion = (
-            SyntheticDiscussion(Path(self._database)) if fingerprint and self._oos else None
+            SyntheticDiscussion(Path(self._database))
+            if opportunity is not None and claim is not None and self._oos
+            else None
         )
         with self._authority() as conn:
+            conn.exec_driver_sql("""
+                CREATE TABLE IF NOT EXISTS aqs_research_index (
+                  hypothesis_key TEXT,
+                  task_id TEXT PRIMARY KEY,
+                  opportunity_key TEXT NOT NULL,
+                  method TEXT NOT NULL,
+                  evidence_digest TEXT NOT NULL,
+                  created_at INTEGER NOT NULL,
+                  UNIQUE(hypothesis_key, evidence_digest)
+                )
+            """)
+            conn.exec_driver_sql("""
+                CREATE UNIQUE INDEX IF NOT EXISTS aqs_pending_opportunity
+                ON aqs_research_index(opportunity_key, evidence_digest)
+                WHERE hypothesis_key IS NULL
+            """)
             task_id = None
-            if discussion is not None and not self._review_viability(discussion, conn, evidence):
-                status, reason, fingerprint = "NO_OP", "UNINFORMATIVE_TRAINING", None
-            if fingerprint is not None:
-                duplicate = conn.execute(
-                    text("SELECT task_id FROM aqs_lab_selection WHERE fingerprint=:key"),
-                    {"key": fingerprint},
-                ).scalar_one_or_none()
-                if duplicate is not None:
-                    evidence["duplicate_task_id"] = duplicate
-                    status, reason, fingerprint = "NO_OP", "DUPLICATE_RESEARCH", None
-                else:
-                    parent = conn.execute(
+            if opportunity is not None and claim is not None:
+                if discussion is not None and not self._review_viability(
+                    discussion, conn, evidence
+                ):
+                    status, reason, claim = "NO_OP", "UNINFORMATIVE_TRAINING", None
+                if claim is not None:
+                    duplicate = conn.execute(
+                        text("""SELECT task_id FROM aqs_research_index
+                            WHERE opportunity_key=:key AND evidence_digest=:evidence
+                            AND hypothesis_key IS NULL"""),
+                        {"key": opportunity, "evidence": evidence["evidence_digest"]},
+                    ).scalar_one_or_none()
+                    if duplicate is not None:
+                        evidence["duplicate_task_id"] = duplicate
+                        status, reason, claim = "NO_OP", "DUPLICATE_RESEARCH", None
+                evidence_digest = evidence["evidence_digest"]
+                if claim is not None:
+                    evidence["keys"] = {
+                        "opportunity": opportunity,
+                        "hypothesis_key": None,
+                        "strategy_digest": None,
+                        "experiment_key": None,
+                    }
+                    evidence["claim"] = claim
+                    prior = conn.execute(
                         text("""
-                        SELECT task_id, fingerprint, json_extract(evidence, '$.method')
-                        FROM aqs_lab_selection
-                        WHERE fingerprint IS NOT NULL
-                          AND json_extract(evidence, '$.symbol')=:symbol
-                          AND json_extract(evidence, '$.period')=:period
-                          AND json_extract(evidence, '$.as_of')<=:cutoff
-                        ORDER BY json_extract(evidence, '$.as_of') DESC, mission
-                        LIMIT 1
+                        SELECT task_id, hypothesis_key, method, evidence_digest
+                        FROM aqs_research_index
+                        WHERE opportunity_key = :opportunity
+                        ORDER BY created_at, rowid LIMIT 1
                         """),
-                        {
-                            "symbol": evidence["symbol"],
-                            "period": evidence["period"],
-                            "cutoff": evidence["as_of"],
-                        },
+                        {"opportunity": opportunity},
                     ).one_or_none()
                     priority = Priority.NEW_OPPORTUNITY
-                    if parent is not None:
+                    if prior is not None:
+                        changed = prior[3] != evidence_digest
                         evidence["parent_research"] = {
-                            "task_id": parent[0],
-                            "fingerprint": parent[1],
-                            "change": "DATA_OR_RULE" if parent[2] != evidence["method"] else "DATA",
+                            "task_id": prior[0],
+                            "hypothesis_key": prior[1],
+                            "method": prior[2],
+                            "change": "DATA" if changed else "NONE",
+                        }
+                        evidence["prior"] = {
+                            "task_id": prior[0],
+                            "experiment_key": None,
+                            "reason": "NEW_EVIDENCE" if changed else "SAME_EVIDENCE",
+                            "evidence_digest": evidence_digest,
                         }
                         priority = Priority.ACTIVE_RESEARCH
-                    evidence["research_value"]["novelty"] = "REVISION" if parent else "NEW_SCOPE"
+                    evidence["research_value"]["novelty"] = (
+                        "REVISION" if prior is not None else "NEW_SCOPE"
+                    )
                     evidence["research_value"]["priority"] = priority.name
                     now = int(time())
-                    task_id = "lab-" + fingerprint[:60]
+                    task_id = (
+                        "lab-"
+                        + sha256(encode([self._id, opportunity, evidence_digest])).hexdigest()[:60]
+                    )
                     self._journal.create(
                         task_id,
                         max_attempts=2,
@@ -1501,16 +1702,30 @@ class LabMission:
                         now=now,
                         connection=conn,
                     )
+                    conn.execute(
+                        text("""
+                        INSERT INTO aqs_research_index
+                          (hypothesis_key, task_id, opportunity_key, method, evidence_digest, created_at)
+                        VALUES (:key, :task, :opportunity, :method, :evidence, :now)
+                    """),
+                        {
+                            "key": None,
+                            "task": task_id,
+                            "opportunity": opportunity,
+                            "method": "",
+                            "evidence": evidence_digest,
+                            "now": now,
+                        },
+                    )
             conn.execute(
                 text("""
                 UPDATE aqs_lab_selection SET status=:status, reason=:reason, task_id=:task,
-                  fingerprint=:fingerprint, evidence=:evidence WHERE mission=:id
+                  evidence=:evidence WHERE mission=:id
             """),
                 {
                     "status": status,
                     "reason": reason,
                     "task": task_id,
-                    "fingerprint": fingerprint,
                     "evidence": json.dumps(evidence, sort_keys=True, separators=(",", ":")),
                     "id": self._id,
                 },

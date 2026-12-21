@@ -1,6 +1,10 @@
 # AI Quant Super Agent — 开发接管检查点
 
-## 最新接管检查点（2026-12-21 V3.3 T03 完成，优先于下方全部历史记录）
+## 最新接管检查点（2026-12-21 V3.3 T04 完成，优先于下方全部历史记录）
+
+**T04 已 PASS（DEV / LAB_OFFLINE）。** 分离机会占用、A02 实际假设、策略与实验身份；同证据重复提案不派发新协议，独立进程竞争仅一个有效任务，新证据复验带父引用，旧档只读不重签。统一 V1 规格、窗口 2、真实 OPEN_DELTA 语义及有界机械修复。定向 11 passed，受影响回归 168 passed（含定向），Ruff check/format、OpenSpec strict、盲 worker 标准库导入通过。[收据](../artifacts/v33/T04/T04-20261221-1428/result.json)。不重宣告正式盲测或 G6，未启动 Docker、未调用真实模型。下一项 **T05：把增强评价接进同一次双轮 Mission**，等待用户指令；不自动推送/合并。
+
+## 历史接管检查点（2026-12-21 V3.3 T03 完成）
 
 **V3.3 T03（修复三日滚动验证退化）已 PASS。** `lab_stock_evaluation.py` 新增版本化 V2 评价（6 日拟合、1 日隔离、5 日独立验证、步长 5、2 日信号、次收盘成交）与不可变 `FoldPlan`（`build_fold_plan`/`verify_fold_plan`，`plan_digest` 绑定依赖推导）；`lab_stock_backtest.py`、`lab_archive.py`、`lab_stock_review.py` 同版计划生成/复核/审计，篡改计划被 REJECT。V2 评价把 `run_status`、`sample_sufficiency`、`admission_decision` 三项分开报告；旧 `LAB_STOCK_EVAL_V1` 逐字保留复现且标为仅会计样例。验证：F2 108 组合无 V2 通过、F3 四例命中手算值、交易受阻/未平仓/末根建仓、追加未来行情不改历史信号、零折与子试验预算（6 折×3=18 次）。定向 `-k v33_t03` 12 passed，回归 167 passed，Ruff 通过。证据 `artifacts/v33/T03/T03-20261221-1220/result.json`，详见 [进度](../DEVELOPMENT_PROGRESS.md) 顶部。本地独立 Commit（未推送）。下一项按计划 **T04**（统一假设、指纹与实际策略身份）；依赖 T01/T03/T04 的 T05 尚需 T04。
 

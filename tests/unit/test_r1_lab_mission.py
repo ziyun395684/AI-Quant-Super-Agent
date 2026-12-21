@@ -94,7 +94,8 @@ def test_offline_choice_and_dedupe_survive_reconstruction(lab, tmp_path):
     assert seen == [AgentId.A01, AgentId.A00]
     pending = load_task_request(journal, first.task_id)
     assert pending.kind == "lab_hypothesis" and pending.source_message_id is None
-    assert pending.payload["symbol"] == "000001" and pending.payload["method"] == "MOMENTUM"
+    assert pending.payload["symbol"] == "000001" and "method" not in pending.payload
+    assert pending.payload["keys"]["hypothesis_key"] is None
     assert pending.payload["selection"][0] == "r1-select"
     task = journal.load(first.task_id)
     claims = journal.transition(
@@ -117,7 +118,7 @@ def test_offline_choice_and_dedupe_survive_reconstruction(lab, tmp_path):
     different.start()
     second = different.tick()
     assert second.status == "QUEUED" and second.task_id != first.task_id
-    assert load_task_request(journal, second.task_id).payload["method"] == "REVERSION"
+    assert "method" not in load_task_request(journal, second.task_id).payload
     assert len(journal.list_tasks()) == 2
     assert task.priority.name == "NEW_OPPORTUNITY"
     assert pending.payload["research_value"]["max_fixture_fee_ticks"] == 21
@@ -135,9 +136,11 @@ def test_offline_choice_and_dedupe_survive_reconstruction(lab, tmp_path):
     revision = load_task_request(journal, queued.task_id).payload
     assert revision["parent_research"] == {
         "task_id": first.task_id,
-        "fingerprint": pending.payload["fingerprint"],
+        "hypothesis_key": None,
+        "method": "",
         "change": "DATA",
     }
+    assert revision["evidence_digest"] != pending.payload["evidence_digest"]
     assert revision["research_value"]["novelty"] == "REVISION"
     assert journal.load(queued.task_id).priority.name == "ACTIVE_RESEARCH"
 
@@ -1982,3 +1985,598 @@ def test_v33_t03_archive_and_audit_share_the_frozen_fold_plan(lab, tmp_path):
     )
     assert bad.decision is ReviewDecision.REJECT
     assert args[4].verify() == 2
+
+
+# --- V3.3 T04: one hypothesis, fingerprints and real strategy identity ---------------
+
+
+def _t04_runner(lab, mock, *, name, symbols=("000001",), **options):
+    journal, _, mission, sessions = lab
+    oos = tuple(day + timedelta(days=7) for day in sessions)
+    path = Path(journal.engine.url.database).parent / "data" / "000001.csv"
+    if str(oos[0].date()) not in path.read_text(encoding="utf-8"):
+        with path.open("a", encoding="utf-8") as stream:
+            stream.writelines(f"{day.date()},000001,10,10.5,11,10,100\n" for day in oos)
+    runner = mission(name, mock, symbols=symbols, oos_sessions=oos, **options)
+    runner.start()
+    return runner, oos
+
+
+def _t04_count_tasks(journal):
+    return len(journal.list_tasks())
+
+
+def _t04_mock(
+    method="MOMENTUM", *, seen=None, a02_features=None, a04_features=None, a02_features_a04=None
+):
+    def mock(req, messages):
+        if req.role is AgentId.A02:
+            if a02_features is not None:
+                a02_features.append(json.loads(messages[-1].content))
+            if method == "bad":
+                return response({"ref": req.refs[0], "method": "SCALPING"})
+            return response({"ref": req.refs[0], "method": method})
+        if req.role is AgentId.A04:
+            if a04_features is not None:
+                a04_features.append(json.loads(messages[-1].content))
+            features = json.loads(messages[-1].content)
+            return response({"operator": features["operator"], "window": 2})
+        return picker("000001")(req, messages)
+
+    return mock
+
+
+def _t04_archive(journal, runner, *, max_ticks=16):
+    """Drive one terminal mission robustly and return its archive (if published)."""
+    state = runner.status()
+    for _ in range(max_ticks):
+        state = runner.tick()
+        if state.status in ("BACKTESTED", "FAILED", "NO_OP", "CANCELLED"):
+            try:
+                return state, runner.archive()["archive"]
+            except KeyError:
+                continue
+    return state, None
+
+
+@pytest.mark.parametrize("method", ["MOMENTUM", "REVERSION"])
+def test_v33_t04_a02_chooses_real_method_in_uptrend_and_chain_agrees(lab, method):
+    """A02 may propose REVERSION on an up move; queue, protocol, code and memory agree."""
+    from poc.research.lab_strategy import load_lab_strategy
+    from poc.research.local_strategy_registry import LocalStrategyRegistry
+    from poc.research.synthetic_experiment_register import SyntheticExperimentRegister
+
+    journal, _, _, _ = lab
+    runner, _ = _t04_runner(lab, _t04_mock(method), name=f"t04-{method.lower()}")
+    queued_state = runner.tick()
+    assert queued_state.status == "QUEUED", queued_state
+    queued = load_task_request(journal, queued_state.task_id).payload
+    # The up move (close_change 1/5) is recorded; the method is exactly what A02 decided.
+    assert queued["candidates"][queued["opportunity_id"]][1] == "1/5"
+    # The scan never fills a final method: it is decided by A02 when the draft is made.
+    assert "method" not in queued
+    keys = queued["keys"]
+    assert set(keys) == {"opportunity", "hypothesis_key", "strategy_digest", "experiment_key"}
+    assert len(keys["opportunity"]) == 64
+    assert keys["hypothesis_key"] is None
+    assert keys["strategy_digest"] is None and keys["experiment_key"] is None
+    # Rebuilding the same mission does not re-decide or create another task.
+    assert runner.status() == queued_state
+    assert len(journal.list_tasks()) == 1
+
+    draft_state = runner.tick()
+    assert draft_state.status == "DRAFTED", draft_state
+    draft = load_task_request(journal, draft_state.task_id).payload["draft"]
+    assert draft["method"] == method
+    assert (
+        draft["signal"].startswith("follow" if method == "MOMENTUM" else "fade")
+        and "close" in draft["signal"]
+    )
+    frozen_state = runner.tick()
+    assert frozen_state.status == "FROZEN", frozen_state
+    register = SyntheticExperimentRegister(Path(journal.engine.url.database))
+    frozen_payload = load_task_request(journal, frozen_state.task_id).payload
+    protocol = register.protocol(frozen_payload["protocol_id"])
+    assert frozen_payload["method"] == method
+    frozen_key = frozen_payload["keys"]["hypothesis_key"]
+    assert len(frozen_key) == 64 and frozen_key != keys["opportunity"]
+    frozen_record = json.loads(register.evidence(protocol.parameters_ref))["draft"]
+    assert frozen_record["method"] == method
+    assert frozen_record["keys"]["hypothesis_key"] == frozen_key
+
+    ready = runner.tick()
+    assert ready.status == "STRATEGY_READY", ready
+    strategy = load_task_request(journal, ready.task_id).payload["strategy"]
+    assert strategy["spec"]["operator"] == method
+    assert strategy["keys"]["hypothesis_key"] == frozen_key
+    from poc.research.research_identity import strategy_digest
+
+    assert strategy["keys"]["strategy_digest"] == strategy_digest(
+        strategy["code_digest"], strategy["compiler"]
+    )
+    assert len(strategy["keys"]["experiment_key"] or "") == 64
+    code = load_lab_strategy(
+        LocalStrategyRegistry(Path(journal.engine.url.database)),
+        register,
+        strategy,
+        expected_digest=journal.load(
+            load_task_request(journal, ready.task_id).payload["parent"]
+        ).result,
+    )
+    assert f'"mode": "{"breakout" if method == "MOMENTUM" else "reversion"}"' in code
+
+    done = runner.tick()
+    assert done.status == "BACKTESTED", done
+    assert runner.tick() == done  # terminal tick publishes the archive
+    archive = runner.archive()["archive"]
+    assert archive["method"] == method
+    assert archive["keys"]["experiment_key"] == strategy["keys"]["experiment_key"]
+    with journal.engine.connect() as conn:
+        content = conn.exec_driver_sql(
+            "SELECT content FROM synthetic_memories WHERE memory_id=?", (archive["memory_id"],)
+        ).scalar_one()
+    stored = json.loads(content)
+    assert stored["method"] == method
+    assert stored["keys"] == strategy["keys"]
+    # Selection runs inline; the four scheduled stages must each exist exactly once.
+    assert runner.tick() == done and runner.archive()["archive"] == archive
+    assert sorted(
+        load_task_request(journal, task.task_id).kind for task in journal.list_tasks()
+    ) == ["lab_backtest", "lab_freeze", "lab_hypothesis", "lab_strategy"]
+
+
+def test_v33_t04_same_opportunity_two_permitted_methods_register_independently(lab):
+    """One opportunity, two permitted methods: two independent tasks and protocols."""
+    from poc.research.synthetic_experiment_register import SyntheticExperimentRegister
+
+    journal, _, _, _ = lab
+    runner_a, _ = _t04_runner(lab, _t04_mock("MOMENTUM"), name="t04-a")
+    state_a = runner_a.tick()
+    draft_a = runner_a.tick()
+    assert draft_a.status == "DRAFTED"
+    runner_b, _ = _t04_runner(lab, _t04_mock("REVERSION"), name="t04-b")
+    state_b = runner_b.tick()
+    assert state_a.status == state_b.status == "QUEUED", (state_a, state_b)
+    a = load_task_request(journal, state_a.task_id).payload
+    b = load_task_request(journal, state_b.task_id).payload
+    # Same opportunity key, distinct hypothesis keys, distinct task ids.
+    assert a["opportunity_id"] == b["opportunity_id"]
+    assert a["keys"]["opportunity"] == b["keys"]["opportunity"]
+    assert a["keys"]["hypothesis_key"] is b["keys"]["hypothesis_key"] is None
+    draft_b = runner_b.tick()
+    assert draft_b.status == "DRAFTED"
+    assert (
+        load_task_request(journal, draft_a.task_id).payload["draft"]["keys"]["hypothesis_key"]
+        != load_task_request(journal, draft_b.task_id).payload["draft"]["keys"]["hypothesis_key"]
+    )
+    assert state_a.task_id != state_b.task_id
+    archives = {}
+    for method, runner, expected in (
+        ("MOMENTUM", runner_a, state_a),
+        ("REVERSION", runner_b, state_b),
+    ):
+        # Interleave both tasks stage by stage to show they do not block each other.
+        for _ in range(6):
+            state = runner.tick()
+            if state.status == "BACKTESTED":
+                break
+        assert state.status == "BACKTESTED", (method, state)
+        assert runner.tick() == state
+        archives[method] = runner.archive()["archive"]
+    assert archives["MOMENTUM"]["method"] == "MOMENTUM"
+    assert archives["REVERSION"]["method"] == "REVERSION"
+    register = SyntheticExperimentRegister(Path(journal.engine.url.database))
+    assert len(set(register.protocol_ids())) == 2
+    assert len(journal.list_tasks()) == 8
+
+
+def test_v33_t04_same_method_across_missions_without_new_evidence_does_not_duplicate(lab):
+    journal, _, mission, sessions = lab
+    seen = []
+
+    def mock(req, messages):
+        if req.role is AgentId.A02:
+            seen.append(req.round_no)
+            return response({"ref": req.refs[0], "method": "MOMENTUM"})
+        if req.role is AgentId.A04:
+            return response({"operator": "MOMENTUM", "window": 2})
+        return picker("000001")(req, messages)
+
+    oos = tuple(day + timedelta(days=7) for day in sessions)
+    first = mission("t04-dup-1", mock, symbols=("000001",), oos_sessions=oos)
+    first.start()
+    queued = first.tick()
+    assert queued.status == "QUEUED"
+    assert first.tick().status == "DRAFTED"
+    second = mission("t04-dup-2", mock, symbols=("000001",), oos_sessions=oos)
+    second.start()
+    assert second.tick().status == "QUEUED"
+    dup = second.tick()
+    assert dup.status == "NO_OP" and dup.reason == "DUPLICATE_RESEARCH"
+    assert len(seen) == 2  # A02 must choose before we can know the real method.
+    assert (
+        sum(
+            load_task_request(journal, t.task_id).kind == "lab_freeze" for t in journal.list_tasks()
+        )
+        == 1
+    )
+    # A different method on the same evidence is new research, not a duplicate.
+    other = mission("t04-dup-3", _t04_mock("REVERSION"), symbols=("000001",), oos_sessions=oos)
+    other.start()
+    different = other.tick()
+    assert different.status == "QUEUED" and different.task_id != queued.task_id
+    assert other.tick().status == "DRAFTED"
+    assert (
+        sum(
+            load_task_request(journal, t.task_id).kind == "lab_freeze" for t in journal.list_tasks()
+        )
+        == 2
+    )
+
+
+def test_v33_t04_retest_with_new_evidence_requires_parent_and_reason(lab):
+    journal, _, mission, sessions = lab
+    oos = tuple(day + timedelta(days=7) for day in sessions)
+    path = Path(journal.engine.url.database).parent / "data" / "000001.csv"
+    first = mission("t04-retest-1", _t04_mock(), symbols=("000001",), oos_sessions=oos)
+    first.start()
+    original = first.tick()
+    assert original.status == "QUEUED"
+    original_payload = load_task_request(journal, original.task_id).payload
+    original_draft = first.tick()
+    assert original_draft.status == "DRAFTED"
+    actual_key = load_task_request(journal, original_draft.task_id).payload["draft"]["keys"][
+        "hypothesis_key"
+    ]
+    # New evidence: the last training close is revised -> a new evidence digest, same claim.
+    text = path.read_text(encoding="utf-8")
+    path.write_text(text.replace(",12,12,12,12,", ",13,13,13,13,"), encoding="utf-8")
+    second = mission("t04-retest-2", _t04_mock(), symbols=("000001",), oos_sessions=oos)
+    second.start()
+    revised = second.tick()
+    assert revised.status == "QUEUED" and revised.task_id != original.task_id
+    payload = load_task_request(journal, revised.task_id).payload
+    assert payload["evidence_digest"] != original_payload["evidence_digest"]
+    assert payload["keys"]["opportunity"] == original_payload["keys"]["opportunity"]
+    assert payload["parent_research"]["hypothesis_key"] == actual_key
+    assert payload["prior"] == {
+        "task_id": original.task_id,
+        "experiment_key": original_payload["keys"]["experiment_key"],
+        "reason": "NEW_EVIDENCE",
+        "evidence_digest": payload["evidence_digest"],
+    }
+    # Re-running the same revised evidence under another mission name is still a duplicate.
+    retry = mission("t04-retest-3", _t04_mock(), symbols=("000001",), oos_sessions=oos)
+    retry.start()
+    again = retry.tick()
+    assert again.status == "NO_OP" and again.reason == "DUPLICATE_RESEARCH"
+    assert len(journal.list_tasks()) == 3  # original hypothesis/freeze, revised hypothesis only
+    assert second.tick().status == "DRAFTED"
+    assert (
+        load_task_request(journal, second.status().task_id).payload["draft"]["keys"][
+            "hypothesis_key"
+        ]
+        == actual_key
+    )
+
+
+def test_v33_t04_hypothesis_key_ignores_renaming_reordering_and_ids():
+    """Renaming prose, changing a model ID or reordering JSON is not new research."""
+    from poc.research.research_identity import experiment_key, hypothesis_key, opportunity_key
+
+    opp = {
+        "market": "STOCK",
+        "pool_ref": "b" * 64,
+        "candidates": ["000001"],
+        "as_of": "2026-01-07T15:00:00+08:00",
+        "period": "1d",
+        "feature_refs": ["CLOSE_DELTA"],
+        "regime": "TREND",
+        "quality_flags": [],
+    }
+    one = {
+        "schema": "HYPOTHESIS_V1",
+        "opportunity": opportunity_key(opp),
+        "direction": "LONG",
+        "logic": "close rises over prior close",
+        "holding": 1,
+        "baseline": "FLAT_CASH",
+        "falsifier": "net <= 0",
+        "method": "MOMENTUM",
+    }
+    two = {**one, "method": "REVERSION"}  # a different permitted method label is not a new claim
+    three = {
+        "method": "REVERSION",
+        "falsifier": "net <= 0",
+        "baseline": "FLAT_CASH",
+        "holding": 1,
+        "logic": "close rises over prior close",
+        "direction": "LONG",
+        "opportunity": opportunity_key(opp),
+    }
+    assert hypothesis_key({**one, "schema": "HYPOTHESIS_V1"}) == hypothesis_key(
+        {**one, "schema": "HYPOTHESIS_V1"}
+    )
+    assert hypothesis_key(one) == hypothesis_key(two) == hypothesis_key(three)
+    from poc.research.research_identity import IdentityRejected
+
+    with pytest.raises(IdentityRejected):
+        hypothesis_key({**one, "title": "Breakout", "id": "hyp-zzz"})
+    rev = {**one, "direction": "REVERSE", "logic": "close falls over prior close"}
+    assert hypothesis_key(rev) != hypothesis_key(one)
+    strategy = {"spec_digest": "a" * 64, "compiler": "lab-forge-ast-v1"}
+    protocol = {
+        "protocol_id": "SYNTH-LAB-X",
+        "data_ref": "d" * 64,
+        "cost_ref": "c" * 64,
+        "execution_ref": "e" * 64,
+    }
+    base = experiment_key(strategy, protocol)
+    assert experiment_key({**strategy, "strategy_id": "OTHER", "version": 9}, protocol) == base
+    # A different registered protocol id is the same experiment when data, cost and execution agree.
+    assert experiment_key(strategy, {**protocol, "protocol_id": "SYNTH-LAB-Y"}) == base
+    assert experiment_key(strategy, {**protocol, "data_ref": "f" * 64}) != base
+    assert experiment_key(strategy, {**protocol, "cost_ref": "f" * 64}) != base
+    assert experiment_key(strategy, {**protocol, "execution_ref": "f" * 64}) != base
+
+
+def test_v33_t04_retest_without_change_is_rejected_by_key():
+    from poc.research.research_identity import hypothesis_key
+
+    base = {
+        "opportunity": "o" * 64,
+        "direction": "LONG",
+        "logic": "x",
+        "holding": 1,
+        "baseline": "FLAT_CASH",
+        "falsifier": "net <= 0",
+    }
+    assert hypothesis_key(base) == hypothesis_key({**base, "method": "REVERSION"})
+    with pytest.raises(ValueError):
+        hypothesis_key({**base, "falsifier": ""})
+
+
+def test_v33_t04_spec_drives_role_prompts_validator_and_compiler(lab):
+    """One strategy-spec model drives A02/A04 prompts, gateway parsing and compilation."""
+    from poc.model_gateway.lab_roles import validate_role_decision
+    from poc.research.lab_spec import LAB_SPEC, strategy_spec_v1
+    from poc.research.lab_strategy import compile_strategy, read_strategy_input, strategy_compiler
+    from poc.research.synthetic_experiment_register import SyntheticExperimentRegister
+
+    spec = LAB_SPEC
+    assert spec["version"] == "LAB_SPEC_V1"
+    assert spec["methods"] == ("MOMENTUM", "REVERSION")
+    assert spec["features"] == ("CLOSE_DELTA", "OPEN_DELTA")
+    assert spec["windows"] == (2, 2) and spec["max_training_sessions"] == 3
+    assert strategy_spec_v1()["version"] == spec["version"]
+    assert (
+        validate_role_decision(AgentId.A02, {"ref": "r", "method": "REVERSION"}, ("r",))["method"]
+        == "REVERSION"
+    )
+    with pytest.raises(ValueError):
+        validate_role_decision(AgentId.A02, {"ref": "r", "method": "SCALPING"}, ("r",))
+
+    journal, _, _, _ = lab
+    prompts = []
+
+    def mock(req, messages):
+        if req.role is AgentId.A04:
+            prompts.append(messages[0].content)
+            return response({"operator": "REVERSION", "window": 2})
+        return _hypothesis(req, messages)
+
+    runner, _ = _research(lab, mock)
+    for _ in range(4):
+        state = runner.tick()
+    assert state.status == "STRATEGY_READY", state
+    assert "window: 2..2" in prompts[0] and "2..60" not in prompts[0]
+    db = Path(journal.engine.url.database)
+    register = SyntheticExperimentRegister(db)
+    strategy = load_task_request(journal, state.task_id).payload["strategy"]
+    source = read_strategy_input(register, strategy["protocol_id"], strategy["parameters_ref"])
+    assert compile_strategy(source, strategy["spec"]).passed
+    with pytest.raises(ValueError, match="preregistered bounds"):
+        compile_strategy(source, {"operator": "REVERSION", "window": 3})
+    assert strategy_compiler({"feature": "OPEN_DELTA"}) == "lab-forge-ast-v2"
+    assert strategy_compiler({"feature": "CLOSE_DELTA"}) == "lab-forge-ast-v1"
+
+
+def test_v33_t04_open_delta_depends_on_prior_open_not_prior_close(lab):
+    from poc.research.local_strategy_forge import forge_strategy
+
+    forged_open = forge_strategy(
+        mode="breakout", threshold_ticks=20, reference_field="prior_open_ticks"
+    )
+    forged_close = forge_strategy(
+        mode="breakout", threshold_ticks=20, reference_field="reference_ticks"
+    )
+    assert "上一交易日开盘价" in forged_open.logic.entry_rule
+    assert "参考收盘价" in forged_close.logic.entry_rule
+    # Same generated code differs in the context key read.
+    assert "prior_open_ticks" in forged_open.code and "prior_open_ticks" not in forged_close.code
+
+
+def test_v33_t04_legacy_index_is_read_only_and_nobody_re_signs(lab):
+    from poc.research.research_identity import legacy_research_identity
+
+    row = {
+        "symbol": "000001",
+        "period": "1d",
+        "method": "MOMENTUM",
+        "as_of": "2026-01-07T15:00:00+08:00",
+        "opportunity_id": "opp-1",
+        "snapshot_refs": [],
+        "claim": {
+            "direction": "LONG",
+            "logic": "trend continuation",
+            "holding": 1,
+            "baseline": "FLAT_CASH",
+            "falsifier": "net OOS return <= 0",
+        },
+    }
+    before = dict(row)
+    mapped = legacy_research_identity(row)
+    assert mapped["schema"] == "LEGACY_LAB_INDEX_V1"
+    assert mapped["read_only"] is True and mapped["mapped"] is True
+    assert mapped["re_signed"] is False
+    assert set(mapped["keys"]) == {
+        "opportunity",
+        "hypothesis_key",
+        "strategy_digest",
+        "experiment_key",
+    }
+    assert len(mapped["keys"]["opportunity"]) == len(mapped["keys"]["hypothesis_key"]) == 64
+    assert mapped["keys"]["strategy_digest"] is None and mapped["keys"]["experiment_key"] is None
+    assert mapped["legacy_fingerprint"] is None
+    # None of the legacy fields are modified in place; a row without a claim is not mapped.
+    assert row == before
+    bare = legacy_research_identity({k: v for k, v in row.items() if k != "claim"})
+    assert bare["mapped"] is False and bare["keys"]["hypothesis_key"] is None
+    assert bare["read_only"] is True and bare["re_signed"] is False
+    journal, _, mission, _ = lab
+    runner = mission("t04-legacy", picker("000001"))
+    runner.start()
+    old_evidence = json.dumps({k: v for k, v in row.items() if k != "claim"})
+    fingerprint = "f" * 64
+    with journal.engine.begin() as conn:
+        conn.exec_driver_sql(
+            "UPDATE aqs_lab_selection SET fingerprint=?, evidence=?", (fingerprint, old_evidence)
+        )
+    view = runner.legacy_selection_identity()
+    assert view["legacy_fingerprint"] == fingerprint
+    assert view["mapped"] is False and view["re_signed"] is False
+    with journal.engine.connect() as conn:
+        assert tuple(
+            conn.exec_driver_sql("SELECT fingerprint,evidence FROM aqs_lab_selection").one()
+        ) == (fingerprint, old_evidence)
+
+
+def test_v33_t04_two_processes_race_for_one_task(lab):
+    """Two OS processes submitting the same hypothesis at once leave one valid task."""
+    import subprocess
+    import sys
+    import time
+
+    from sqlalchemy import create_engine
+
+    from poc.security.control import SafetyControl
+
+    journal, _, _, sessions = lab
+    db = Path(journal.engine.url.database)
+    oos = tuple(day + timedelta(days=7) for day in sessions)
+    path = db.parent / "data" / "000001.csv"
+    with path.open("a", encoding="utf-8") as stream:
+        stream.writelines(f"{day.date()},000001,10,10,10,10,100\n" for day in oos)
+    engine = create_engine(f"sqlite:///{db}")
+    control = SafetyControl(engine, services=("scheduler",), local_fixture=True)
+    fence = int(control.snapshot().fencing_token)
+    engine.dispose()
+    # Independent Missions race after both have selected the same opportunity;
+    # the database must let only one publish a pending hypothesis task.
+    script = r"""
+import json, sys, time
+from datetime import datetime, timedelta
+from pathlib import Path
+from sqlalchemy import create_engine
+sys.path.insert(0, sys.argv[4])
+from poc.data.local_daily import SHANGHAI
+from poc.data.synthetic_ohlcv import FrozenOHLCVStore
+from poc.model_gateway.offline import Fixture, Outcome, Usage
+from poc.research.lab_mission import LabMission
+from poc.scheduler.agent_roster import AgentId
+from poc.scheduler.task_journal import SyntheticTaskJournal
+from poc.security.control import SafetyControl
+
+db = Path(sys.argv[1]); gate = Path(sys.argv[2]); fence = int(sys.argv[3])
+engine = create_engine(f"sqlite:///{db}")
+journal = SyntheticTaskJournal(engine)
+control = SafetyControl(engine, services=("scheduler",), local_fixture=True)
+store = FrozenOHLCVStore(db.parent / "bars.db")
+sessions = tuple(datetime(2026, 1, d, 15, tzinfo=SHANGHAI) for d in (5, 6, 7))
+oos = tuple(day + timedelta(days=7) for day in sessions)
+
+def resp(body):
+    return Fixture(Outcome.RESPONSE, "review", json.dumps(body), Usage(5, 5))
+
+def mock(req, messages):
+    if req.role is AgentId.A01:
+        feats = json.loads(messages[-1].content)
+        return resp({"ref": next(ref for ref, values in feats.items() if values[0] == "000001")})
+    if req.role is AgentId.A02:
+        return resp({"ref": req.refs[0], "method": "MOMENTUM"})
+    if req.role is AgentId.A04:
+        return resp({"operator": "MOMENTUM", "window": 2})
+    return resp({"decision": "SELECT", "ref": req.refs[0]})
+
+m = LabMission(journal, control, store, fence=fence, mission_id=gate.name, root=db.parent / "data",
+               symbols=("000002", "000001"), sessions=sessions, as_of=sessions[-1], mock=mock,
+               oos_sessions=oos)
+m.start()
+gate.write_text("ready", encoding="utf-8")
+while gate.read_text(encoding="utf-8") != "go":
+    time.sleep(0.005)
+# Both processes have scanned and asked A01/A00 before either one publishes the task.
+from poc.model_gateway import lab_roles
+original = lab_roles.LabRoleGateway.invoke
+def synced(self, request, *, features=""):
+    reply = original(self, request, features=features)
+    if request.call_id == "r1-select":
+        gate.write_text("selected", encoding="utf-8")
+        while gate.read_text(encoding="utf-8") != "both":
+            time.sleep(0.005)
+    return reply
+lab_roles.LabRoleGateway.invoke = synced
+state = m.tick()
+print(json.dumps({"status": state.status, "task_id": state.task_id}))
+"""
+    repo = str(Path(__file__).resolve().parents[2])
+    procs = []
+    try:
+        for index in (1, 2):
+            gate = db.parent / f"t04-gate-{index}"
+            gate.write_text("waiting", encoding="utf-8")
+            procs.append(
+                (
+                    gate,
+                    subprocess.Popen(
+                        [sys.executable, "-c", script, str(db), str(gate), str(fence), repo],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                    ),
+                )
+            )
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline and any(
+            gate.read_text(encoding="utf-8") != "ready" for gate, _ in procs
+        ):
+            time.sleep(0.01)
+        assert all(gate.read_text(encoding="utf-8") == "ready" for gate, _ in procs), "child setup"
+        for gate, _ in procs:
+            gate.write_text("go", encoding="utf-8")
+        while time.monotonic() < deadline and any(
+            gate.read_text(encoding="utf-8") != "selected" for gate, _ in procs
+        ):
+            time.sleep(0.01)
+        assert all(gate.read_text(encoding="utf-8") == "selected" for gate, _ in procs), "ranks"
+        for gate, _ in procs:
+            gate.write_text("both", encoding="utf-8")
+        outcomes = []
+        for _, proc in procs:
+            out, err = proc.communicate(timeout=90)
+            assert proc.returncode == 0, err[-2000:]
+            outcomes.append(json.loads(out.strip().splitlines()[-1]))
+    finally:
+        for _, proc in procs:
+            if proc.poll() is None:
+                proc.kill()
+    queued = [item for item in outcomes if item["status"] == "QUEUED"]
+    assert len(queued) == 1, outcomes
+    assert len(journal.list_tasks()) == 1
+    with journal.engine.connect() as conn:
+        rows = conn.exec_driver_sql(
+            "SELECT mission, status, task_id FROM aqs_lab_selection"
+        ).fetchall()
+        assert sorted(row[1] for row in rows) == ["NO_OP", "QUEUED"]
+        assert [row[2] for row in rows if row[1] == "QUEUED"] == [queued[0]["task_id"]]
+        assert conn.exec_driver_sql("SELECT COUNT(*) FROM aqs_research_index").scalar_one() == 1

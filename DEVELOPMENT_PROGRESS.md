@@ -1,3 +1,11 @@
+## 2026-12-21 — V3.3 T04 统一假设、指纹与实际策略身份（PASS，DEV / LAB_OFFLINE）
+
+- 接续另一智能体未提交实现（HEAD `0e62c85`）；原红测 9 failed/1 passed，本次接管复测 6 failed/5 passed。定位策略证据错误为测试读尚未执行的 A05 任务结果而非其 A04 父任务摘要；归档需终态 tick，选题内联、实际四个持久任务。未放宽证据校验。
+- `poc/research/lab_mission.py`：稳定观察窗口机会键与规范化训练证据分离，A02 前不填写方法/真实假设键；SQLite `BEGIN IMMEDIATE` 内部分唯一索引约束未决机会+证据，A02 后真实假设键+证据唯一登记，重复只留提案/原任务引用，不下发新冻结任务；另一许可方法可独立登记；修订数据带父引用、NEW_EVIDENCE。实际持有期进入 claim；冻结草案、策略、归档与私有记忆一致；实验键绑定实际代码/编译器、数据、成本、执行规则，不用模型调用或任务 ID 充当身份。旧 fingerprint 与证据原字节保留，只读映射缺真实 claim 时不上新签名。
+- `poc/research/lab_spec.py` 统一角色、校验及编译的 V1 窗口 2、方法和特征；严格拒绝非法窗口但保留一次有界单项机械修复；OPEN_DELTA 为当前收盘对前期开盘，归档明确实际特征含义。规格纯标准库，`python -S -c "import poc.security.blind_worker"` exit 0，避免引入 SQLAlchemy 到独立盲 worker。复用原策略版本登记与执行，不改正式准入。
+- Windows p311 Python 3.11.17 / PYTHONUTF8=1，pytest `-p no:cacheprovider`、独立项目 basetemp。定向 `tests/unit/test_r1_lab_mission.py -k v33_t04 -q` → **11 passed / 10.25s / exit 0**；最终受影响回归 `tests/unit/test_r1_lab_mission.py tests/unit/test_r1_lab_roles.py tests/unit/test_local_strategy_registry.py tests/unit/test_local_strategy_forge.py tests/unit/test_r2_stock_evaluation.py tests/unit/test_r209_blind_domain.py -q` → **168 passed / 85.26s / exit 0**（含 11 项定向，不相加）。真实双进程竞争由不同 Mission 同步选中同一机会，一条 QUEUED、一条 NO_OP、索引和任务各一条；上涨行情的顺势/反转均真实完成策略与账本、归档；旧 SQLite 行前后字节一致。Ruff check/format 8 文件通过，OpenSpec 2.4.0 phase2-autonomous-research strict valid。[收据](artifacts/v33/T04/T04-20261221-1428/result.json)、[回归 JUnit](artifacts/v33/T04/T04-20261221-1428/regression.xml) 含命令和工件摘要。
+- 本轮不启动 Docker（仅宿主盲 worker 回归与标准库导入，不重宣告实机隔离），不调用真实模型/费用/实盘、不触碰其他项目；正式 G6/AT05 NOT_RUN，原阻塞台账不变。按 Git 新规则独立本地提交 T04，不推送/合并。下一项 **T05 把增强评价接进同一次双轮 Mission**，等待用户指令。
+
 ## 2026-12-21 — V3.3 T03 修复三日滚动验证退化（PASS）
 
 - 读到 T01 已验收并提交（`24b6d31`），`adb3069` 写入 Git 管理规则；本轮只推进 T03，不改其他任务，未推送。

@@ -14,21 +14,32 @@ from sqlalchemy.engine import Connection
 
 from poc.model_gateway.offline import Denied, Fixture, InvalidOutput, Outcome, Unavailable, Usage
 from poc.model_gateway.role_router import RoleMessage, messages_digest
+from poc.research.lab_spec import LAB_SPEC, validation_bounds
 from poc.scheduler.agent_roster import AgentId
 from poc.security.control import SafetyControl
 
 _ID = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
+
 _PROMPTS = {
     AgentId.A00: "选择候选或停止。仅 JSON：{decision: SELECT|NO_OP, ref: 候选引用|null}。",
     AgentId.A01: "从已提供的行情证据提名机会。仅 JSON：{ref: 证据引用}。不得生成行情。",
-    AgentId.A02: "提出可验证的研究假设。仅 JSON：{ref: 机会引用, method: MOMENTUM|REVERSION}。",
+    AgentId.A02: (
+        "提出可验证的研究假设。仅 JSON：{ref: 机会引用, method: "
+        + "|".join(LAB_SPEC["methods"])
+        + "}。method 由你决定，不随涨跌自动填写。"
+    ),
     AgentId.A04: (
-        "提出受限策略规格。仅 JSON：{operator: MOMENTUM|REVERSION, window: 2..60 的整数, "
-        "feature: CLOSE_DELTA|OPEN_DELTA（可省略，默认 CLOSE_DELTA；须符合冻结范围）}。"
+        "提出受限策略规格。仅 JSON：{operator: "
+        + "|".join(LAB_SPEC["methods"])
+        + ", window: "
+        + f"{LAB_SPEC['windows'][0]}..{LAB_SPEC['windows'][1]} 的整数（旧 V1 明示仅此范围）"
+        + ", feature: "
+        + "|".join(LAB_SPEC["features"])
+        + f"（可省略，默认 {LAB_SPEC['default_feature']}；须符合冻结范围）"
+        + "}。"
     ),
     AgentId.A09: "归档实际结果。仅 JSON：{ref: 结果引用, disposition: KEEP|REJECT}。不得授予资格。",
 }
-_METHODS = ("MOMENTUM", "REVERSION")
 
 
 def _identifier(value: object) -> bool:
@@ -44,13 +55,19 @@ def _object(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return result
 
 
-def _parse(role: AgentId, raw: str, refs: tuple[str, ...]) -> dict[str, object]:
-    try:
-        body = json.loads(raw, object_pairs_hook=_object)
-    except (ValueError, RecursionError):
-        raise InvalidOutput("LAB response is not a JSON object") from None
+def _validate(
+    role: AgentId,
+    body: object,
+    refs: tuple[str, ...],
+    spec: dict[str, object] | None = None,
+    *,
+    reject: type[Exception] = InvalidOutput,
+) -> dict[str, object]:
+    bounds = validation_bounds(spec)
+    methods = bounds["methods"]
+    features = bounds["features"]
     if not isinstance(body, dict):
-        raise InvalidOutput("LAB response is not a JSON object")
+        raise reject("LAB response is not an object")
     ref = body.get("ref")
     known_ref = isinstance(ref, str) and ref in refs
     if role is AgentId.A00:
@@ -61,15 +78,15 @@ def _parse(role: AgentId, raw: str, refs: tuple[str, ...]) -> dict[str, object]:
     elif role is AgentId.A01:
         valid = body.keys() == {"ref"} and known_ref
     elif role is AgentId.A02:
-        valid = body.keys() == {"ref", "method"} and known_ref and body["method"] in _METHODS
+        valid = body.keys() == {"ref", "method"} and known_ref and body["method"] in methods
     elif role is AgentId.A04:
         window = body.get("window")
         valid = (
             {"operator", "window"} <= body.keys() <= {"operator", "window", "feature"}
-            and body.get("feature", "CLOSE_DELTA") in ("CLOSE_DELTA", "OPEN_DELTA")
-            and body["operator"] in _METHODS
+            and body.get("feature", bounds["default_feature"]) in features
+            and body["operator"] in methods
             and type(window) is int
-            and 2 <= window <= 60
+            and bounds["window_min"] <= window <= bounds["window_max"]
         )
     else:
         valid = (
@@ -78,8 +95,50 @@ def _parse(role: AgentId, raw: str, refs: tuple[str, ...]) -> dict[str, object]:
             and body["disposition"] in ("KEEP", "REJECT")
         )
     if not valid:
-        raise InvalidOutput("LAB response violates role schema or reference scope")
-    return body
+        raise reject("LAB response violates role schema, spec bounds or reference scope")
+    return dict(body)
+
+
+def validate_role_decision(
+    role: AgentId,
+    body: object,
+    refs: tuple[str, ...] = (),
+    *,
+    spec: dict[str, object] | None = None,
+) -> dict[str, object]:
+    """Validate one role decision against the single LAB spec; raise ValueError when invalid."""
+    if type(role) is not AgentId or role not in _PROMPTS:
+        raise ValueError("unknown LAB role")
+    return _validate(role, body, tuple(refs), spec, reject=ValueError)
+
+
+class LookbackMismatch(InvalidOutput):
+    """A rejected A04 response with only a repairable window mismatch."""
+
+    def __init__(self, operator: str, feature: str, response_digest: str):
+        super().__init__("LAB lookback outside frozen bounds")
+        self.operator = operator
+        self.feature = feature
+        self.response_digest = response_digest
+
+
+def _parse(role: AgentId, raw: str, refs: tuple[str, ...]) -> dict[str, object]:
+    try:
+        body = json.loads(raw, object_pairs_hook=_object)
+    except (ValueError, RecursionError):
+        raise InvalidOutput("LAB response is not a JSON object") from None
+    if role is AgentId.A04 and isinstance(body, dict):
+        bounds = validation_bounds()
+        window = body.get("window")
+        if type(window) is int and not bounds["window_min"] <= window <= bounds["window_max"]:
+            # Validate every other field through the same contract; never accept this response.
+            _validate(role, {**body, "window": bounds["window_min"]}, refs)
+            raise LookbackMismatch(
+                body["operator"],
+                body.get("feature", bounds["default_feature"]),
+                sha256(raw.encode("utf-8", errors="surrogatepass")).hexdigest(),
+            )
+    return _validate(role, body, refs)
 
 
 @dataclass(frozen=True, slots=True)
@@ -222,7 +281,7 @@ class LabRoleGateway:
                 raise InvalidOutput("LAB mock response or usage exceeds its bounds")
             decision = _parse(request.role, raw, request.refs)
             digest = sha256(raw.encode("utf-8", errors="surrogatepass")).hexdigest()
-        except Exception:  # noqa: BLE001 - injected fixture errors must not expose raw text.
+        except Exception as exc:
             with self._authority() as conn:
                 conn.execute(
                     text("""
@@ -231,6 +290,8 @@ class LabRoleGateway:
                 """),
                     key,
                 )
+            if isinstance(exc, LookbackMismatch):
+                raise
             raise InvalidOutput("LAB mock response rejected") from None
         with self._authority() as conn:
             conn.execute(

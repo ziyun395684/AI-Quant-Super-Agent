@@ -30,7 +30,8 @@ Get-ChildItem -Name AGENTS.md, START_HERE.md, MASTER_TODO_V3_3.md, poc, scripts,
 
 ## 4　当前进度与下一项（以实际核实为准）
 
-- V3.3 于 2026-12-20 采用；检查器输出建议下一项 **T04　统一假设、指纹与实际策略身份**（DEV，依赖为空）。
+- V3.3 于 2026-12-20 采用；下一项 **T05　把增强评价接进同一次双轮 Mission**（DEV，T01/T03/T04 已 PASS）。
+- T04（2026-12-21）已 PASS：分离机会占用、实际假设、策略与实验身份；真实双进程竞争、跨 Mission 去重、独立方法及旧档只读映射通过。证据 `artifacts/v33/T04/T04-20261221-1428/result.json`。
 - T03（2026-12-21）已 PASS：统一滚动的不可变 `FoldPlan`（V2 6 日拟合、1 日隔离、5 日独立验证、步长 5、2 日信号、次收盘成交），回测/评价/归档/审计同版重算；F2/F3 样例、交易受阻/未平仓、追加未来行情不回写历史信号、V1 旧版复现均验证。证据 `artifacts/v33/T03/T03-20261221-1220/result.json`。
 - T01（2026-12-21）已 PASS：统一失败语义（`FeedbackV2`）、恢复增强评价的第二轮选题；旧三日夹具标记 `LEGACY_FIXTURE` 仅作历史对照。证据 `artifacts/v33/T01/T01-20261221-1035/result.json`。
 - T02（2026-12-21）已 PASS（CI 复核确认）：统一清单 `requirements-test.txt` 由 CI 与本地共用，独立干净 Python 3.11 环境全套 1520 passed；B14 已 RESOLVED。CI 通过与否不是业务验收信号。

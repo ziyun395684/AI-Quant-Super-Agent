@@ -40,7 +40,7 @@ def test_roles_route_distinct_prompts_and_persist_only_metadata(lab):
         AgentId.A00: '{"decision":"SELECT","ref":"r1"}',
         AgentId.A01: '{"ref":"r1"}',
         AgentId.A02: '{"ref":"r1","method":"REVERSION"}',
-        AgentId.A04: '{"operator":"MOMENTUM","window":12}',
+        AgentId.A04: '{"operator":"MOMENTUM","window":2}',
         AgentId.A09: '{"ref":"r1","disposition":"REJECT"}',
     }
     prompts = []
@@ -52,7 +52,7 @@ def test_roles_route_distinct_prompts_and_persist_only_metadata(lab):
     service = gateway(mock)
     replies = [service.invoke(request_for(role, call_id=role.value)) for role in fixtures]
     assert len(set(prompts)) == len({item.prompt_digest for item in replies}) == 5
-    assert replies[3].decision == {"operator": "MOMENTUM", "window": 12}
+    assert replies[3].decision == {"operator": "MOMENTUM", "window": 2}
     assert all(item.request.source == "MOCK" and item.model_id == "lab-mock-v1" for item in replies)
     with control.engine.connect() as conn:
         rows = conn.execute(text("SELECT * FROM aqs_lab_model_calls")).mappings().all()
@@ -70,6 +70,7 @@ def test_roles_route_distinct_prompts_and_persist_only_metadata(lab):
         (AgentId.A02, '{"ref":"r1","method":[]}'),
         (AgentId.A04, '{"operator":"MOMENTUM","window":true}'),
         (AgentId.A04, '{"operator":"MOMENTUM","window":61}'),
+        (AgentId.A04, '{"operator":"MOMENTUM","window":12}'),
         (AgentId.A09, '{"ref":"r1","disposition":"PROMOTE"}'),
         (AgentId.A09, "not-json"),
         (AgentId.A01, '"' + "x" * 512 + '"'),

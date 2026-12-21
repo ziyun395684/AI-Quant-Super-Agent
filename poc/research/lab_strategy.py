@@ -7,6 +7,7 @@ from hashlib import sha256
 
 from poc.backtest.local_daily_close import close_ticks
 from poc.replay.synthetic_matching import SyntheticBar
+from poc.research.lab_spec import FEATURE_SEMANTICS, LAB_SPEC, validation_bounds
 from poc.research.local_strategy_forge import (
     ForgedStrategy,
     evaluate_strategy_function,
@@ -16,14 +17,21 @@ from poc.research.local_strategy_registry import LocalStrategyRegistry
 from poc.research.synthetic_experiment_register import SyntheticExperimentRegister
 
 COMPILER = "lab-forge-ast-v1"
-STOCK_FEATURES = ("CLOSE_DELTA", "OPEN_DELTA")
+OPEN_COMPILER = "lab-forge-ast-v2"
+# The accepted sets are derived from the one LAB spec, never restated here.
+STOCK_FEATURES = tuple(LAB_SPEC["features"])
+_IN_MODES = {"MOMENTUM": "breakout", "REVERSION": "reversion"}
 
 
 def strategy_compiler(spec: dict) -> str:
-    return "lab-forge-ast-v2" if spec.get("feature") == "OPEN_DELTA" else COMPILER
+    return OPEN_COMPILER if spec.get("feature") == "OPEN_DELTA" else COMPILER
 
 
-_MODES = {"MOMENTUM": "breakout", "REVERSION": "reversion"}
+def feature_semantics(feature: str) -> str:
+    """Human meaning of a feature; OPEN_DELTA compares the close with the prior open."""
+    if feature not in FEATURE_SEMANTICS:
+        raise ValueError("unknown LAB feature")
+    return FEATURE_SEMANTICS[feature]
 
 
 def encode(value: object) -> bytes:
@@ -99,25 +107,28 @@ def read_strategy_input(
 
 def compile_strategy(source: LabStrategyInput, spec: dict) -> ForgedStrategy:
     draft = source.draft
+    bounds = validation_bounds()
     window = spec.get("window")
-    feature = spec.get("feature", "CLOSE_DELTA")
+    feature = spec.get("feature", bounds["default_feature"])
+    low, high = bounds["window_min"], bounds["window_max"]
     if (
-        not {"operator", "window"} <= spec.keys() <= {"operator", "window", "feature"}
+        not isinstance(spec, dict)
+        or not {"operator", "window"} <= spec.keys() <= {"operator", "window", "feature"}
         or feature not in STOCK_FEATURES
         or feature not in draft.get("allowed_features", ["CLOSE_DELTA"])
         or spec["operator"] != draft["method"]
-        or spec["operator"] not in _MODES
+        or spec["operator"] not in bounds["methods"]
         or type(window) is not int
-        or window != 2
-        or draft["lookback"] != [2, 2]
-        or draft["direction"] != "LONG_OR_FLAT"
+        or not low <= window <= high
+        or draft["lookback"] != [low, high]
+        or draft["direction"] not in ("LONG_OR_FLAT", "LONG")
         or draft["max_position_units"] != 1
         or draft["max_trials"] != 1
     ):
         raise ValueError("LAB strategy violates preregistered bounds")
     config = draft["strategy_config"]
     forged = forge_strategy(
-        mode=_MODES[spec["operator"]],
+        mode=_IN_MODES[spec["operator"]],
         threshold_ticks=config["threshold_ticks"],
         fee_per_change=draft["cost"]["fee_ticks_per_unit_change"],
         initial_cash=config["initial_cash"],
