@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import csv
 import hashlib
-import re
 from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
@@ -17,6 +16,7 @@ from itertools import pairwise
 from pathlib import Path
 from typing import TextIO
 
+from poc.data.local_market_mapping import MappingRejected, to_synthetic_instrument
 from poc.data.synthetic_ohlcv import FrozenOHLCV
 from poc.data.synthetic_quality import QualityContext, QualityReport, evaluate_quality
 from poc.replay.synthetic_matching import SyntheticBar
@@ -25,7 +25,6 @@ SHANGHAI = timezone(timedelta(hours=8))
 TENCENT_DAILY_SOURCE_ID = "TENCENT_DAILY_CSV"
 _PRICES = ("开盘", "收盘", "最高", "最低")
 _REQUIRED = ("日期", "股票代码", *_PRICES, "成交量")
-_CODE = re.compile(r"[0-9]{6}")
 
 
 class LocalDailyRejected(ValueError):
@@ -51,9 +50,10 @@ def _trading_day(value: str, *, row: int) -> datetime:
 
 
 def _instrument(code: str) -> str:
-    if _CODE.fullmatch(code) is None:
-        raise LocalDailyRejected("stock code must be six digits")
-    return f"SYN_{code}"
+    try:
+        return to_synthetic_instrument(code)
+    except MappingRejected as exc:
+        raise LocalDailyRejected("stock code must be six digits or market-prefixed") from exc
 
 
 def read_daily_csv(path: Path) -> tuple[SyntheticBar, ...]:

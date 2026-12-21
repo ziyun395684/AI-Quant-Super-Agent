@@ -38,3 +38,35 @@ def validate_research_windows(
         raise ValueError("research window contains an unauthorized session")
     if positions[oos[0]] - positions[train[-1]] <= label_horizon + embargo:
         raise ValueError("label horizon or embargo overlaps OOS")
+
+
+def validate_scan_sessions(
+    calendar: tuple[datetime, ...],
+    sessions: tuple[datetime, ...],
+    *,
+    as_of: datetime,
+    max_sessions: int = 24,
+) -> None:
+    """Keep a stock-scan window bounded and inside the frozen visible calendar.
+
+    Blind/OOS sessions are separate permissions; a caller that only has a scan
+    grant cannot pass them because they are outside its visible calendar/cutoff.
+    """
+    if not isinstance(as_of, datetime) or as_of.utcoffset() is None:
+        raise ValueError("scan cutoff must be timezone-aware")
+    if type(max_sessions) is not int or not 3 <= max_sessions <= 24:
+        raise ValueError("invalid LAB session limit")
+    if type(calendar) is not tuple or not calendar:
+        raise ValueError("frozen calendar must be a nonempty tuple")
+    if type(sessions) is not tuple or not 3 <= len(sessions) <= max_sessions:
+        raise ValueError("scan requires 3..max_sessions ordered sessions")
+    for window in (calendar, sessions):
+        if any(not isinstance(day, datetime) or day.utcoffset() is None for day in window):
+            raise ValueError("sessions must be timezone-aware")
+        if any(left >= right for left, right in pairwise(window)):
+            raise ValueError("sessions must be strictly increasing")
+    positions = {day: index for index, day in enumerate(calendar)}
+    if any(day not in positions for day in sessions):
+        raise ValueError("scan window contains an unauthorized session")
+    if sessions[-1] > as_of:
+        raise ValueError("scan window is newer than the decision cutoff")

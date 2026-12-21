@@ -130,15 +130,20 @@ def ingest_local_daily_incremental(
                 )
             }
             ordered = sorted(grouped[instrument], key=lambda item: item.available_at)
-            seen_days: set[str] = set()
+            seen_digests: dict[str, str] = {}
             pending: list[tuple[str, str, FrozenOHLCV]] = []
             skipped = 0
             for bar in ordered:
                 day = _day(bar)
-                if day in seen_days:
-                    raise IncrementalIngestRejected(f"duplicate bar within CSV: {instrument}@{day}")
-                seen_days.add(day)
                 digest = bar_digest(bar)
+                if day in seen_digests:
+                    if seen_digests[day] != digest:
+                        raise IncrementalIngestRejected(
+                            f"duplicate bar within CSV: {instrument}@{day}"
+                        )
+                    skipped += 1
+                    continue
+                seen_digests[day] = digest
                 stored = existing.get(day)
                 if stored is not None:
                     if stored[0] != digest:
