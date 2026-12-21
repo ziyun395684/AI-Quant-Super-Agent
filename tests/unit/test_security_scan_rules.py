@@ -5,6 +5,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "validate_security_scan.py"
 ROTATED_PATH = "docs/poc-reports/S1-01-evidence/mysql-connectivity-check.py"
@@ -32,7 +34,9 @@ def test_rotated_history_credential_is_absent_from_head():
     # "credential existed before rotation" evidence when the commit is present
     # (local full clone), and always assert the security invariant: HEAD is clean.
     commit_present = (
-        subprocess.run(["git", "cat-file", "-e", f"{sha}^{{commit}}"], cwd=ROOT, check=False).returncode
+        subprocess.run(
+            ["git", "cat-file", "-e", f"{sha}^{{commit}}"], cwd=ROOT, check=False
+        ).returncode
         == 0
     )
     if commit_present:
@@ -55,3 +59,87 @@ def test_offline_security_scan_passes():
     assert completed.returncode == 0, completed.stdout + completed.stderr
     assert "PASS tracked=" in completed.stdout
     assert "FAIL" not in completed.stdout
+
+
+@pytest.mark.parametrize(
+    "path,rule",
+    [
+        ("tests/unit/test_role_router.py", "openai_key"),
+        ("tests/unit/test_role_model_config.py", "credential_url"),
+        ("infrastructure/compose.poc.yaml", "assigned_password_env"),
+    ],
+)
+def test_v33_t06_new_hits_not_hidden_by_historical_path(tmp_path, monkeypatch, path, rule):
+    scan = _scan_module()
+    monkeypatch.setattr(scan, "ROOT", tmp_path)
+
+    def git(*args):
+        return subprocess.run(["git", *args], cwd=tmp_path, capture_output=True, check=True)
+
+    git("init", "-q")
+    git("config", "user.name", "Fixture")
+    git("config", "user.email", "fixture@example.invalid")
+    target = tmp_path / path
+    target.parent.mkdir(parents=True)
+    literals = {
+        "openai_key": "sk" + "-" + "Z" * 32,
+        "credential_url": "https" + "://" + "u:" + "Z" * 12 + "@example.invalid",
+        "assigned_password_env": "MYSQL_PASSWORD" + ": " + "Z" * 12,
+    }
+    # First match is a placeholder; the later literal must still be considered.
+    target.write_text(
+        literals[rule].replace("Z" * (32 if rule == "openai_key" else 12), "fixture" * 5)
+        + " "
+        + literals[rule]
+        + "\n",
+        encoding="utf-8",
+    )
+    git("add", "--", path)
+    git("commit", "-qm", "synthetic regression")
+    assert (path, rule, "HEAD") in scan.scan_tracked()[1]
+    assert any(hit[:2] == (path, rule) for hit in scan.scan_history()[1])
+    # Removing the working-tree value must not hide the historical violation.
+    target.write_text("clean\n", encoding="utf-8")
+    git("add", "--", path)
+    git("commit", "-qm", "remove synthetic regression")
+    assert not scan.scan_tracked()[1]
+    assert any(hit[:2] == (path, rule) for hit in scan.scan_history()[1])
+
+
+def test_v33_t06_shallow_repository_is_not_full_history(tmp_path, monkeypatch):
+    shallow = tmp_path / "shallow"
+    subprocess.run(
+        ["git", "clone", "--quiet", "--depth=1", "--no-local", str(ROOT), str(shallow)],
+        check=True,
+        capture_output=True,
+    )
+    scan = _scan_module()
+    monkeypatch.setattr(scan, "ROOT", shallow)
+    with pytest.raises(RuntimeError, match="full history unavailable"):
+        scan.scan_history()
+
+
+def test_v33_t06_history_exceptions_exact_commit(tmp_path, monkeypatch):
+    scan = _scan_module()
+    monkeypatch.setattr(scan, "ROOT", tmp_path)
+    path = "tests/unit/test_role_router.py"
+    rule = "openai_key"
+    old = next(c for p, r, c in scan.SYNTHETIC_FIXTURE_HISTORY_ALLOW if (p, r) == (path, rule))
+    new = old[:7] + "f" * 33
+    assert new != old
+    literal = "sk" + "-" + "Z" * 32
+    patch = "\n".join(f"__COMMIT__{c}\n+++ b/{path}\n+{literal}" for c in (old, new))
+
+    def git(*args):
+        stdout = (
+            b"false\n"
+            if args[0] == "rev-parse"
+            else b"2\n"
+            if args[0] == "rev-list"
+            else patch.encode()
+        )
+        return subprocess.CompletedProcess(args, 0, stdout, b"")
+
+    monkeypatch.setattr(scan, "git", git)
+    _, denied, allowed = scan.scan_history()
+    assert len(denied) == len(allowed) == 1

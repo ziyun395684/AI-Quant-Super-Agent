@@ -283,7 +283,7 @@ def test_ollama_can_enable_without_key(tmp_path):
         ({"provider": "unknown"}, "unknown provider"),
         ({"base_url": "ftp://example.com/v1"}, "http or https"),
         ({"base_url": "http://api.example.com/v1"}, "https unless targeting loopback"),
-        ({"base_url": "https://user:pass@api.example.com/v1"}, "embed credentials"),
+        ({"base_url": "https://" + "user:" + "pass" + "@api.example.com/v1"}, "embed credentials"),
         ({"base_url": "https://api.example.com/v1?x=1"}, "query or fragment"),
         ({"base_url": "not a url"}, "whitespace"),
         ({"model": "   "}, "must not be empty"),

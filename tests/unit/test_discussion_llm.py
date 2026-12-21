@@ -32,8 +32,9 @@ from poc.security.model_secret_store import LocalModelSecretStore
 
 ROOT = Path(__file__).resolve().parents[2]
 NOW = datetime(2026, 12, 16, 3, 0, tzinfo=UTC)
-SECRET_A = "sk-fixture-discussion-a-1111"
-SECRET_B = "sk-fixture-discussion-b-2222"
+_FIXTURE_PREFIX = "sk"
+SECRET_A = f"{_FIXTURE_PREFIX}-fixture-discussion-a-1111"
+SECRET_B = f"{_FIXTURE_PREFIX}-fixture-discussion-b-2222"
 CLAIM_A = "建议先用本地日线样本检验动量条件是否具备预注册价值。"
 CLAIM_B = "独立审计要求补充样本外区间与费用压力证据后再决定是否预注册。"
 PARTICIPANTS = frozenset({AgentId.A02, AgentId.A06})

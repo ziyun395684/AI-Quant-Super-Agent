@@ -27,7 +27,7 @@ PATTERNS = {
     ),
     "assigned_password_env": (
         r"(?i)\b(?:MYSQL_ROOT_PASSWORD|MYSQL_PASSWORD|MYSQL_APP_PASSWORD|REDIS_PASSWORD|"
-        r"DB_PASSWORD|TEST_PASSWORD)\b\s*[:=]\s*['\"]?[^\s'\"$#]{4,}"
+        r"DB_PASSWORD|TEST_PASSWORD)\b[ \t]*[:=][ \t]*['\"]?[^\s'\"$#]{4,}"
     ),
     "bearer_literal": r"(?i)Authorization\s*[:=]\s*['\"]Bearer\s+[A-Za-z0-9._-]{20,}",
     "high_entropy_secret": r"(?i)(?:token|secret|password)\s*=\s*['\"][A-Za-z0-9+/=_-]{32,}['\"]",
@@ -37,45 +37,47 @@ PLACEHOLDER = re.compile(
     r"(?i)(example|placeholder|changeme|change-me|change_me|your_|dummy|test|mock|fake|sample|"
     r"fixture|xxx|\$\{|\$[A-Za-z_]|<[^>]+>|\*\*\*|redacted|notsecret|local_only|local-only)"
 )
-# Known literal findings that are placeholders/fixtures in tracked configuration.
-PLACEHOLDER_ALLOW = {
-    (".env.example", "assigned_password_env"),
-    ("infrastructure/release-candidates/mysql-without-shell/smoke.sh", "assigned_password_env"),
-    ("infrastructure/compose.poc.yaml", "assigned_password_env"),
-    # Negative test input: this URL must embed credentials so the validator can reject it.
-    ("tests/unit/test_role_model_config.py", "credential_url"),
-}
+# No path-wide exceptions in the current tree. Negative inputs are built at runtime.
 # Old test credential rotated in the M00 handover (B03); file exists only in archive/local-master.
 ROTATED_HISTORY_ALLOW = {
     (
         "docs/poc-reports/S1-01-evidence/mysql-connectivity-check.py",
         "assigned_password",
-        "d775b34",
+        "d775b346a3366b08f00ed26a68e684c253a8936b",
     )
 }
 # The scanner rule test itself briefly contained a synthetic literal in c6fb4c9;
 # it is a test fixture, not a credential, and the source no longer holds one.
 HISTORY_FIXTURE_ALLOW = {
-    ("tests/unit/test_security_scan_rules.py", "assigned_password", "c6fb4c9"),
-    ("tests/unit/test_security_scan_rules.py", "high_entropy_secret", "c6fb4c9"),
+    (
+        "tests/unit/test_security_scan_rules.py",
+        "assigned_password",
+        "c6fb4c9459c280933231ebc7566ba644d0476665",
+    ),
+    (
+        "tests/unit/test_security_scan_rules.py",
+        "high_entropy_secret",
+        "c6fb4c9459c280933231ebc7566ba644d0476665",
+    ),
     # A progress note briefly quoted the negative-test URL literal in f1a3e6f;
     # HEAD text was rewritten, only that immutable commit still holds it.
-    ("DEVELOPMENT_PROGRESS.md", "credential_url", "f1a3e6f"),
+    ("DEVELOPMENT_PROGRESS.md", "credential_url", "f1a3e6f0da3e455a4b9d649306277ec9f8b67cd8"),
 }
 # Synthetic API-key fixtures that were introduced with literal values in 2d4f2a0.
-# HEAD values were since rewritten to carry an explicit "fixture" marker, but the
-# immutable history still holds the old literals. Allow only (path, pattern) pairs
-# for these known synthetic test files; any real credential elsewhere still fails.
+# Immutable introduction commit, never a future change to these test files.
 SYNTHETIC_FIXTURE_HISTORY_ALLOW = {
-    ("tests/unit/test_discussion_llm.py", "openai_key"),
-    ("tests/unit/test_llm_hypothesis.py", "openai_key"),
-    ("tests/unit/test_llm_hypothesis.py", "assigned_password"),
-    ("tests/unit/test_m14_nl_research.py", "openai_key"),
-    ("tests/unit/test_m14_nl_research.py", "assigned_password"),
-    ("tests/unit/test_role_model_audits.py", "openai_key"),
-    ("tests/unit/test_role_model_audits.py", "assigned_password"),
-    ("tests/unit/test_role_model_config.py", "credential_url"),
-    ("tests/unit/test_role_router.py", "openai_key"),
+    (path, rule, "2d4f2a00866591d078630e986b8684e368efdfae")
+    for path, rule in (
+        ("tests/unit/test_discussion_llm.py", "openai_key"),
+        ("tests/unit/test_llm_hypothesis.py", "openai_key"),
+        ("tests/unit/test_llm_hypothesis.py", "assigned_password"),
+        ("tests/unit/test_m14_nl_research.py", "openai_key"),
+        ("tests/unit/test_m14_nl_research.py", "assigned_password"),
+        ("tests/unit/test_role_model_audits.py", "openai_key"),
+        ("tests/unit/test_role_model_audits.py", "assigned_password"),
+        ("tests/unit/test_role_model_config.py", "credential_url"),
+        ("tests/unit/test_role_router.py", "openai_key"),
+    )
 }
 
 
@@ -101,14 +103,26 @@ def scan_tracked() -> tuple[int, list[tuple[str, str, str]]]:
         text = data.decode("utf-8", errors="replace")
         for name, rx in COMPILED.items():
             for m in rx.finditer(text):
-                if classify(m.group(0)) == "literal" and (path, name) not in PLACEHOLDER_ALLOW:
+                if classify(m.group(0)) == "literal":
                     literal_hits.append((path, name, "HEAD"))
-                break
+                    break
     return count, literal_hits
 
 
 def scan_history() -> tuple[int, list[tuple[str, str, str]], list[tuple[str, str, str]]]:
-    log = git("log", "--all", "-p", "--no-color", "--unified=0", "--format=__COMMIT__%H")
+    if git("rev-parse", "--is-shallow-repository").stdout.strip() != b"false":
+        raise RuntimeError("full history unavailable")
+    log = git(
+        "log",
+        "--all",
+        "--root",
+        "--no-renames",
+        "--diff-merges=first-parent",
+        "-p",
+        "--no-color",
+        "--unified=0",
+        "--format=__COMMIT__%H",
+    )
     if log.returncode != 0:
         raise RuntimeError("git log failed")
     commits = git("rev-list", "--all", "--count").stdout.decode().strip()
@@ -120,6 +134,7 @@ def scan_history() -> tuple[int, list[tuple[str, str, str]], list[tuple[str, str
     for line in log.stdout.decode("utf-8", errors="replace").splitlines():
         if line.startswith("__COMMIT__"):
             commit = line[len("__COMMIT__") :]
+            path = ""
             continue
         if line.startswith("+++ b/"):
             path = line[6:]
@@ -128,27 +143,18 @@ def scan_history() -> tuple[int, list[tuple[str, str, str]], list[tuple[str, str
             continue
         body = line[1:]
         for name, rx in COMPILED.items():
-            m = rx.search(body)
-            if not m or classify(m.group(0)) != "literal":
+            if not any(classify(m.group(0)) == "literal" for m in rx.finditer(body)):
                 continue
             key = (path or "?", name, commit[:7])
-            if key in seen:
+            identity = (path, name, commit)
+            if identity in seen:
                 continue
-            seen.add(key)
-            if any(
-                path == allowed_path and name == allowed_name and commit.startswith(allowed_sha)
-                for allowed_path, allowed_name, allowed_sha in ROTATED_HISTORY_ALLOW
+            seen.add(identity)
+            if (
+                identity
+                in ROTATED_HISTORY_ALLOW | HISTORY_FIXTURE_ALLOW | SYNTHETIC_FIXTURE_HISTORY_ALLOW
             ):
                 allowed.append(key)
-            elif any(
-                path == allowed_path and name == allowed_name and commit.startswith(allowed_sha)
-                for allowed_path, allowed_name, allowed_sha in HISTORY_FIXTURE_ALLOW
-            ):
-                continue
-            elif (path, name) in SYNTHETIC_FIXTURE_HISTORY_ALLOW:
-                # HEAD values are rewritten to carry a "fixture" marker and pass the
-                # tracked scan; only the immutable historical literals are ignored.
-                continue
             else:
                 literal_hits.append(key)
     return int(commits), literal_hits, allowed
@@ -186,10 +192,8 @@ def config_checks() -> tuple[list[str], list[str]]:
         bool(images) and all("@sha256:" in image for image in images),
         "compose image not digest-pinned",
     )
-    for key, value in re.findall(r"(?im)^[ \t]*(\w*PASSWORD\w*):[ \t]*(\S+)", compose):
-        require(
-            key.upper().endswith("_FILE"), f"compose env {key} is not file-based (value {value})"
-        )
+    for key, _ in re.findall(r"(?im)^[ \t]*(\w*PASSWORD\w*):[ \t]*(\S+)", compose):
+        require(key.upper().endswith("_FILE"), f"compose env {key} is not file-based")
     ports = re.findall(r'^\s*-\s*"([^"]+:\d+)"', compose, re.MULTILINE)
     require(
         bool(ports) and all(p.startswith("127.0.0.1:") for p in ports),
@@ -256,7 +260,11 @@ def main() -> int:
         print("FAIL git repository unavailable")
         return 2
     tracked_count, head_literal = scan_tracked()
-    commits, history_literal, history_allowed = scan_history()
+    try:
+        commits, history_literal, history_allowed = scan_history()
+    except RuntimeError:
+        print("FAIL full history scan unavailable")
+        return 1
     failures, warnings = config_checks()
 
     report_ok = True
@@ -269,7 +277,14 @@ def main() -> int:
         for path, name, commit in history_literal:
             print(f"FAIL literal secret pattern in history: {name} {path} @ {commit}")
     for path, name, commit in history_allowed:
-        print(f"ALLOW rotated history credential: {name} {path} @ {commit} (B03, not in HEAD)")
+        disposition = (
+            "rotated B03"
+            if any(
+                path == p and name == n and sha[:7] == commit for p, n, sha in ROTATED_HISTORY_ALLOW
+            )
+            else "verified synthetic fixture"
+        )
+        print(f"ALLOW history: {name} {path} @ {commit} ({disposition})")
     for failure in failures:
         print(f"FAIL config: {failure}")
     for warning in warnings:
@@ -277,7 +292,7 @@ def main() -> int:
     passed = report_ok and not failures
     print(
         f"{'PASS' if passed else 'FAIL'} tracked={tracked_count} history_commits={commits} "
-        f"patterns={len(PATTERNS)} placeholder_allow={len(PLACEHOLDER_ALLOW)} "
+        f"patterns={len(PATTERNS)} placeholder_allow=0 "
         f"rotated_history_allow={len(ROTATED_HISTORY_ALLOW)} warnings={len(warnings)}"
     )
     if passed:

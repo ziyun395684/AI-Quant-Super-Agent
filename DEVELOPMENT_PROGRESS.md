@@ -1,3 +1,9 @@
+## 2026-12-21 — V3.3 T06 历史安全扫描与证据边界（PASS）
+
+- 用户解除 T06 暂停，基线 `bef0ebc`（用户确认独立复核及远端 CI 均通过）。非浅仓库全部可达历史 248 commits，当前跟踪 756 文件，原扫描虽 exit 0 但三个隔离 Git 红测实际漏报（3 failed/1 passed）。仅记录规则、路径、短提交及处置；15 个匹配对应 13 个许可组合，其中 `2d4f2a0` 11 个测试匹配、`c6fb4c9` 两个合成负例匹配、`f1a3e6f` 一个负例文档匹配、`d775b34` 一个 B03 已轮换凭证。AST/夹具声明、T02 和 B03 记录核对来源，未读秘密文件、未输出匹配值、未改历史。
+- `scripts/validate_security_scan.py`：历史许可限完整提交 ID+路径+规则，取消当前树四个路径级豁免，检查全部匹配（含同一行及首占位符后的命中）、完整 ID 去重、非浅历史门禁、根/合并差异扫描、配置错误不输出值。修正 YAML 跨行误报；原历史类别全部可追溯。历史同路径/规则新增真实命中，即使后续删除，仍失败；短 ID 前缀不能授权。当前合成测试凭证/负例 URL 改为运行期构造，不改行为。
+- p311 Python 3.11.17，`python -m pytest tests/unit/test_security_scan_rules.py -k v33_t06 -q` 5 passed /6.36s；`tests/unit/test_security_scan_rules.py tests/unit/test_role_model_config.py` 48 passed /39.20s；五个直接受影响夹具测试文件 136 passed /35.20s；Ruff check/format 8 文件通过。全可达历史扫描 exit 0，11 条规则，0 当前路径豁免，7 项既存 Actions tag 固定警告（无新阻塞，正式供应链仍待验）。[证据](artifacts/v33/T06/T06-20261221/result.json)。未重复无关历史通过测试。B11 RESOLVED，T05 旧训练示例同步为已复核的完整往返序列。正式安全/外部权限不扩大；不推送、不进入 T07，等待指令。
+
 ## 2026-12-21 — V3.3 T01–T05 专项复核修复（基线 535e8c1，重新验收 PASS）
 
 - 用户要求暂停 T06，本轮仅复核三个真实缺陷。红测保留于 `artifacts/v33/REVIEW-535e8c1/`，原 T01–T05 证据不修改。风险实测首轮 OOS 净收益 -1157/5000、回撤 39/161（24.22%，超 20%）、RETURN_HARD_LINE 与 DRAWDOWN_HARD_LINE：修复前默认 Mock 与强制 SELECT 各执行 4 个第二轮调用；修复后各 0，第二轮 FEEDBACK_POLICY_BLOCKED、零试验，仅首轮 4 项任务。控制层而非模型执行硬门禁，模型越权 SELECT 不派发任务；STOP/权限/否决优先。风险红测 2 failed、反馈语义红测 23 failed。[实测 Mission](artifacts/v33/REVIEW-535e8c1/actual-missions.json)。
