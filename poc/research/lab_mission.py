@@ -29,6 +29,7 @@ from poc.memory.local_research_memory import LOCAL_CONFIDENCE
 from poc.memory.synthetic_store import MemoryType, MemoryVisibility, SyntheticMemoryStore
 from poc.model_gateway.lab_roles import LabModelRequest, LabRoleGateway, MockFixture
 from poc.model_gateway.offline import GatewayError
+from poc.research.feedback_semantics import bound_context, legacy_codes, normalize_feedback
 from poc.research.lab_archive import summarize_attempts
 from poc.research.lab_stock_scan import scan_lab_stocks
 from poc.research.lab_strategy import (
@@ -457,6 +458,9 @@ class LabMission:
                 },
                 "new_data": {ref: item.data_digest for ref, item in candidates.items()},
             }
+            model_context = (
+                bound_context(context) if feedback is not None else features[nominated]
+            )
             selection = self._gateway.invoke(
                 LabModelRequest(
                     f"{prefix}-select",
@@ -466,7 +470,7 @@ class LabMission:
                     AgentId.A00,
                     tuple(candidates) if feedback is not None else (nominated,),
                 ),
-                features=encode(context if feedback is not None else features[nominated]).decode(),
+                features=encode(model_context).decode(),
             )
             evidence["selection"] = [
                 selection.request.call_id,
@@ -1161,7 +1165,7 @@ class LabMission:
             if self._journal.load(state.task_id).result != attempt["evidence_digest"]:
                 raise ValueError("LAB feedback result mismatch")
             SyntheticExperimentRegister(Path(self._database)).evidence(attempt["evidence_digest"])
-        return {
+        feedback = {
             "archive_digest": stored["digest"],
             "memory_ref": archive["memory_id"],
             "experience_level": "L1_ONLY",
@@ -1175,7 +1179,45 @@ class LabMission:
             "failure_codes": archive["failure_codes"],
             "method": archive.get("method"),
             "oos": evaluation["oos"] if evaluation is not None else None,
+            # The pre-V3.3 three-session fixture keeps its routing behaviour only when this
+            # marker says so; it is never counted as a valid V3.3 two-round result.
+            "fixture_mode": (
+                "V33_ENHANCED" if self._evaluation_policy is not None else "LEGACY_FIXTURE"
+            ),
         }
+        # Archive bytes stay unchanged; the versioned semantics are derived on read.
+        state = (
+            "VALID"
+            if evaluation is not None and archive["failure_codes"] == legacy_codes(evaluation)
+            else "MISSING"
+            if evaluation is None
+            else "INVALID"
+        )
+        try:
+            feedback["failure_semantics"] = normalize_feedback(
+                evaluation,
+                legacy_codes(evaluation) if evaluation is not None else archive["failure_codes"],
+                state,
+                context={
+                    "source_digest": "archive:" + stored["digest"][:12],
+                    "terminal_status": archive["terminal_status"],
+                    "evidence_refs": ["forward:" + stored["digest"][:12]],
+                    "eligible_after": None,
+                },
+            )
+        except ValueError:
+            feedback["failure_semantics"] = normalize_feedback(
+                None,
+                archive["failure_codes"],
+                "INVALID",
+                context={
+                    "source_digest": "archive:" + stored["digest"][:12],
+                    "terminal_status": archive["terminal_status"],
+                    "evidence_refs": ["forward:" + stored["digest"][:12]],
+                    "eligible_after": None,
+                },
+            )
+        return feedback
 
     def run(self) -> dict:
         """One bounded LAB launch. No network, chat, or unbounded event loop."""

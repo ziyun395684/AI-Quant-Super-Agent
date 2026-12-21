@@ -23,8 +23,19 @@ def _mock(request, messages):
         body["decision"] = "SELECT"
         if request.round_no == 2:
             features = json.loads(messages[-1].content)
-            oos = features["feedback"]["oos"]
-            # Fixture policy: after a traded, unsuccessful result, try a new declining setup.
+            feedback = features["feedback"]
+            # Consume the versioned semantics; legacy feedback without it stays fail-closed.
+            semantics = feedback.get("failure_semantics")
+            if not isinstance(semantics, dict) or semantics.get("schema") != "FeedbackV2":
+                return Fixture(Outcome.RESPONSE, "review", json.dumps(
+                    {"decision": "NO_OP", "ref": None}
+                ), Usage(0, 0))
+            oos = feedback["oos"]
+            causes = semantics["causes"]
+            actions = semantics["allowed_actions"]
+            # Fixture policy: only when evidence is valid, a round trip closed, actual net return
+            # is not above the frozen cash baseline, the cash-baseline cause is present with the
+            # matching allowed action, and a legal new declining candidate exists.
             ref = next(
                 (
                     ref
@@ -33,14 +44,29 @@ def _mock(request, messages):
                 ),
                 None,
             )
-            body = (
-                {"decision": "SELECT", "ref": ref}
-                if (
+            if feedback.get("fixture_mode") == "LEGACY_FIXTURE":
+                # Pre-V3.3 three-session routing fixture: keep its decision-chain behaviour as a
+                # historical control only. It is never counted as a valid V3.3 two-round result.
+                allowed = (
                     oos
                     and oos["fills"] > 0
-                    and "CASH_BASELINE_NOT_EXCEEDED" in features["feedback"]["failure_codes"]
+                    and "CASH_BASELINE_NOT_EXCEEDED" in feedback["failure_codes"]
                     and ref
                 )
+            else:
+                allowed = (
+                    oos
+                    and oos["fills"] > 0
+                    and oos["completed_trades"] > 0
+                    and "BELOW_OR_EQUAL_CASH" in causes
+                    and "SELECT_NEW_OPPORTUNITY" in actions
+                    and "NO_MODEL_RETRY" not in actions
+                    and "STOP_NEW_SIDE_EFFECTS" not in actions
+                    and ref
+                )
+            body = (
+                {"decision": "SELECT", "ref": ref}
+                if allowed
                 else {"decision": "NO_OP", "ref": None}
             )
     if request.role is AgentId.A02:

@@ -1488,3 +1488,313 @@ def test_viability_discussion_changes_task_admission(lab, tmp_path, middle, expe
     assert session["status"] == "CONCLUDED" and session["max_rounds"] == 1
     assert session["statements"][0]["evidence_refs"] == evidence["snapshot_refs"]
     assert review["decision"] == ("PROCEED" if expected == "QUEUED" else "REJECT")
+
+
+# --- V3.3 T01: unified failure semantics and second-round selection ---------
+
+_F1_TRAIN_TICKS = [1000, 1001, 999, 998, 1040, 1050, 1060, 1070, 1080, 1090, 1100, 1110]
+_F1_OOS_TICKS = [1000, 1010, 1020, 980, 970, 960, 950, 940, 930, 920]
+_F1_SECOND_TRAIN = [1000, 990, 980, 970, 960, 950, 940, 930, 920, 910, 900, 890]
+_F1_SECOND_OOS = [900, 890, 880, 870, 860, 850, 840, 830, 820, 810]
+
+
+def _f1_setup(lab, tmp_path):
+    """Build the F1 calendar: 12 train + 10 OOS + 1 gap day per round, per symbol."""
+    journal, _, _, _ = lab
+    root = Path(journal.engine.url.database).parent
+    config = root / "evaluation.json"
+    config.write_bytes(Path("config/evaluation_defaults.json").read_bytes())
+    base = datetime(2026, 10, 1, 15, tzinfo=SHANGHAI)
+    calendar = tuple(base + timedelta(days=i) for i in range(62))
+    train1, oos1 = calendar[:12], calendar[13:23]
+    train2, oos2 = calendar[24:36], calendar[37:47]
+    def row(day, symbol, p):
+        return f"{day.date()},{symbol},{p // 100}.{p % 100:02d},{p // 100}.{p % 100:02d}," \
+               f"{p // 100}.{p % 100:02d},{p // 100}.{p % 100:02d},100"
+
+    header = "日期,股票代码,开盘,收盘,最高,最低,成交量\n"
+    # Symbol 000001 is the first-round momentum candidate; symbol 000002 is the second-round
+    # declining candidate. Each file carries only days before that round's cutoff.
+    rows1 = [row(d, "000001", p) for d, p in zip(train1 + oos1, _F1_TRAIN_TICKS + _F1_OOS_TICKS, strict=True)]
+    rows2 = [row(d, "000002", p) for d, p in zip(train2 + oos2, _F1_SECOND_TRAIN + _F1_SECOND_OOS, strict=True)]
+    (root / "data" / "000001.csv").write_text(header + "\n".join(rows1) + "\n", encoding="utf-8")
+    (root / "data" / "000002.csv").write_text(header + "\n".join(rows2) + "\n", encoding="utf-8")
+    return {"root": root, "config": config, "calendar": calendar,
+            "train1": train1, "oos1": oos1, "train2": train2, "oos2": oos2}
+
+
+def _f1_mock(seen, second_decision="SELECT"):
+    """Model fixture: real evaluation/archiving stay untouched; only decisions are injected."""
+    def mock(req, messages):
+        if req.role is AgentId.A01:
+            features = json.loads(messages[-1].content)
+            return response({"ref": next(iter(features))})
+        if req.role is AgentId.A00:
+            features = json.loads(messages[-1].content)
+            if req.round_no == 2 and isinstance(features, dict) and "opportunities" in features:
+                seen["payload"] = messages[-1].content
+                seen["feedback"] = features["feedback"]
+                seen["opportunities"] = features["opportunities"]
+                if second_decision == "NO_OP":
+                    return response({"decision": "NO_OP", "ref": None})
+                # Pick the first opportunity with its reason (last entry) as the decline signal.
+                pick = next(iter(features["opportunities"]))
+                return response({"decision": "SELECT", "ref": pick})
+            return response({"decision": "SELECT", "ref": req.refs[0]})
+        if req.role is AgentId.A02:
+            features = json.loads(messages[-1].content)
+            opportunity = features["opportunity"] if isinstance(features, dict) else features
+            reason = opportunity[-1]
+            method = "MOMENTUM" if reason == "CLOSE_RISE" else "REVERSION"
+            return response({"ref": req.refs[0], "method": method})
+        if req.role is AgentId.A04:
+            features = json.loads(messages[-1].content)
+            return response({"operator": features["operator"], "window": features["window"]})
+        return response({"decision": "SELECT", "ref": req.refs[0]})
+    return mock
+
+
+def _f1_runner(lab, env, name, mock):
+    _, _, mission, _ = lab
+    return mission(
+        name,
+        mock,
+        symbols=("000002", "000001"),
+        training_sessions=env["train1"],
+        as_of=env["train1"][-1],
+        oos_sessions=env["oos1"],
+        second_sessions=env["train2"],
+        second_oos_sessions=env["oos2"],
+        session_calendar=env["calendar"],
+        evaluation_config=env["config"],
+    )
+
+
+def test_v33_t01_enhanced_feedback_equivalence(lab, tmp_path):
+    from poc.research.feedback_semantics import FEEDBACK_SCHEMA, normalize_feedback
+
+    env = _f1_setup(lab, tmp_path)
+    seen = {}
+    out = _f1_runner(lab, env, "f1-equivalence", _f1_mock(seen)).run()
+    print("OUT", out.get("status"), out.get("reason"))
+    assert out["status"] != "INCOMPLETE", out
+    assert out["assets_admitted"] == 0 and out["model_source"] == "MOCK"
+    first, second = out["archives"]
+    a, b = first["archive"], second["archive"]
+    assert a["terminal_status"] == "BACKTESTED"
+    assert a["evaluation"]["stock_evaluation"]["failure_codes"] == ["RETURN_HARD_LINE"]
+    assert a["failure_codes"] == ["RETURN_HARD_LINE"]
+    oos = a["evaluation"]["oos"]
+    assert (oos["fills"], oos["completed_trades"], oos["fees"], oos["final_equity"],
+            oos["net_return"]) == (2, 1, 14, 9936, "-4/625")
+    # Round two really reaches A00 with a legal new declining candidate.
+    assert seen["opportunities"], "round two never offered an opportunity"
+    fb = seen["feedback"]
+    assert fb["failure_semantics"]["schema"] == FEEDBACK_SCHEMA
+    sem = fb["failure_semantics"]
+    assert sem["raw_codes"] == ["RETURN_HARD_LINE"]
+    assert sem["causes"] == ["BELOW_OR_EQUAL_CASH"]
+    assert sem["stop_reason"] == "BELOW_OR_EQUAL_CASH_ALLOWS_NEXT_SELECTION"
+    assert fb["oos"]["net_return"] == "-4/625" and fb["oos"]["fills"] == 2
+    assert fb["oos"]["completed_trades"] == 1
+    assert fb["status"] == "BACKTESTED" and fb["failure_codes"] == ["RETURN_HARD_LINE"]
+    assert fb["fixture_mode"] == "V33_ENHANCED"
+    assert "SELECT_NEW_OPPORTUNITY" in sem["allowed_actions"]
+    assert "NO_OP" in sem["allowed_actions"]
+    assert "NO_FALSIFICATION_CLAIM" not in sem["allowed_actions"]
+    assert "NO_MODEL_RETRY" not in sem["allowed_actions"]
+    assert any(values[-1] == "CLOSE_FALL" for values in seen["opportunities"].values())
+    assert b["previous_archive_digest"] == first["digest"]
+    assert b["method"] == "REVERSION" and b["round_no"] == 2
+    assert b["attempt_count"] == 1
+    # The bounded model prompt keeps the decision fields; full digests stay in the archive.
+    assert len(seen["payload"]) <= 1600
+    assert fb["archive_digest"] != first["digest"]
+    assert fb["archive_digest"] == first["digest"][:12]
+    # Same OOS under legacy code names yields identical derived cause and allowed actions.
+    legacy_eval = {"oos": oos, "failure_codes": ["CASH_BASELINE_NOT_EXCEEDED"]}
+    enhanced_eval = {"oos": oos, "failure_codes": ["RETURN_HARD_LINE"]}
+    legacy = normalize_feedback(legacy_eval, ["CASH_BASELINE_NOT_EXCEEDED"], "VALID")
+    enhanced = normalize_feedback(enhanced_eval, ["RETURN_HARD_LINE"], "VALID")
+    assert legacy["causes"] == enhanced["causes"] == ["BELOW_OR_EQUAL_CASH"]
+    assert legacy["allowed_actions"] == enhanced["allowed_actions"]
+    # Old archive bytes stay verifiable: archive digest still matches its payload.
+    from hashlib import sha256
+
+    from poc.research.lab_strategy import encode
+
+    for arc in out["archives"]:
+        assert sha256(encode(arc["archive"])).hexdigest() == arc["digest"]
+
+
+def test_v33_t01_legacy_archive_equivalence(lab, tmp_path):
+    """A legacy (non-enhanced) archive read through the V2 adapter, and an old-shape archive."""
+    from poc.research.feedback_semantics import normalize_feedback
+
+    journal, _, mission, _ = lab
+    # Legacy attempt summarizer shape from before the enhanced evaluation existed.
+    legacy_oos = {
+        "net_return": "-4/625", "max_drawdown": "14/10000", "fees": 14,
+        "fills": 2, "completed_trades": 1, "final_equity": 9936,
+        "evidence_refs": ["archive-digest"], "eligible_after": None,
+    }
+    legacy_eval = {"oos": legacy_oos}
+    legacy_codes = [
+        "CASH_BASELINE_NOT_EXCEEDED", "RETURN_BELOW_PLACEHOLDER", "TOO_FEW_COMPLETED_TRADES"
+    ]
+    legacy_sem = normalize_feedback(legacy_eval, legacy_codes, "VALID")
+    enhanced_sem = normalize_feedback(legacy_eval, ["RETURN_HARD_LINE"], "VALID")
+    assert legacy_sem["causes"] == enhanced_sem["causes"] == ["BELOW_OR_EQUAL_CASH"]
+    assert legacy_sem["allowed_actions"] == enhanced_sem["allowed_actions"]
+    assert "SELECT_NEW_OPPORTUNITY" in legacy_sem["allowed_actions"]
+
+    # Real legacy archive through the read adapter, with a 3-session OOS.
+    sessions = tuple(datetime(2026, 1, day, 15, tzinfo=SHANGHAI) for day in (5, 6, 7))
+    oos = tuple(sessions[-1] + timedelta(days=day) for day in (1, 2, 3))
+    path = Path(journal.engine.url.database).parent / "data" / "000001.csv"
+    with path.open("a", encoding="utf-8") as stream:
+        stream.writelines(
+            f"{day.date()},000001,{p},{p},{p},{p},100\n"
+            for day, p in zip(oos, (10, 9, 8), strict=True)
+        )
+    runner = mission("legacy-archive", _f1_mock({}), symbols=("000001",), oos_sessions=oos)
+    runner.start()
+    for _ in range(12):
+        state = runner.tick()
+        if state.status == "BACKTESTED":
+            try:
+                runner.archive()
+            except KeyError:
+                continue
+            break
+    assert state.status == "BACKTESTED", state
+    archived = runner.archive()["archive"]
+    assert "stock_evaluation" not in archived["evaluation"], archived["evaluation"].keys()
+    assert archived["evaluation"]["oos"]["net_return"] != ""
+    assert archived["failure_codes"] == [
+        "CASH_BASELINE_NOT_EXCEEDED", "TOO_FEW_COMPLETED_TRADES"
+    ]
+    adapter = normalize_feedback(
+        archived["evaluation"], archived["failure_codes"], "VALID"
+    )
+    assert adapter["schema"] == "FeedbackV2" and adapter["raw_codes"] == archived["failure_codes"]
+    assert adapter["causes"] == ["NO_FILL"]
+    assert "NO_OP" in adapter["allowed_actions"]
+    assert "DIAGNOSE_LIQUIDITY" in adapter["allowed_actions"]
+    assert "SELECT_NEW_OPPORTUNITY" not in adapter["allowed_actions"]
+    # The adapter result is deterministic for the stored archive (no silent reinterpretation).
+    replay = normalize_feedback(archived["evaluation"], archived["failure_codes"], "VALID")
+    assert replay == adapter
+    # The legacy three-session fixture is marked as a historical control, never a V3.3 run.
+    assert runner._feedback()["fixture_mode"] == "LEGACY_FIXTURE"
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "above_cash_below_target",
+        "no_fill",
+        "insufficient_sample",
+        "missing_evidence",
+        "invalid_evidence",
+        "no_new_opportunity",
+        "stop",
+        "drawdown",
+    ],
+)
+def test_v33_t01_feedback_causes_and_actions(case):
+    from poc.research.feedback_semantics import normalize_feedback
+
+    oos = {
+        "net_return": "-4/625", "fills": 2, "completed_trades": 1,
+        "fees": 14, "final_equity": 9936,
+        "evidence_refs": ["archive-digest"], "eligible_after": None,
+    }
+    evaluation = {"failure_codes": [], "stock_evaluation": {"failure_codes": []}}
+
+    def case_oos(**changes):
+        return {**evaluation, "oos": {**oos, **changes}}
+
+    if case == "above_cash_below_target":
+        result = normalize_feedback(
+            case_oos(net_return="1/100", fills=4, completed_trades=2),
+            ["RETURN_BELOW_PLACEHOLDER"], "VALID",
+        )
+        assert result["causes"] == ["BELOW_TARGET"]
+        assert "BELOW_OR_EQUAL_CASH" not in result["causes"]
+        assert "SELECT_NEW_OPPORTUNITY" not in result["allowed_actions"]
+        assert result["allowed_actions"] == ["RECORD_ONLY"]
+    elif case == "no_fill":
+        result = normalize_feedback(
+            case_oos(fills=0, completed_trades=0, net_return="0", fees=0, final_equity=10000),
+            ["BELOW_OR_EQUAL_CASH"], "VALID",
+        )
+        assert result["causes"] == ["NO_FILL"], result
+        assert result["fill_count"] == 0 and result["completed_trades"] == 0
+        assert result["allowed_actions"] == [
+            "NO_OP", "KEEP_COST_AND_ZERO_FILL_FACT", "DIAGNOSE_LIQUIDITY"
+        ] or set(result["allowed_actions"]) == {
+            "KEEP_COST_AND_ZERO_FILL_FACT", "NO_OP", "DIAGNOSE_LIQUIDITY"
+        }
+    elif case == "insufficient_sample":
+        result = normalize_feedback(
+            case_oos(fills=1, completed_trades=0, net_return="0"),
+            ["BELOW_OR_EQUAL_CASH"], "VALID",
+        )
+        assert result["causes"] == ["INSUFFICIENT_SAMPLE"]
+        assert "NO_FALSIFICATION_CLAIM" in result["allowed_actions"]
+        assert "BELOW_OR_EQUAL_CASH" not in result["causes"]
+    elif case == "missing_evidence":
+        result = normalize_feedback(None, [], "MISSING")
+        assert result["causes"] == ["INVALID_EVIDENCE"]
+        assert result["sufficiency"] == "missing"
+        assert result["allowed_actions"] == ["PRESERVE_RAW", "PAUSE_DEPENDENT_RESEARCH"]
+        assert result["net_return"] is None and result["cash_baseline"] == "0"
+    elif case == "invalid_evidence":
+        result = normalize_feedback({"oos": oos}, ["WEIRD_NEW_CODE"], "INVALID")
+        assert result["causes"] == ["INVALID_EVIDENCE", "UNMAPPED_CAUSE"]
+        assert result["raw_codes"] == ["WEIRD_NEW_CODE"]
+    elif case == "no_new_opportunity":
+        result = normalize_feedback(
+            {"failure_codes": [], "stock_evaluation": {"failure_codes": []}, "oos": oos},
+            ["BELOW_OR_EQUAL_CASH", "NO_NEW_EVIDENCE"], "VALID",
+        )
+        assert result["causes"] == ["BELOW_OR_EQUAL_CASH", "NO_NEW_EVIDENCE"]
+        assert "WAIT_NEW_DATA" in result["allowed_actions"]
+        assert "STOP" in result["allowed_actions"]
+        assert result["stop_reason"] == "NO_NEW_EVIDENCE"
+    elif case == "stop":
+        result = normalize_feedback(evaluation, ["RETURN_HARD_LINE", "STOP"], "VALID")
+        assert result["causes"][0] == "SAFETY_OR_AUTH_BLOCK"
+        assert "NO_MODEL_RETRY" in result["allowed_actions"]
+        assert "SELECT_NEW_OPPORTUNITY" not in result["allowed_actions"]
+    else:  # drawdown: risk limit outranks the cash-baseline research action
+        result = normalize_feedback(
+            evaluation, ["DRAWDOWN_HARD_LINE", "RETURN_HARD_LINE"], "VALID",
+        )
+        assert result["causes"][0] == "RISK_LIMIT"
+        assert "REJECT_CANDIDATE" in result["allowed_actions"]
+        assert "SELECT_NEW_OPPORTUNITY" not in result["allowed_actions"]
+
+
+def test_v33_t01_contradictory_legacy_codes_rejected():
+    from poc.research.feedback_semantics import normalize_feedback
+
+    oos = {
+        "net_return": "-4/625", "fills": 2, "completed_trades": 1,
+        "fees": 14, "final_equity": 9936,
+        "evidence_refs": ["archive-digest"], "eligible_after": None,
+    }
+    evaluation = {"failure_codes": [], "stock_evaluation": {"failure_codes": []}, "oos": oos}
+    # Return below cash is consistent with the legacy cash code, but not with BELOW_TARGET.
+    assert normalize_feedback(evaluation, ["CASH_BASELINE_NOT_EXCEEDED"], "VALID")[
+        "causes"
+    ] == ["BELOW_OR_EQUAL_CASH"]
+    with pytest.raises(ValueError, match="contradicts"):
+        normalize_feedback(evaluation, ["BELOW_TARGET"], "VALID")
+    profitable = {**evaluation, "oos": {**oos, "net_return": "1/100"}}
+    # Positive return contradicts a cash-baseline failure code.
+    with pytest.raises(ValueError, match="contradicts"):
+        normalize_feedback(profitable, ["RETURN_HARD_LINE"], "VALID")
+    with pytest.raises(ValueError, match="contradicts"):
+        normalize_feedback(profitable, ["CASH_BASELINE_NOT_EXCEEDED"], "VALID")

@@ -276,7 +276,13 @@ def summarize_attempts(
         count,
         {
             "training": training,
-            "oos": oos,
+            "oos": {
+                **oos,
+                "terminal_status": (
+                    attempts[0]["status"] if attempts and len(attempts) == 1 and count == 1 else None
+                ),
+                "evidence_refs": [result_digest],
+            },
             "hypothesis_outcome": "SUPPORTED_ON_FIXTURE" if net > 0 else "FALSIFIED_ON_FIXTURE",
             "thresholds": "TBD-006_PLACEHOLDER",
             "execution_assessment": assessment,

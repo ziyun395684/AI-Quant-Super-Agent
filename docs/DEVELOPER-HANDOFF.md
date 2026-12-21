@@ -1,10 +1,14 @@
 # AI Quant Super Agent — 开发接管检查点
 
-## 最新接管检查点（2026-12-21 V3.3 T02 完成，优先于下方全部历史记录）
+## 最新接管检查点（2026-12-21 V3.3 T01 完成，优先于下方全部历史记录）
+
+**V3.3 T01（统一失败语义，恢复第二轮选题）已 PASS。** 新增纯函数适配层 `poc/research/feedback_semantics.py::normalize_feedback`，把旧码与增强评价码统一为版本化 `FeedbackV2`（causes/allowed_actions/stop_reason 等，安全/否决优先，矛盾码拒绝）；`lab_mission._feedback` 只读派生语义、不改归档字节，取消 `evaluation_config` 的旧路径标 `LEGACY_FIXTURE`（仅作历史路由对照，不计 V3.3 有效两轮），增强路径标 `V33_ENHANCED`。`scripts/run_autonomous_research.py::_mock` 消费版本化语义：增强路径在 `RETURN_HARD_LINE → BELOW_OR_EQUAL_CASH` 且有合法下跌候选时第二轮真正 `SELECT`/`REVERSION` 并归档；无 `failure_semantics` 或 schema 不符保持 fail-closed NO_OP。模型有界上下文（≤1600 字节）经 `bounded_feedback`/`bound_context` 分级裁剪，完整摘要留在归档。验证：定向 `-k v33_t01` 11 passed，三套回归 92 passed，Ruff 通过；B11 保持 OPEN（T06 已登记 `validate_security_scan.py` 历史豁免范围过大的收敛要求）。CI 复核确认 T02 通过。证据 `artifacts/v33/T01/T01-20261221-1035/result.json`，详见 [进度](../DEVELOPMENT_PROGRESS.md) 顶部。未 commit/push。下一项按计划 **T03**（修复三日滚动验证退化）；依赖 T01 的 T05 还需 T03/T04。
+
+## 历史接管检查点（2026-12-21 V3.3 T02 完成，已被上方 T01 更新取代）
 
 **V3.3 T02（让干净环境收集并运行全套测试）已 PASS，用户调整顺序优先执行、未开始 T01。** 新增统一测试依赖清单 `requirements-test.txt`（精确 pin，CI 与本地共用），`ci.yml` 改为 `pip install -r requirements-test.txt` + `pip check`；独立干净 p311 venv（`aqs-t02-venv`，未改共享 p311）全套 `tests/unit` 1520 passed/0 failed、零收集错误，安全扫描本地与 shallow clone 均 PASS，B14 闭合；3 项 `test_v33_t02_*` 一致性测试通过。首次推送 `f1a3e6f` 的 CI run `50650263087` 仍 2 failed（文档负例 URL 字面量误报 + checkout 浅克隆缺历史提交），已二次修复：改写文档字面量、commit 限定历史豁免、checkout 改 `fetch-depth: 0`；二次推送 CI run `50651474367` 降至 1 failed（旋转凭证测试的旧提交 `d775b34` 仅存本地 archive 分支、远端不可达），第三次修复为按提交可达性条件验证、HEAD 干净断言不变；GitHub 独占 clone 与本地完整历史 clone 均 6 passed。三次推送 `83590fb` 的 CI run `50651867703` **全绿（1513 passed/0 failed/7 skipped，前端 success）**，B14 闭合。下一项回到 T01（本轮按指令未开始）。证据见 [进度](../DEVELOPMENT_PROGRESS.md) 顶部 `artifacts/v33/T02/`。
 
-## 历史接管检查点（2026-12-20 研发前整理，已被上方 T02 更新取代）
+## 历史接管检查点（2026-12-20 研发前整理，已被上方 T01/T02 更新取代）
 
 **排程已正式切换至 [MASTER_TODO_V3_3.md](../MASTER_TODO_V3_3.md)：唯一研发排程，43 项初始 PENDING，下一项 T01（统一失败语义，恢复第二轮选题），尚未开始。** 本轮只做研发前专项整理，未开发新业务功能、未进入 T01。任何 AI 开发智能体按 [START_HERE.md](../START_HERE.md) → [AGENTS.md](../AGENTS.md) → V3.3 §1–3/当前任务卡/§8 → 本文件 → [进度](../DEVELOPMENT_PROGRESS.md) → [阻塞](../BLOCKERS.md) → [验收](../ACCEPTANCE_CRITERIA.md) 接管；无需历史聊天记录。
 

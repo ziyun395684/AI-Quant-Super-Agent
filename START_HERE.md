@@ -30,9 +30,10 @@ Get-ChildItem -Name AGENTS.md, START_HERE.md, MASTER_TODO_V3_3.md, poc, scripts,
 
 ## 4　当前进度与下一项（以实际核实为准）
 
-- V3.3 于 2026-12-20 采用；检查器输出 43 项 PENDING，建议首项 **T01　统一失败语义，恢复第二轮选题**（DEV，依赖为空）。
+- V3.3 于 2026-12-20 采用；检查器输出建议下一项 **T03　修复三日滚动验证退化**（DEV，依赖为空）。
+- T01（2026-12-21）已 PASS：统一失败语义（`FeedbackV2`）、恢复增强评价的第二轮选题；旧三日夹具标记 `LEGACY_FIXTURE` 仅作历史对照。证据 `artifacts/v33/T01/T01-20261221-1035/result.json`。
+- T02（2026-12-21）已 PASS（CI 复核确认）：统一清单 `requirements-test.txt` 由 CI 与本地共用，独立干净 Python 3.11 环境全套 1520 passed；B14 已 RESOLVED。CI 通过与否不是业务验收信号。
 - V3.2 已有 LAB 通过证据（R1-00～09、R2-02～09 等），R2-09 完成固定合成 worker 容器实机隔离；正式盲测、G6/AT05 仍 `NOT_RUN`。V3.3 增量尚未核验，不改写历史通过记录。
-- T02（2026-12-21）已修复 CI 依赖与安全扫描误报：统一清单 `requirements-test.txt` 由 CI 与本地共用，独立干净 Python 3.11 环境全套 1520 passed；B14 已 RESOLVED（远端 CI 结果以实际运行为准）。CI 通过与否不是业务验收信号。
 
 ## 5　计划检查器（只读，不产生授权）
 
