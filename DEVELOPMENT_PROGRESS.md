@@ -1,3 +1,11 @@
+## 2026-12-21 — V3.3 T01–T05 专项复核修复（基线 535e8c1，重新验收 PASS）
+
+- 用户要求暂停 T06，本轮仅复核三个真实缺陷。红测保留于 `artifacts/v33/REVIEW-535e8c1/`，原 T01–T05 证据不修改。风险实测首轮 OOS 净收益 -1157/5000、回撤 39/161（24.22%，超 20%）、RETURN_HARD_LINE 与 DRAWDOWN_HARD_LINE：修复前默认 Mock 与强制 SELECT 各执行 4 个第二轮调用；修复后各 0，第二轮 FEEDBACK_POLICY_BLOCKED、零试验，仅首轮 4 项任务。控制层而非模型执行硬门禁，模型越权 SELECT 不派发任务；STOP/权限/否决优先。风险红测 2 failed、反馈语义红测 23 failed。[实测 Mission](artifacts/v33/REVIEW-535e8c1/actual-missions.json)。
+- 原生增强评价收益阈值 1%、实际 0.06%（净 3/5000、权益10006、费用14、两笔成交、一往返）：修复前 RETURN_HARD_LINE 被误作现金亏损导致 ValueError，Mission 降级 INVALID_EVIDENCE；修复后 BELOW_TARGET/RECORD_ONLY，无异常、无第二轮研究任务（越权模型 SELECT 同样拒绝）。纯语义及原生 Mission 26 passed；不放松真实旧现金码的矛盾拒绝。[红测](artifacts/v33/REVIEW-535e8c1/feedback/red-native.xml)、[绿测](artifacts/v33/REVIEW-535e8c1/feedback/green.xml)。
+- 样本/持有期独立红测 5 failed：滚动折与 OOS 曾互补成交、无完整交易错误宣称证伪/支持；现分别要求真实独立闭合样本，无成交/未完成/超界或不充分均 NOT_EVALUATED，硬线仅描述。统一冻结 label_span=1、max_holding_sessions=2（实际 elapsed close-to-close，非末端持仓行数），L+E+H=5，折评分时点/引用与训练一致，无重叠评分、不强平。假设真实键、协议、回测、归档和审计重算同口径；历史旧 V2 结构及样本契约不满足时拒绝新授权，不重签。旧测试错误断言明确修正，保留会计黄金值与旧盈利超期序列作为负例；新增真实独立正负样本。[样本报告](artifacts/v33/REVIEW-535e8c1/sample/REPORT.md)，33 passed。
+- T05 复验：亏损首轮 -4/625 → 反转 13/5000；相同第二候选池，合法两间隔盈利对照 3/5000 → MODEL_DECLINED；旧三间隔同收益对照 NOT_EVALUATED。没有更改原收益阈值、强制平仓或历史证据。p311 Python 3.11.17，专项 51 passed /21.98s，合并 9 模块受影响回归 **228 passed /71.97s / exit 0**（含 T01/T03/T04/T05、26 新反馈测试），另会计 16 passed /1.26s；Ruff check/format 11 文件、OpenSpec strict、`python -S -c "import poc.security.blind_worker"`、git diff --check 均 exit 0。[回归](artifacts/v33/REVIEW-535e8c1/rechecked-regression.xml)、[会计](artifacts/v33/REVIEW-535e8c1/accounting.xml)。保留中间失败 7/8 项及修正记录，不计为最终通过。
+- 重新验收收据：[T01](artifacts/v33/T01/T01-RECHECK-535e8c1/result.json)、[T03](artifacts/v33/T03/T03-RECHECK-535e8c1/result.json)、[T04](artifacts/v33/T04/T04-RECHECK-535e8c1/result.json)、[T05](artifacts/v33/T05/T05-RECHECK-535e8c1/result.json)。四项复核 PASS，T02 未受影响；无新增 ROADMAP 任务。正式盲测域单独 outcome 口径未在本轮更改（宿主回归通过不代表正式资格），审计/G6/回放正式验收 NOT_RUN，B11 保持 OPEN，T06 暂停。不调用真实模型/交易/外发，不启动 Docker，独立本地修复提交后停止，暂不推送。
+
 ## 2026-12-21 — V3.3 T05 增强评价双轮 Mission（PASS，DEV / LAB_OFFLINE）
 
 - 复用 T01/T03/T04 的真实 CLI、角色调用、调度、冻结、回测、评价、归档及私有记忆链。`LabMission` 双轮启动增加授权日历跨轮标签/embargo 校验、每轮至少一个结构可评分 V2 折；增强输出增加 round_evidence，绑定前档案摘要、任务/协议/记忆、试验及真实 OOS 对账。未改变门槛或旧档字节。

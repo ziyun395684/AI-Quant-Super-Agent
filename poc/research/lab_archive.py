@@ -7,12 +7,13 @@ from hashlib import sha256
 from poc.backtest.lab_stock_backtest import (
     ENGINE,
     EXECUTION_PROFILE,
+    build_registered_fold_plan,
     execution_assessment,
     validate_min_volume_lots,
 )
 from poc.backtest.lab_stock_evaluation import (
     EVALUATION_VERSION,
-    build_fold_plan,
+    hypothesis_outcome,
     rolling_folds,
     summarize_stock_evaluation,
     verify_fold_plan,
@@ -211,16 +212,7 @@ def summarize_attempts(
                 if not isinstance(ledger.get("fold_plan"), dict):
                     raise ValueError("fold plan missing")
                 stored_plan = verify_fold_plan(ledger["fold_plan"])
-                rebuilt = build_fold_plan(
-                    n_train=len(draft["train"]),
-                    policy=policy,
-                    label_span=stored_plan["label_span"],
-                    **(
-                        {"max_holding": draft["horizon"]}
-                        if type(draft.get("horizon")) is int
-                        else {}
-                    ),
-                )
+                rebuilt = build_registered_fold_plan(draft, policy)
                 if rebuilt["plan_digest"] != stored_plan["plan_digest"]:
                     raise ValueError("fold plan digest mismatch")
                 fold_plan = stored_plan
@@ -313,6 +305,9 @@ def summarize_attempts(
             )
             if ledger["stock_evaluation"] != enhanced:
                 raise ValueError("stock evaluation mismatch")
+        outcome = hypothesis_outcome(ledger["oos"], enhanced)
+        if ledger["hypothesis_outcome"] != outcome:
+            raise ValueError("hypothesis outcome mismatch")
 
     except (KeyError, TypeError, ValueError):
         return attempts, count, None
@@ -342,7 +337,7 @@ def summarize_attempts(
                 ),
                 "evidence_refs": [result_digest],
             },
-            "hypothesis_outcome": "SUPPORTED_ON_FIXTURE" if net > 0 else "FALSIFIED_ON_FIXTURE",
+            "hypothesis_outcome": outcome,
             "thresholds": "TBD-006_PLACEHOLDER",
             "execution_assessment": assessment,
             **({"stock_evaluation": enhanced} if enhanced is not None else {}),

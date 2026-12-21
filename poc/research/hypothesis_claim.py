@@ -44,7 +44,7 @@ def claim_from_draft(draft: dict) -> dict:
         "opportunity": opportunity,
         "direction": DIRECTION_BY_METHOD[method],
         "logic": LOGIC_BY_METHOD[method],
-        "holding": draft.get("horizon"),
+        "holding": draft.get("max_holding_sessions", draft.get("horizon")),
         "baseline": draft.get("baseline"),
         "falsifier": falsified,
         "method": method,

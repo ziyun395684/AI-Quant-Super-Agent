@@ -650,7 +650,10 @@ def test_r2_stock_evaluation_uses_frozen_version_and_rejects_losing_oos(
     assert Fraction(evaluation["training"]["net_return"]) > 0
     assert Fraction(evaluation["oos"]["net_return"]) < 0
     summary = evaluation["stock_evaluation"]
-    assert summary["status"] == "FAIL" and "RETURN_HARD_LINE" in summary["failure_codes"]
+    # This historical fixture has a losing OOS but no independently qualified rolling sample.
+    assert summary["status"] == "NOT_EVALUATED" and "RETURN_HARD_LINE" in summary["failure_codes"]
+    assert summary["sample_sufficiency"]["status"] == "INSUFFICIENT"
+    assert evaluation["hypothesis_outcome"] == "NOT_EVALUATED"
     assert summary["admission"] == archive["admission"] == "INELIGIBLE"
     assert len(summary["dimensions"]) == 8 and len(summary["folds"]) == 2
     assert summary["dimensions"]["statistical_credibility"]["dsr"] is None
@@ -753,13 +756,14 @@ def test_r2_stock_evaluation_uses_frozen_version_and_rejects_losing_oos(
     assert fold_record["score_span"] == [7, 12]
     assert fold_record["fills"] == 1 and fold_record["completed"] == 0
     assert fold_record["incomplete"] == 1 and fold_record["state"] == "COMPLETED"
-    assert fold_record["effective_holding"] == 3
+    assert fold_record["effective_holding"] == 2  # elapsed intervals, not three held rows
     assert evaluation["stock_evaluation"]["run_status"] == "COMPLETED"
-    # Sample sufficiency is separate from run status and admission: OOS has one closed
-    # round trip (min_completed_trades=1), so sample is sufficient although the hard lines
-    # still deny admission; the incomplete fold hold is recorded, not hidden.
-    assert evaluation["stock_evaluation"]["sample_sufficiency"]["status"] == "SUFFICIENT"
-    assert evaluation["stock_evaluation"]["sample_sufficiency"]["reasons"] == []
+    # One completed OOS round trip cannot make an incomplete rolling score sufficient.
+    assert evaluation["stock_evaluation"]["sample_sufficiency"]["status"] == "INSUFFICIENT"
+    assert (
+        "NO_COMPLETE_ROLLING_SAMPLE"
+        in evaluation["stock_evaluation"]["sample_sufficiency"]["reasons"]
+    )
     assert evaluation["stock_evaluation"]["admission_decision"]["status"] == "DENIED"
     assert len(evaluation["rolling_training"]) == 1
     assert evaluation["rolling_training"][0]["attempt_ids"] == [
@@ -1110,7 +1114,8 @@ def test_a05_next_close_ledger_and_single_oos(
     assert tuple(row) == ("PENDING", "PRIVATE", archived["digest"], attempt.outcome.detail)
     ledger = json.loads(evidence)
     assert ledger["admission"] == "INELIGIBLE" and ledger["g6"] == "NOT_RUN"
-    assert ledger["hypothesis_outcome"] == "FALSIFIED_ON_FIXTURE"
+    # The three-session golden ledger has zero completed round trips, not falsification.
+    assert ledger["hypothesis_outcome"] == "NOT_EVALUATED"
     assessment = ledger["execution_assessment"]
     assert assessment == archive["evaluation"]["execution_assessment"]
     assert assessment["evidence_class"] == "EXPLORATORY"
@@ -1516,10 +1521,11 @@ def test_viability_discussion_changes_task_admission(lab, tmp_path, middle, expe
 
 # --- V3.3 T01: unified failure semantics and second-round selection ---------
 
-_F1_TRAIN_TICKS = [1000, 1001, 999, 998, 1040, 1050, 1060, 1070, 1080, 1090, 1100, 1110]
+# The positive F1 feedback control must have an independently completed validation trade.
+_F1_TRAIN_TICKS = [1000, 1001, 999, 998, 1040, 1050, 1060, 1000, 1020, 1030, 1020, 1050]
 _F1_OOS_TICKS = [1000, 1010, 1020, 980, 970, 960, 950, 940, 930, 920]
-_F1_SECOND_TRAIN = [1000, 990, 980, 970, 960, 950, 940, 930, 920, 910, 900, 890]
-_F1_SECOND_OOS = [900, 890, 880, 870, 860, 850, 840, 830, 820, 810]
+_F1_SECOND_TRAIN = [1000, 990, 980, 970, 960, 950, 940, 920, 910, 900, 930, 900]
+_F1_SECOND_OOS = [900, 890, 880, 910, 920, 920, 920, 920, 920, 920]
 
 
 def _f1_setup(lab, tmp_path):
@@ -1698,9 +1704,15 @@ def test_v33_t01_legacy_archive_equivalence(lab, tmp_path):
     ]
     legacy_sem = normalize_feedback(legacy_eval, legacy_codes, "VALID")
     enhanced_sem = normalize_feedback(legacy_eval, ["RETURN_HARD_LINE"], "VALID")
-    assert legacy_sem["causes"] == enhanced_sem["causes"] == ["BELOW_OR_EQUAL_CASH"]
-    assert legacy_sem["allowed_actions"] == enhanced_sem["allowed_actions"]
-    assert "SELECT_NEW_OPPORTUNITY" in legacy_sem["allowed_actions"]
+    # The explicit sample failure cannot be erased by the cash loss code.
+    assert legacy_sem["causes"] == ["INSUFFICIENT_SAMPLE"]
+    assert "NO_FALSIFICATION_CLAIM" in legacy_sem["allowed_actions"]
+    assert "SELECT_NEW_OPPORTUNITY" not in legacy_sem["allowed_actions"]
+    assert enhanced_sem["causes"] == ["BELOW_OR_EQUAL_CASH"]
+    assert "SELECT_NEW_OPPORTUNITY" in enhanced_sem["allowed_actions"]
+    matched = normalize_feedback(legacy_eval, ["CASH_BASELINE_NOT_EXCEEDED"], "VALID")
+    assert matched["causes"] == enhanced_sem["causes"]
+    assert matched["allowed_actions"] == enhanced_sem["allowed_actions"]
 
     # Real legacy archive through the read adapter, with a 3-session OOS.
     sessions = tuple(datetime(2026, 1, day, 15, tzinfo=SHANGHAI) for day in (5, 6, 7))
@@ -1728,7 +1740,8 @@ def test_v33_t01_legacy_archive_equivalence(lab, tmp_path):
     assert archived["failure_codes"] == ["CASH_BASELINE_NOT_EXCEEDED", "TOO_FEW_COMPLETED_TRADES"]
     adapter = normalize_feedback(archived["evaluation"], archived["failure_codes"], "VALID")
     assert adapter["schema"] == "FeedbackV2" and adapter["raw_codes"] == archived["failure_codes"]
-    assert adapter["causes"] == ["NO_FILL"]
+    assert adapter["causes"] == ["NO_FILL", "INSUFFICIENT_SAMPLE"]
+    assert "NO_FALSIFICATION_CLAIM" in adapter["allowed_actions"]
     assert "NO_OP" in adapter["allowed_actions"]
     assert "DIAGNOSE_LIQUIDITY" in adapter["allowed_actions"]
     assert "SELECT_NEW_OPPORTUNITY" not in adapter["allowed_actions"]
@@ -2583,7 +2596,7 @@ print(json.dumps({"status": state.status, "task_id": state.task_id}))
 
 
 @pytest.mark.parametrize(
-    "case", ["loss", "profit", "stop", "expired", "tamper", "gap", "zero_fold"]
+    "case", ["loss", "profit", "profit_long_hold", "stop", "expired", "tamper", "gap", "zero_fold"]
 )
 def test_v33_t05_enhanced_cli_dual_round(lab, tmp_path, capsys, monkeypatch, case):
     from poc.research.synthetic_experiment_register import SyntheticExperimentRegister
@@ -2596,14 +2609,17 @@ def test_v33_t05_enhanced_cli_dual_round(lab, tmp_path, capsys, monkeypatch, cas
     # Only the first OOS outcome changes in the counterfactual.
     path = env["root"] / "data" / "000001.csv"
     lines = path.read_text(encoding="utf-8").splitlines()
-    for i, ticks in enumerate([1000, 1020, 1010, 1050, 1050], start=8):
+    for i, ticks in enumerate([1000, 1020, 1030, 1020, 1050], start=8):
         cells = lines[i].split(",")
         cells[2:6] = [f"{ticks / 100:.2f}"] * 4
         lines[i] = ",".join(cells)
-    if case == "profit":
-        for i, ticks in enumerate(
-            [1000, 1010, 1020, 1050, 1040, 1040, 1040, 1040, 1040, 1040], start=13
-        ):
+    if case in ("profit", "profit_long_hold"):
+        prices = (
+            [1000, 1000, 1000, 1000, 1000, 1000, 1020, 1030, 1020, 1050]
+            if case == "profit"
+            else [1000, 1010, 1020, 1050, 1040, 1040, 1040, 1040, 1040, 1040]
+        )
+        for i, ticks in enumerate(prices, start=13):
             cells = lines[i].split(",")
             cells[2:6] = [f"{ticks / 100:.2f}"] * 4
             lines[i] = ",".join(cells)
@@ -2708,6 +2724,25 @@ def test_v33_t05_enhanced_cli_dual_round(lab, tmp_path, capsys, monkeypatch, cas
             (attempt,) = arc["attempts"]
             ledger = json.loads(register.evidence(attempt["evidence_digest"]))
             assert ledger["fold_plan"]["fold_count"] == 1
+            params = json.loads(
+                register.evidence(register.protocol(arc["protocol_id"]).parameters_ref)
+            )
+            draft = params["draft"]
+            assert draft["horizon"] == ledger["fold_plan"]["label_span"] == 1
+            assert (
+                draft["claim"]["holding"]
+                == draft["max_holding_sessions"]
+                == ledger["fold_plan"]["max_holding"]
+                == 2
+            )
+            assert ledger["fold_plan"]["structural_hold_min_bars"] == 5
+            sample = arc["evaluation"]["stock_evaluation"]["sample_sufficiency"]
+            if case == "profit_long_hold":
+                assert sample["status"] == "INSUFFICIENT"
+                assert "HOLDING_SPAN_EXCEEDED" in sample["reasons"]
+                assert arc["evaluation"]["hypothesis_outcome"] == "NOT_EVALUATED"
+            else:
+                assert sample["status"] == "SUFFICIENT"
             assert (
                 arc["evaluation"]["stock_evaluation"]["fold_plan"]["plan_digest"]
                 == ledger["fold_plan"]["plan_digest"]
@@ -2745,3 +2780,82 @@ def test_v33_t05_enhanced_cli_dual_round(lab, tmp_path, capsys, monkeypatch, cas
         first["digest"],
         second["digest"],
     ]
+
+
+@pytest.mark.parametrize("route", ["mock", "always_select"])
+def test_v33_review_risk_blocks_second_round(lab, tmp_path, route):
+    from scripts.run_autonomous_research import _mock
+
+    journal, _, _, _ = lab
+    env = _f1_setup(lab, tmp_path)
+    path = env["root"] / "data" / "000001.csv"
+    lines = path.read_text(encoding="utf-8").splitlines()
+    for start, prices in (
+        (8, [1000, 1020, 1030, 1020, 1050]),
+        (13, [8000, 8200, 9000, 9100, 9150, 8300, 7400, 6700, 6690, 6600]),
+    ):
+        for i, ticks in enumerate(prices, start=start):
+            cells = lines[i].split(",")
+            cells[2:6] = [f"{ticks / 100:.2f}"] * 4
+            lines[i] = ",".join(cells)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    seen = {}
+    runner = _f1_runner(lab, env, "review-risk", _mock if route == "mock" else _f1_mock(seen))
+    out = runner.run()
+    first, second = [entry["archive"] for entry in out["archives"]]
+    print(
+        "RISK",
+        first["evaluation"]["oos"],
+        first["failure_codes"],
+        second["terminal_status"],
+        second["failure_codes"],
+    )
+    assert {"RETURN_HARD_LINE", "DRAWDOWN_HARD_LINE"} <= set(first["failure_codes"])
+    semantics = runner._feedback()["failure_semantics"]
+    assert "RISK_LIMIT" in semantics["causes"]
+    assert "SELECT_NEW_OPPORTUNITY" not in semantics["allowed_actions"]
+    assert "INVALID_EVIDENCE" not in semantics["causes"]
+    with journal.engine.connect() as conn:
+        calls = conn.exec_driver_sql(
+            "SELECT COUNT(*) FROM aqs_lab_model_calls WHERE round_no=2"
+        ).scalar_one()
+    assert calls == 0
+    assert len(journal.list_tasks()) == 4
+    assert second["terminal_status"] == "NO_OP" and second["attempt_count"] == 0
+    assert second["previous_archive_digest"] == out["archives"][0]["digest"]
+    assert out["assets_admitted"] == 0
+    assert runner.run() == out
+
+
+@pytest.mark.parametrize("route", ["mock", "always_select"])
+def test_v33_review_positive_below_target_full_mission(lab, tmp_path, route):
+    from scripts.run_autonomous_research import _mock
+
+    journal, _, _, _ = lab
+    env = _f1_setup(lab, tmp_path)
+    policy = json.loads(env["config"].read_text(encoding="utf-8"))
+    policy["strategy"]["min_total_return_pct"] = "1"
+    env["config"].write_text(json.dumps(policy), encoding="utf-8")
+    path = env["root"] / "data" / "000001.csv"
+    lines = path.read_text(encoding="utf-8").splitlines()
+    for i, ticks in enumerate(
+        [1000, 1000, 1000, 1000, 1000, 1000, 1020, 1030, 1020, 1050], start=13
+    ):
+        cells = lines[i].split(",")
+        cells[2:6] = [f"{ticks / 100:.2f}"] * 4
+        lines[i] = ",".join(cells)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    seen = {}
+    runner = _f1_runner(lab, env, "review-target", _mock if route == "mock" else _f1_mock(seen))
+    out = runner.run()
+    first, second = [entry["archive"] for entry in out["archives"]]
+    semantics = runner._feedback()["failure_semantics"]
+    assert first["evaluation"]["oos"]["net_return"] == "3/5000"
+    assert semantics["causes"] == ["BELOW_TARGET"]
+    assert semantics["allowed_actions"] == ["RECORD_ONLY"]
+    assert second["terminal_status"] == "NO_OP" and second["attempt_count"] == 0
+    assert second["failure_codes"] == [
+        "MODEL_DECLINED" if route == "mock" else "FEEDBACK_POLICY_BLOCKED"
+    ]
+    assert len(journal.list_tasks()) == 4
+    assert out["assets_admitted"] == 0

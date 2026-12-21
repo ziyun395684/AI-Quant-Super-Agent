@@ -3,6 +3,7 @@
 import hashlib
 import json
 import random
+from datetime import datetime
 from decimal import Decimal
 from fractions import Fraction
 from itertools import pairwise
@@ -22,7 +23,7 @@ EVALUATION_VERSION = "LAB_STOCK_EVAL_V2"
 # The historical V1 layout (4 fit + 1 purge + 3 validation, step 3, 2 offsets) stays reproducible
 # as an accounting sample only. V2 layout: 6 fit + 1 purge + 5 independent score days, step 5; a
 # 2-day signal with next-close execution (lag 1) and at most 2 holding intervals gives
-# 1 + 1 + 2 = 4 <= 5 observable bars, so every fold can show a complete buy/sell round trip. A
+# 2 + 1 + 2 = 5 observable bars, so every fold can show a complete buy/sell round trip. A
 # later fold may start before the previous score window ends (step 5 < 6+1+5), so a new fold is
 # independent at its own boundary (purge separates fit from score) while never grading a shared
 # session twice. The 1-day purge is only valid for a 1-day label span; longer dependencies need
@@ -198,27 +199,24 @@ def build_fold_plan(
         raise ValueError("invalid fold plan sizes")
     if fit < 2 or purge < 0 or score < 1 or max_folds < 1 or label_span > purge:
         raise ValueError("invalid fold plan sizes")
-    if step < 1:
-        raise ValueError("fold step must advance the fold origin")
+    if step < score:
+        raise ValueError("fold step cannot overlap score spans")
     signal_days = rolling.get("signal_days", 2)
     lag = execution["signal_lag"]
     holding = rolling.get("max_holding_sessions") if max_holding is None else max_holding
     structural = (signal_days, lag, holding)
-    if any(type(v) is not int or v < 0 for v in structural) or holding < 1:
+    if any(type(v) is not int or v < 1 for v in structural):
         raise ValueError("invalid fold plan sizes")
     # Warm-up bars are only consumed by the strategy before the first fit bar; normally 0. A
     # non-zero warm-up reduces the usable fit window but never makes it negative.
     if warmup >= fit:
         raise ValueError("warmup exceeds fit window")
-    # Structural lower bound L + E + H: L history bars to form the signal context (the first
-    # bar of the window is the decision bar; L=1 prior bar for a 2-close signal), E execution
-    # lag (next-close fill), H holding intervals. V2 default: 1 + 1 + 2 = 4 bars; the 5-day
-    # score window satisfies it and still leaves room for a second decision at the end that
-    # cannot be filled inside the window (no forced crossing of the boundary).
-    structural_min = 1 + lag + holding
+    # L includes both the history and decision bars. E is the next-close lag;
+    # H counts intervals from an entry fill to an exit fill, not held rows.
+    structural_min = signal_days + lag + holding
     if score < structural_min:
         raise ValueError("score window cannot observe a complete hold: L+E+H exceeds score")
-    # Step >= 1 above; every later fold is checked against its own boundary: same-schema folds
+    # Step >= score above; every later fold is checked against its own boundary: same-schema folds
     # share the frozen policy, so a fold with a too-long dependency chain (L+E+H > score, or
     # label_span > purge) is rejected when the plan is built or verified, never silently re-cut.
     stride = step
@@ -255,9 +253,9 @@ def build_fold_plan(
         "max_folds": max_folds,
         "signal": {"lookback_days": signal_days, "signal_lag": lag, "signal_span": [0, 1]},
         "max_holding": holding,
-        "effective_holding_span": 1 + lag + holding,
+        "effective_holding_span": structural_min,
         "terminal_policy": execution.get("terminal_policy", "MARK_TO_MARKET_LAST_CLOSE"),
-        "structural_hold_min_bars": 1 + lag + holding,
+        "structural_hold_min_bars": structural_min,
         "folds": folds,
         "fold_count": len(folds),
         "fold_state": "HAS_FOLDS" if folds else "NO_FOLDS",
@@ -300,11 +298,23 @@ def verify_fold_plan(plan: dict) -> dict:
     # The score window must be able to show a complete hold (L+E+H), and the folds must be the
     # exact stride sequence of the frozen layout (no skipped or re-ordered windows).
     structural = plan.get("structural_hold_min_bars")
-    if type(structural) is not int or structural < 1 or score < structural:
+    dependencies = (
+        plan["signal"]["lookback_days"],
+        plan["signal"]["signal_lag"],
+        plan["max_holding"],
+    )
+    if (
+        any(type(value) is not int or value < 1 for value in dependencies)
+        or type(structural) is not int
+        or structural != sum(dependencies)
+        or plan.get("effective_holding_span") != structural
+        or score < structural
+        or not 1 <= plan["label_span"] <= purge
+    ):
         raise ValueError("score window cannot observe a complete hold: L+E+H exceeds score")
     step = plan.get("step_sessions")
-    if type(step) is not int or step < 1:
-        raise ValueError("fold plan step invalid")
+    if type(step) is not int or step < score:
+        raise ValueError("fold plan step overlaps score spans")
     warm = plan.get("warmup_span_len", 0)
     for expected_index, fold in enumerate(plan["folds"]):
         if fold.get("index") != expected_index or fold["fit_span"][0] != expected_index * step:
@@ -321,7 +331,7 @@ def verify_fold_plan(plan: dict) -> dict:
         if origin + fit + purge + score > n_train:
             break
         expected_count += 1
-    if len(plan["folds"]) != expected_count:
+    if len(plan["folds"]) != expected_count or plan.get("fold_count") != expected_count:
         raise ValueError("fold plan fold count invalid")
     return plan
 
@@ -395,9 +405,10 @@ def descriptive_block_bootstrap(returns: tuple[Fraction, ...], policy: dict) -> 
 
 
 def effective_holding_days(window: dict, plan: dict | None = None) -> int:
-    """Longest number of consecutive rows holding a unit inside one window."""
+    """Longest elapsed holding intervals, including observed intervals of open positions."""
     longest = current = 0
-    for row in window.get("rows", ()):
+    # A position held after a close spans the interval to the next close, if observed.
+    for row in window.get("rows", ())[:-1]:
         if row.get("units", 0) > 0:
             current += 1
             longest = max(longest, current)
@@ -406,7 +417,45 @@ def effective_holding_days(window: dict, plan: dict | None = None) -> int:
     return longest
 
 
-def _fold_scores(plan: dict, rolling: list[dict], execution: dict) -> list[dict]:
+def hypothesis_outcome(window: dict, evaluation: dict | None = None) -> str:
+    """A ledger without an independently sufficient, completed sample is not a hypothesis test."""
+    rows = window["rows"]
+    if (
+        not rows
+        or not any(row["fill_units"] < 0 for row in rows)
+        or rows[-1].get("units", 0) != 0
+        or (
+            evaluation is not None
+            and (
+                evaluation.get("sample_sufficiency", {}).get("status", "SUFFICIENT") != "SUFFICIENT"
+                or any(
+                    code in evaluation["failure_codes"]
+                    for code in ("TRAINING_DIAGNOSTIC_FAILED", "ROLLING_VALIDATION_FAILED")
+                )
+            )
+        )
+    ):
+        return "NOT_EVALUATED"
+    return "SUPPORTED_ON_FIXTURE" if Fraction(window["net_return"]) > 0 else "FALSIFIED_ON_FIXTURE"
+
+
+def _independent_windows(training: dict, oos: dict) -> bool:
+    try:
+        rows = training["rows"] + oos["rows"]
+        times = [datetime.fromisoformat(row["time"]) for row in rows]
+        refs = [row["ref"] for row in rows]
+        return (
+            bool(training["rows"])
+            and all(time.utcoffset() is not None for time in times)
+            and all(a < b for a, b in pairwise(times))
+            and len(set(refs)) == len(refs)
+            and all(isinstance(ref, str) and ref for ref in refs)
+        )
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+def _fold_scores(plan: dict, rolling: list[dict], training: dict) -> list[dict]:
     """Per-fold observable record: score bounds, effective hold, fills, incomplete, state."""
     out = []
     folds = plan.get("folds") or []
@@ -421,23 +470,25 @@ def _fold_scores(plan: dict, rolling: list[dict], execution: dict) -> list[dict]
         closed = sum(1 for row in rows if row["fill_units"] < 0)
         open_at_end = bool(rows and rows[-1]["units"] > 0)
         incomplete = 1 if open_at_end else 0
+        selected = (obs or {}).get("selected_offset")
+        score_lo, score_hi = fold["score_span"]
+        expected_rows = training["rows"][score_lo:score_hi]
+        score_matches = len(rows) == score_hi - score_lo == len(expected_rows) and all(
+            (row.get("ref"), row["time"]) == (expected.get("ref"), expected["time"])
+            for row, expected in zip(rows, expected_rows, strict=True)
+        )
         if obs is None:
             state, reason, observable = "NO_FOLDS", "MISSING_FOLD_RECORD", False
-        elif validation is None or validation.get("status") != "COMPLETED":
-            # A fold is invalid whenever its validation leg is missing or incomplete, or when
-            # its fit list has a failed candidate: COMPLETED is not equivalent to a valid
-            # evaluation (V3.3 §5.2).
-            fit_failed = any(s != "COMPLETED" for s in fit_status)
-            selected = (obs or {}).get("selected_offset")
-            selected_ok = selected in (0, 1) and (
-                not fit_status
-                or (selected < len(fit_status) and fit_status[selected] == "COMPLETED")
-            )
-            if fit_failed or not selected_ok or not fit_status:
-                state, reason = "INVALID_FIT_SELECTION", "FIT_SELECTION_INVALID"
-            else:
-                state, reason = "NO_SCORE", "NO_VALIDATION"
-            observable = False
+        elif (
+            fit_status != ["COMPLETED", "COMPLETED"]
+            or type(selected) is not int
+            or selected not in (0, 1)
+        ):
+            state, reason, observable = "INVALID_FIT_SELECTION", "FIT_SELECTION_INVALID", False
+        elif not valid:
+            state, reason, observable = "NO_SCORE", "NO_VALIDATION", False
+        elif not score_matches:
+            state, reason, observable = "NO_SCORE", "SCORE_WINDOW_MISMATCH", False
         else:
             state = "COMPLETED" if fills > 0 else "NO_FILL"
             reason, observable = None, True
@@ -652,21 +703,19 @@ def _summarize_v2(
     returns = _returns(oos)
     if len(returns) < 5:
         raise ValueError("two fixed forward folds require at least six OOS sessions")
-    execution = policy["execution"]
     if fold_plan is None:
         # A standalone ledger evaluation without an explicit plan is graded on the plan
         # derivable from the declared policy alone; the frozen result (and its digest) is
         # still compared byte-for-byte by the archive and audit paths.
-        fold_plan = build_fold_plan(n_train=12, policy=policy, label_span=1)
+        fold_plan = build_fold_plan(n_train=len(training["rows"]), policy=policy, label_span=1)
     if not isinstance(fold_plan, dict):
         raise TypeError("fold plan missing")
     verify_fold_plan(fold_plan)
-    if (
-        fold_plan.get("fit_sessions") != policy["rolling_training"].get("fit_sessions")
-        or fold_plan.get("purge_sessions") != policy["rolling_training"].get("purge_sessions")
-        or fold_plan.get("score_sessions") != policy["rolling_training"].get("score_sessions")
-    ):
-        raise ValueError("fold plan does not match frozen policy")
+    expected_plan = build_fold_plan(
+        n_train=len(training["rows"]), policy=policy, label_span=fold_plan["label_span"]
+    )
+    if fold_plan != expected_plan:
+        raise ValueError("fold plan does not match frozen policy or training length")
     net, dd = Fraction(oos["net_return"]), Fraction(oos["max_drawdown"])
     completed = sum(row["fill_units"] < 0 for row in oos["rows"])
     failures: list[str] = []
@@ -690,7 +739,7 @@ def _summarize_v2(
     rolling_list = rolling or []
     if len(rolling_list) > fold_plan["fold_count"]:
         raise ValueError("rolling fold count exceeds fold plan")
-    scores = _fold_scores(fold_plan, rolling_list, execution)
+    scores = _fold_scores(fold_plan, rolling_list, training)
     any_invalid = any(
         fold["state"] not in ("COMPLETED", "NO_FILL") or not fold["score_observable"]
         for fold in scores
@@ -701,22 +750,34 @@ def _summarize_v2(
     if fold_plan["fold_count"] == 0 or any_invalid:
         failures.append("ROLLING_VALIDATION_FAILED")
     effective_hold = max((fold["effective_holding"] for fold in scores), default=0)
-    if fold_plan["fold_count"] and effective_hold == 0:
-        sample_reasons.append("ZERO_EFFECTIVE_HOLDING")
-    fold_completed = sum(fold["completed"] for fold in scores)
-    total_completed = completed + fold_completed
-    if fold_plan["fold_count"] and total_completed == 0:
-        # Zero completed round trips anywhere (OOS or folds) is a sample fact, never grounds
-        # to declare the rule falsified; a partial fill stays marked to market.
+    oos_hold = effective_holding_days(oos)
+    oos_incomplete = bool(oos["rows"][-1].get("units", 0))
+    max_hold = fold_plan["max_holding"]
+    valid_sample_folds = sum(
+        fold["score_observable"]
+        and fold["completed"] >= max(1, limits.min_completed_trades)
+        and not fold["incomplete"]
+        and 0 < fold["effective_holding"] <= max_hold
+        for fold in scores
+    )
+    if fold_plan["fold_count"] and not valid_sample_folds:
+        sample_reasons.append("NO_COMPLETE_ROLLING_SAMPLE")
+    if completed == 0:
         sample_reasons.append("ZERO_COMPLETED_TRADES")
-    elif fold_plan["fold_count"] and total_completed < limits.min_completed_trades:
-        # Fewer complete round trips than the declared requirement: insufficient sample, not a
-        # silent pass and not a claim that the rule failed.
+    elif completed < limits.min_completed_trades:
         sample_reasons.append("INSUFFICIENT_COMPLETED_TRADES")
-
+    if oos_incomplete:
+        sample_reasons.append("INCOMPLETE_OOS_POSITION")
+    if oos_hold > max_hold or effective_hold > max_hold:
+        sample_reasons.append("HOLDING_SPAN_EXCEEDED")
+    if completed and not oos_hold:
+        sample_reasons.append("ZERO_EFFECTIVE_HOLDING")
+    # Training score and OOS are separate evidence; neither counts trades for the other.
+    if not _independent_windows(training, oos):
+        sample_reasons.append("OOS_NOT_INDEPENDENT")
     if any_invalid:
         denials.append("ROLLING_VALIDATION_INVALID")
-    if fold_plan["fold_count"] == 0 or effective_hold == 0 or total_completed == 0:
+    if sample_reasons:
         denials.append("INSUFFICIENT_SAMPLE")
     if failures:
         denials.append("HARD_LINE_FAILED")
@@ -742,9 +803,13 @@ def _summarize_v2(
     volatility = stdev(returns) if len(returns) > 1 else 0
     sr = float(mean(returns)) / volatility if volatility and len(returns) >= 8 else None
     downside = sqrt(sum(float(min(r, 0)) ** 2 for r in returns) / len(returns))
-    run_ok = not any_invalid and fold_plan["fold_count"] > 0
-    status = "NOT_EVALUATED" if not failures else "FAIL"
-    sample_sufficient = not sample_reasons and run_ok and not any_invalid
+    run_ok = (
+        not any_invalid
+        and fold_plan["fold_count"] > 0
+        and "TRAINING_DIAGNOSTIC_FAILED" not in failures
+    )
+    sample_sufficient = not sample_reasons and run_ok
+    status = "FAIL" if sample_sufficient and failures else "NOT_EVALUATED"
     if not run_ok and not sample_reasons:
         sample_reasons.append("NO_EVALUABLE_SCORE_WINDOW")
     admitted = run_ok and sample_sufficient and not failures
@@ -762,6 +827,8 @@ def _summarize_v2(
         "sample_sufficiency": {
             "status": "SUFFICIENT" if sample_sufficient else "INSUFFICIENT",
             "reasons": sample_reasons,
+            "valid_rolling_folds": valid_sample_folds,
+            "oos_completed_trades": completed,
         },
         "admission_decision": {
             "status": "ADMITTED" if admitted else "DENIED",
@@ -784,6 +851,7 @@ def _summarize_v2(
         "effective_holding": {
             "max_holding": fold_plan["max_holding"],
             "observed": effective_hold,
+            "oos_observed": oos_hold,
         },
         "dimensions": {
             "return": {"net_return": str(net)},

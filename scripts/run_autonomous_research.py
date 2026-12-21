@@ -10,6 +10,7 @@ from sqlalchemy import URL, create_engine
 
 from poc.data.synthetic_ohlcv import FrozenOHLCVStore
 from poc.model_gateway.offline import Fixture, Outcome, Usage
+from poc.research.feedback_semantics import feedback_blocks_selection
 from poc.research.lab_mission import VALUE_DIMENSIONS, LabMission
 from poc.scheduler.agent_roster import AgentId
 from poc.scheduler.task_journal import SyntheticTaskJournal
@@ -26,10 +27,17 @@ def _mock(request, messages):
             feedback = features["feedback"]
             # Consume the versioned semantics; legacy feedback without it stays fail-closed.
             semantics = feedback.get("failure_semantics")
-            if not isinstance(semantics, dict) or semantics.get("schema") != "FeedbackV2":
-                return Fixture(Outcome.RESPONSE, "review", json.dumps(
-                    {"decision": "NO_OP", "ref": None}
-                ), Usage(0, 0))
+            if (
+                not isinstance(semantics, dict)
+                or semantics.get("schema") != "FeedbackV2"
+                or feedback_blocks_selection(semantics)
+            ):
+                return Fixture(
+                    Outcome.RESPONSE,
+                    "review",
+                    json.dumps({"decision": "NO_OP", "ref": None}),
+                    Usage(0, 0),
+                )
             oos = feedback["oos"]
             causes = semantics["causes"]
             actions = semantics["allowed_actions"]

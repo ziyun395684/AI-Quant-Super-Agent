@@ -11,9 +11,7 @@ FEEDBACK_SCHEMA = "FeedbackV2"
 FEEDBACK_VERSION = "1"
 
 SAFETY_CAUSES = ("SAFETY_OR_AUTH_BLOCK",)
-SAFETY_CODES = frozenset(
-    {"STOP", "PERMISSION_REVOKED", "BLIND_DOMAIN_VIOLATION", "COST_UNKNOWN"}
-)
+SAFETY_CODES = frozenset({"STOP", "PERMISSION_REVOKED", "BLIND_DOMAIN_VIOLATION", "COST_UNKNOWN"})
 VETO_CODES = frozenset({"VETO", "RISK_LIMIT", "DRAWDOWN_HARD_LINE", "DRAWDOWN_ABOVE_PLACEHOLDER"})
 EVIDENCE_CODES = frozenset({"INVALID_EVIDENCE", "EVIDENCE_MISSING_OR_INVALID", "UNMAPPED_CAUSE"})
 SAMPLE_CODES = frozenset(
@@ -25,10 +23,20 @@ SAMPLE_CODES = frozenset(
         "ATTEMPT_LIMIT_EXCEEDED",
     }
 )
-CASH_CODES = frozenset({"RETURN_HARD_LINE", "CASH_BASELINE_NOT_EXCEEDED", "BELOW_OR_EQUAL_CASH"})
+CASH_CODES = frozenset({"CASH_BASELINE_NOT_EXCEEDED", "BELOW_OR_EQUAL_CASH"})
+RETURN_LINE = "RETURN_HARD_LINE"
 TARGET_CODES = frozenset({"RETURN_BELOW_PLACEHOLDER", "BELOW_TARGET"})
 RESEARCH_CODES = frozenset({"COST_SENSITIVE", "DATA_INVALID", "NO_NEW_EVIDENCE"})
-KNOWN_CODES = SAFETY_CODES | VETO_CODES | EVIDENCE_CODES | SAMPLE_CODES | CASH_CODES | TARGET_CODES | RESEARCH_CODES
+KNOWN_CODES = (
+    SAFETY_CODES
+    | VETO_CODES
+    | EVIDENCE_CODES
+    | SAMPLE_CODES
+    | CASH_CODES
+    | {RETURN_LINE}
+    | TARGET_CODES
+    | RESEARCH_CODES
+)
 
 CAUSES = (
     "SAFETY_OR_AUTH_BLOCK",
@@ -77,6 +85,7 @@ def _dedupe(values: list[str]) -> list[str]:
             seen.append(value)
     return seen
 
+
 _CAUSE_ACTIONS = {
     "SAFETY_OR_AUTH_BLOCK": SAFETY_ACTIONS,
     "VETO": VETO_ACTIONS,
@@ -91,6 +100,49 @@ _CAUSE_ACTIONS = {
     "DATA_INVALID": DATA_ACTIONS,
     "NO_NEW_EVIDENCE": NO_NEW_EVIDENCE_ACTIONS,
 }
+
+
+_HARD_BLOCK_CAUSES = frozenset(
+    {
+        "SAFETY_OR_AUTH_BLOCK",
+        "VETO",
+        "RISK_LIMIT",
+        "INVALID_EVIDENCE",
+        "UNMAPPED_CAUSE",
+        "DATA_INVALID",
+        "NO_NEW_EVIDENCE",
+    }
+)
+_HARD_BLOCK_ACTIONS = frozenset(
+    {
+        "STOP_NEW_SIDE_EFFECTS",
+        "NO_MODEL_RETRY",
+        "REJECT_CANDIDATE",
+        "PAUSE_DEPENDENT_RESEARCH",
+        "STOP_PROJECT_BY_POLICY",
+        "STOP",
+    }
+)
+
+
+def feedback_blocks_selection(semantics: dict) -> bool:
+    """Hard policy block, independent of any model's proposed action.
+
+    Sample insufficiency is not a hard safety veto; callers still need explicit
+    selection permission except for the separately scoped legacy routing fixture.
+    """
+    if not isinstance(semantics, dict):
+        return True
+    causes, actions = semantics.get("causes"), semantics.get("allowed_actions")
+    if (
+        not isinstance(causes, list)
+        or not isinstance(actions, list)
+        or any(not isinstance(item, str) for item in causes + actions)
+    ):
+        return True
+    return bool(
+        _HARD_BLOCK_CAUSES.intersection(causes) or _HARD_BLOCK_ACTIONS.intersection(actions)
+    )
 
 
 def _fraction(value: object) -> Fraction | None:
@@ -149,18 +201,35 @@ def normalize_feedback(
     if completed is None and isinstance(oos.get("rows"), list):
         completed = sum(1 for row in oos["rows"] if row.get("fill_units", 0) < 0)
 
-    # Contradictory legacy code vs measured value is rejected, not silently accepted.
+    # Native enhanced RETURN_HARD_LINE includes a positive return below its frozen
+    # target. Without the native evaluation's matching code it is not evidence of
+    # that threshold breach, and the historical contradiction check still applies.
+    enhanced = evidence.get("stock_evaluation")
+    native_return_line = (
+        isinstance(enhanced, dict)
+        and enhanced.get("threshold_status") == "PROVISIONAL"
+        and RETURN_LINE in legacy_codes(evidence)
+    )
+    contradiction = None
     if net is not None:
-        if any(code in CASH_CODES for code in raw) and net > cash:
-            raise ValueError("cash-baseline failure code contradicts measured return")
-        if "BELOW_TARGET" in raw and net <= cash:
-            raise ValueError("below-target code contradicts measured return")
-        if net > cash and "BELOW_TARGET" in raw and fills == 0:
-            raise ValueError("below-target code contradicts zero fills")
+        if net > cash and (
+            any(code in CASH_CODES for code in raw)
+            or (RETURN_LINE in raw and not native_return_line)
+        ):
+            contradiction = "cash-baseline failure code contradicts measured return"
+        elif "BELOW_TARGET" in raw and net <= cash:
+            contradiction = "below-target code contradicts measured return"
+        elif net > cash and ("BELOW_TARGET" in raw or RETURN_LINE in raw) and fills == 0:
+            contradiction = "below-target code contradicts zero fills"
+    if contradiction:
+        if not (SAFETY_CODES | VETO_CODES).intersection(raw):
+            raise ValueError(contradiction)
+        # Do not let bad research evidence suppress an independent safety veto.
+        evidence_state = "INVALID"
 
     unknown = [code for code in raw if code not in KNOWN_CODES]
     measured = net is not None and fills is not None and completed is not None
-    invalid = evidence_state == "INVALID" or not measured
+    invalid = evidence_state == "INVALID" or not measured or bool(EVIDENCE_CODES.intersection(raw))
 
     found: set[str] = set()
     for code in raw:
@@ -174,16 +243,24 @@ def normalize_feedback(
         found.add("INVALID_EVIDENCE")
     if unknown:
         found.add("UNMAPPED_CAUSE")
-    if measured and evidence_state != "INVALID":
-        # Each measured condition is checked once, independently, so a valid round trip
-        # below the cash baseline is not double-counted as NO_FILL or a sample problem.
+    if measured and evidence_state == "VALID":
+        # Real evaluator sample facts (including rolling/diagnostic failures) outrank
+        # a measured loss; incomplete evidence cannot substantiate falsification.
+        sample = enhanced.get("sample_sufficiency") if isinstance(enhanced, dict) else None
+        insufficient = bool(SAMPLE_CODES.intersection(raw)) or (
+            isinstance(sample, dict) and sample.get("status") == "INSUFFICIENT"
+        )
         if fills == 0:
             found.add("NO_FILL")
-        elif completed == 0:
+        elif completed == 0 or insufficient:
             found.add("INSUFFICIENT_SAMPLE")
         elif net <= cash:
             found.add("BELOW_OR_EQUAL_CASH")
-        if net > cash and raw and any(code in TARGET_CODES for code in raw):
+        if insufficient:
+            found.add("INSUFFICIENT_SAMPLE")
+        if net > cash and (
+            TARGET_CODES.intersection(raw) or (native_return_line and RETURN_LINE in raw)
+        ):
             found.add("BELOW_TARGET")
         for code in raw:
             if code in RESEARCH_CODES:
@@ -194,9 +271,23 @@ def normalize_feedback(
                         "NO_NEW_EVIDENCE": "NO_NEW_EVIDENCE",
                     }[code]
                 )
-    ordered = [cause for cause in CAUSES if cause in found] or ["UNMAPPED_CAUSE"]
+    ordered = [cause for cause in CAUSES if cause in found]
+    if not ordered and (raw or not measured or net <= cash):
+        ordered = ["UNMAPPED_CAUSE"]
 
     allowed_set = {action for cause in ordered for action in _CAUSE_ACTIONS[cause]}
+    if not ordered:
+        allowed_set.update(BELOW_TARGET_ACTIONS)  # Valid positive result with no failure.
+    if _HARD_BLOCK_CAUSES.intersection(ordered):
+        # Keep independently applicable safety/evidence actions, never research actions.
+        allowed_set = {
+            action
+            for cause in ordered
+            if cause in _HARD_BLOCK_CAUSES
+            for action in _CAUSE_ACTIONS[cause]
+        } | (allowed_set & set(INSUFFICIENT_ACTIONS))
+    elif "INSUFFICIENT_SAMPLE" in ordered:
+        allowed_set.discard("SELECT_NEW_OPPORTUNITY")
     allowed = [action for action in _ACTION_ORDER if action in allowed_set]
     allowed = _dedupe(allowed)
 
@@ -255,8 +346,13 @@ def bounded_feedback(feedback: dict, limit: int = 1600) -> dict:
         # Second stage: the semantics duplicate measured OOS facts already in feedback.oos;
         # keep only the decision fields (schema, causes, actions, codes, stop reason).
         for key in (
-            "net_return", "cash_baseline", "fill_count", "completed_trades",
-            "sufficiency", "terminal_status", "version",
+            "net_return",
+            "cash_baseline",
+            "fill_count",
+            "completed_trades",
+            "sufficiency",
+            "terminal_status",
+            "version",
         ):
             semantics.pop(key, None)
         encoded = json.dumps(payload, separators=(",", ":"))
@@ -287,8 +383,7 @@ def bound_context(context: dict, limit: int = 1600) -> dict:
     if len(encoded) > limit and isinstance(payload.get("opportunities"), dict):
         # Keep symbol and reason (the last two entries), drop redundant numeric deltas last.
         payload["opportunities"] = {
-            ref: [values[0], values[-1]]
-            for ref, values in payload["opportunities"].items()
+            ref: [values[0], values[-1]] for ref, values in payload["opportunities"].items()
         }
         encoded = json.dumps(payload, separators=(",", ":"))
     if len(encoded) > limit and isinstance(payload.get("opportunities"), dict):
@@ -305,14 +400,16 @@ def bound_context(context: dict, limit: int = 1600) -> dict:
 def _stop_reason(
     ordered: list[str], state: str, fills: int | None, completed: int | None, net_le_cash: bool
 ) -> str:
-    if state != "VALID" or "INVALID_EVIDENCE" in ordered:
-        return "INVALID_EVIDENCE"
     for cause in ("SAFETY_OR_AUTH_BLOCK", "VETO", "RISK_LIMIT"):
         if cause in ordered:
             return cause + "_STOP"
+    if state != "VALID" or "INVALID_EVIDENCE" in ordered:
+        return "INVALID_EVIDENCE"
+    if "UNMAPPED_CAUSE" in ordered:
+        return "UNMAPPED_CAUSE"
     if fills == 0:
         return "NO_FILL"
-    if completed == 0:
+    if completed == 0 or "INSUFFICIENT_SAMPLE" in ordered:
         return "INSUFFICIENT_SAMPLE"
     for cause in ("NO_NEW_EVIDENCE", "DATA_INVALID"):
         if cause in ordered:

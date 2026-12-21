@@ -21,7 +21,11 @@ from poc.backtest.lab_stock_backtest import (
     evaluate_backtest,
     validate_min_volume_lots,
 )
-from poc.backtest.lab_stock_evaluation import build_fold_plan, freeze_evaluation_policy
+from poc.backtest.lab_stock_evaluation import (
+    build_fold_plan,
+    freeze_evaluation_policy,
+    verify_fold_plan,
+)
 from poc.backtest.synthetic_close_accounting import validate_sell_surcharge
 from poc.data.research_windows import validate_research_windows
 from poc.data.synthetic_ohlcv import FrozenOHLCVStore
@@ -34,7 +38,12 @@ from poc.model_gateway.lab_roles import (
     MockFixture,
 )
 from poc.model_gateway.offline import GatewayError
-from poc.research.feedback_semantics import bound_context, legacy_codes, normalize_feedback
+from poc.research.feedback_semantics import (
+    bound_context,
+    feedback_blocks_selection,
+    legacy_codes,
+    normalize_feedback,
+)
 from poc.research.hypothesis_claim import SIGNAL_BY_METHOD, claim_from_draft
 from poc.research.lab_archive import summarize_attempts
 from poc.research.lab_spec import FEATURE_SEMANTICS, LAB_SPEC
@@ -403,6 +412,9 @@ class LabMission:
                 {"id": self._id},
             )
         # ponytail: interrupted SELECTING is not auto-replayed; R3 owns crash recovery.
+        feedback = self._parent._feedback() if self._parent else None
+        if feedback is not None and feedback_blocks_selection(feedback["failure_semantics"]):
+            return self._finish("NO_OP", "FEEDBACK_POLICY_BLOCKED", {"feedback": feedback})
         scan = scan_lab_stocks(
             self._root,
             self._symbols,
@@ -473,7 +485,6 @@ class LabMission:
         }
         evidence["candidates"] = features
         prefix = f"r{self._round}"
-        feedback = self._parent._feedback() if self._parent else None
         if feedback is not None:
             evidence["feedback"] = feedback
         try:
@@ -523,6 +534,12 @@ class LabMission:
             return self._finish("FAILED", "MODEL_REJECTED", evidence)
         if selection.decision["decision"] == "NO_OP":
             return self._finish("NO_OP", "MODEL_DECLINED", evidence)
+        if (
+            feedback is not None
+            and feedback["fixture_mode"] == "V33_ENHANCED"
+            and ("SELECT_NEW_OPPORTUNITY" not in feedback["failure_semantics"]["allowed_actions"])
+        ):
+            return self._finish("NO_OP", "FEEDBACK_POLICY_BLOCKED", evidence)
         chosen = str(selection.decision["ref"])
         item = candidates[chosen]
         prior = (
@@ -560,7 +577,11 @@ class LabMission:
             "opportunity": opportunity,
             "direction": "LONG",
             "logic": "method chosen by A02: trend continuation or mean reversion",
-            "holding": 1,
+            "holding": (
+                self._evaluation_policy["rolling_training"]["max_holding_sessions"]
+                if self._evaluation_policy is not None
+                else 1
+            ),
             "baseline": "FLAT_CASH",
             "falsifier": "net OOS return <= 0",
         }
@@ -845,7 +866,11 @@ class LabMission:
             "logic": "trend continuation: close change versus prior reference persists"
             if method == "MOMENTUM"
             else "mean reversion: close change versus prior reference reverts",
-            "holding": selection.get("horizon", 1) if selection.get("horizon") else 1,
+            "holding": (
+                self._evaluation_policy["rolling_training"]["max_holding_sessions"]
+                if self._evaluation_policy is not None
+                else 1
+            ),
             "method": method,
         }
         keys = dict(selection["keys"])
@@ -880,11 +905,14 @@ class LabMission:
             "allowed_features": list(STOCK_FEATURES),
             "max_trials": _LAB_TRIALS,
             **(
-                {"evaluation_policy": self._evaluation_policy}
+                {
+                    "evaluation_policy": self._evaluation_policy,
+                    "max_holding_sessions": claim["holding"],
+                }
                 if self._evaluation_policy is not None
                 else {}
             ),
-            "horizon": 1,
+            "horizon": 1,  # label horizon, separate from observed holding intervals
             "direction": claim["direction"],
             "max_position_units": 1,
             "signal": SIGNAL_BY_METHOD[method],
@@ -1331,7 +1359,11 @@ class LabMission:
             (attempt,) = archive["attempts"]
             if self._journal.load(state.task_id).result != attempt["evidence_digest"]:
                 raise ValueError("LAB feedback result mismatch")
-            SyntheticExperimentRegister(Path(self._database)).evidence(attempt["evidence_digest"])
+            ledger = json.loads(
+                SyntheticExperimentRegister(Path(self._database)).evidence(
+                    attempt["evidence_digest"]
+                )
+            )
         feedback = {
             "archive_digest": stored["digest"],
             "memory_ref": archive["memory_id"],
@@ -1360,6 +1392,20 @@ class LabMission:
             if evaluation is None
             else "INVALID"
         )
+        if state == "VALID" and self._evaluation_policy is not None:
+            # Historical enhanced archives remain readable, but their superseded sample
+            # contract cannot authorize new work. Never update or re-sign the archive.
+            try:
+                stock = evaluation["stock_evaluation"]
+                plan = verify_fold_plan(ledger["fold_plan"])
+                sample = stock["sample_sufficiency"]
+                if (
+                    stock["fold_plan"]["plan_digest"] != plan["plan_digest"]
+                    or not {"valid_rolling_folds", "oos_completed_trades"} <= sample.keys()
+                ):
+                    state = "INVALID"
+            except (KeyError, TypeError, ValueError, AttributeError):
+                state = "INVALID"
         try:
             feedback["failure_semantics"] = normalize_feedback(
                 evaluation,

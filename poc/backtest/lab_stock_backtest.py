@@ -10,6 +10,7 @@ from itertools import pairwise
 from poc.backtest.lab_stock_evaluation import (
     EVALUATION_VERSION,
     build_fold_plan,
+    hypothesis_outcome,
     rolling_folds,
     summarize_stock_evaluation,
 )
@@ -30,11 +31,10 @@ ENGINE = "lab-stock-next-close-v1"
 
 
 def _label_span(draft: dict, policy: dict) -> int:
-    """Real label/holding horizon in sessions; never hard-coded to 1.
+    """Registered label horizon in sessions; never derived from actual holding.
 
-    A signal decided from the declared lookback and executed at the next close carries a
-    label span of horizon + lag; it must fit inside the registered purge, otherwise the
-    plan is rejected and a longer purge is required.
+    The registered label horizon must fit within the purge. It is not a position
+    holding cap: actual execution holding intervals are measured separately.
     """
     horizon = draft.get("horizon", 1)
     if type(horizon) is not int or horizon < 1:
@@ -46,14 +46,23 @@ def _label_span(draft: dict, policy: dict) -> int:
         or any(type(v) is not int or v < 1 for v in lookback)
     ):
         raise ValueError("invalid registered signal lookback")
-    # One label interval per holding horizon (next-close execution is already inside the
-    # interval); builders with a longer label span call build_fold_plan directly, and its
-    # purge check rejects a span the registered purge cannot isolate.
+    # A label span longer than the frozen purge cannot be evaluated safely.
     if horizon > policy["rolling_training"].get("purge_sessions", 1):
         raise ValueError(
             "label span exceeds registered purge; longer dependency needs larger purge"
         )
     return horizon
+
+
+def build_registered_fold_plan(draft: dict, policy: dict) -> dict:
+    """Use one frozen dependency contract for execution, archive and independent review."""
+    max_holding = policy["rolling_training"]["max_holding_sessions"]
+    declared = draft.get("max_holding_sessions", max_holding)
+    if type(declared) is not int or declared != max_holding:
+        raise ValueError("registered holding span differs from frozen policy")
+    return build_fold_plan(
+        n_train=len(draft["train"]), policy=policy, label_span=_label_span(draft, policy)
+    )
 
 
 EXECUTION_PROFILE = "SYNTHETIC_UNADJUSTED_NEXT_CLOSE_ONE_UNIT"
@@ -287,16 +296,8 @@ def evaluate_backtest(
             trial("THRESHOLD_PLUS_ONE", 0, len(train_sessions), offset=1),
         ]
         if policy.get("version") == EVALUATION_VERSION:
-            # V2: one frozen FoldPlan is the single source of fit/purge/score boundaries.
-            # The label span is taken from the registered horizon and lookback; longer
-            # dependencies raise here rather than being silently re-cut.
-            label_span = _label_span(draft, policy)
-            fold_plan = build_fold_plan(
-                n_train=len(train_sessions),
-                policy=policy,
-                label_span=label_span,
-                **({"max_holding": draft["horizon"]} if type(draft.get("horizon")) is int else {}),
-            )
+            # V2: one registered FoldPlan controls the fit/purge/score boundaries.
+            fold_plan = build_registered_fold_plan(draft, policy)
             for fold in fold_plan["folds"]:
                 index = fold["index"]
                 fit_lo, fit_hi = fold["fit_span"]
@@ -374,8 +375,6 @@ def evaluate_backtest(
                 if policy is not None
                 else {}
             ),
-            "hypothesis_outcome": "SUPPORTED_ON_FIXTURE"
-            if Fraction(oos["net_return"]) > 0
-            else "FALSIFIED_ON_FIXTURE",
+            "hypothesis_outcome": hypothesis_outcome(oos, evaluation),
         }
     )

@@ -60,7 +60,7 @@ def test_statistical_and_risk_hard_lines_cannot_pass_flat_or_high_return():
         "fees": 0,
     }
     result = summarize_stock_evaluation(flat, flat, diagnostics, policy)
-    assert result["status"] == "FAIL"
+    assert result["status"] == "NOT_EVALUATED"
     assert result["dimensions"]["risk_adjusted_return"]["sharpe_per_period_zero_rf"] is None
     assert result["dimensions"]["robustness"]["bootstrap"]["status"] == "NOT_EVALUATED"
     assert result["dimensions"]["statistical_credibility"]["n_effective"] is None
@@ -76,7 +76,7 @@ def test_statistical_and_risk_hard_lines_cannot_pass_flat_or_high_return():
         "max_drawdown": "3/4",
     }
     failed = summarize_stock_evaluation(flat, high, diagnostics, policy)
-    assert failed["status"] == "FAIL" and "DRAWDOWN_HARD_LINE" in failed["failure_codes"]
+    assert failed["status"] == "NOT_EVALUATED" and "DRAWDOWN_HARD_LINE" in failed["failure_codes"]
     assert failed == summarize_stock_evaluation(flat, high, diagnostics, policy)
     with pytest.raises(ValueError, match="policy mismatch"):
         summarize_stock_evaluation(flat, high, diagnostics + diagnostics, policy)
@@ -170,7 +170,7 @@ def _fold_payload(
     *,
     selected=0,
     offset_code="offset",
-    fit_returns=("0", "1"),
+    fit_returns=("1", "0"),
     failure=False,
 ):
     """A rolling observation list shaped like the evaluator's, with an explicit status."""
@@ -213,8 +213,14 @@ def _summary(policy, window, rolling=None, fold_plan=None, diagnostics=None):
         {"kind": "DOUBLE_FEES", "status": "COMPLETED"},
         {"kind": "THRESHOLD_PLUS_ONE", "status": "COMPLETED"},
     ]
+    n_train = fold_plan["n_train"] if fold_plan else 12
+    validation = ((rolling or [{}])[0].get("validation") or {}).get("window")
+    score_rows = validation["rows"] if validation else []
+    ticks = [1000] * 7 + [row["price"] for row in score_rows]
+    ticks += [ticks[-1]] * max(0, n_train - len(ticks))
+    training = _window(ticks=tuple(ticks[:n_train]), start=-7)
     return summarize_stock_evaluation(
-        window, window, diagnostics, policy, rolling=rolling, fold_plan=fold_plan
+        training, window, diagnostics, policy, rolling=rolling, fold_plan=fold_plan
     )
 
 
@@ -235,9 +241,9 @@ def test_v33_t03_fold_plan_is_immutable_and_derived_from_dependencies():
     assert fold["score_span"] == [7, 12]
     assert fold["train_span"] == [0, 12]
     assert fold["warmup_span"] == [0, 0] and fold["embargo_span"] == [12, 12]
-    assert plan["signal"]["signal_lag"] == 1 and plan["effective_holding_span"] == 4
+    assert plan["signal"]["signal_lag"] == 1 and plan["effective_holding_span"] == 5
     assert plan["max_holding"] == 2 and plan["terminal_policy"] == "MARK_TO_MARKET_LAST_CLOSE"
-    assert plan["structural_hold_min_bars"] == 1 + 1 + 2  # L + E + H, structural only
+    assert plan["structural_hold_min_bars"] == 2 + 1 + 2  # L + E + H, structural only
     assert len(plan["plan_digest"]) == 64
     # Immutable: re-derivation is deterministic and a changed body breaks the digest.
     assert build_fold_plan(n_train=12, policy=policy)["plan_digest"] == plan["plan_digest"]
@@ -388,33 +394,15 @@ def test_v33_t03_f2_108_combinations_never_pass_v2_verification():
             assert summary["admission_decision"]["status"] == "DENIED"
             assert summary["status"] in ("FAIL", "NOT_EVALUATED")
             assert summary["rolling_folds"][0]["completed"] == 0
-            assert summary["rolling_folds"][0]["state"] in ("COMPLETED", "NO_FILL")
+            assert summary["rolling_folds"][0]["state"] == "INVALID_FIT_SELECTION"
     assert (total, zero, fee_only, round_trips) == (108, 72, 36, 0)
 
 
 def _v2_oos_from(window):
-    """Shape a 3-day F2 window into a 6-row OOS ledger for the pure verifier."""
-    rows = [dict(row) for row in window["rows"]]
-    while len(rows) < 6:
-        rows.append(
-            {
-                **rows[-1],
-                "time": rows[-1]["time"] + f"-{len(rows)}",
-                "fill_units": 0,
-                "fee": 0,
-                "equity": 10000,
-                "units": 0,
-                "next_target": 0,
-            }
-        )
-    return {
-        "sessions": len(rows),
-        "initial_cash": 10000,
-        "rows": rows,
-        "fees": window["fees"],
-        "net_return": window["net_return"],
-        "max_drawdown": window["max_drawdown"],
-    }
+    """Use actual independent OOS accounting, rather than inventing flat ledger rows."""
+    ticks = [row["price"] for row in window["rows"]]
+    ticks += [ticks[-1]] * (6 - len(ticks))
+    return _window(ticks=tuple(ticks), start=30)
 
 
 def test_v33_t03_open_delta_distinguishes_features_when_prior_open_differs():
@@ -453,9 +441,6 @@ def test_v33_t03_open_delta_distinguishes_features_when_prior_open_differs():
         "fills",
         "completed",
         "net",
-        "state",
-        "admission",
-        "admission_reasons",
     ),
     [
         (
@@ -466,9 +451,6 @@ def test_v33_t03_open_delta_distinguishes_features_when_prior_open_differs():
             2,
             1,
             "13/5000",
-            "COMPLETED",
-            "ADMITTED",
-            [],
         ),
         (
             "loss",
@@ -478,9 +460,6 @@ def test_v33_t03_open_delta_distinguishes_features_when_prior_open_differs():
             2,
             1,
             "-17/5000",
-            "COMPLETED",
-            "DENIED",
-            ["HARD_LINE_FAILED"],
         ),
         (
             "no_fill",
@@ -490,9 +469,6 @@ def test_v33_t03_open_delta_distinguishes_features_when_prior_open_differs():
             0,
             0,
             "0",
-            "NO_FILL",
-            "DENIED",
-            ["INSUFFICIENT_SAMPLE", "HARD_LINE_FAILED"],
         ),
         (
             "open_position",
@@ -502,9 +478,6 @@ def test_v33_t03_open_delta_distinguishes_features_when_prior_open_differs():
             1,
             0,
             "-7/10000",
-            "COMPLETED",
-            "DENIED",
-            ["INSUFFICIENT_SAMPLE", "HARD_LINE_FAILED"],
         ),
     ],
 )
@@ -516,9 +489,6 @@ def test_v33_t03_f3_hand_computed_cases(
     fills,
     completed,
     net,
-    state,
-    admission,
-    admission_reasons,
 ):
     window = _window("MOMENTUM", "CLOSE_DELTA", ticks=ticks)
     assert window["rows"][-1]["equity"] == final_equity
@@ -550,24 +520,20 @@ def test_v33_t03_f3_hand_computed_cases(
         fold_plan=plan,
     )
     score = summary["rolling_folds"][0]
-    assert score["state"] == state
+    assert score["state"] == "NO_SCORE"
+    assert score["reason"] == "SCORE_WINDOW_MISMATCH"
     assert score["fills"] == fills and score["completed"] == completed
     assert score["incomplete"] == (1 if label == "open_position" else 0)
-    expected_hold = {"profit": 1, "loss": 1, "no_fill": 0, "open_position": 1}[label]
+    expected_hold = {"profit": 1, "loss": 1, "no_fill": 0, "open_position": 0}[label]
     assert score["effective_holding"] == expected_hold
     assert score["score_span"] == [7, 12]
-    # Admission is separate from run status and sample sufficiency: a positive-but-unproven
-    # single-window ledger is admitted only when it clears the frozen thresholds with a
-    # graded fold; every loss/no-fill/open-position case is denied with its own reasons. None
-    # of these accounting fixtures is a validation pass claim (status stays LAB / audit).
+    # These short accounting fixtures cannot masquerade as full five-session score legs.
     assert summary["admission"] == "INELIGIBLE"
     assert summary["threshold_status"] == "PROVISIONAL"
-    assert summary["run_status"] == "COMPLETED"
-    assert summary["admission_decision"]["status"] == admission
-    assert summary["admission_decision"]["reasons"] == admission_reasons
-    assert summary["sample_sufficiency"]["status"] == (
-        "SUFFICIENT" if label in ("profit", "loss") else "INSUFFICIENT"
-    )
+    assert summary["run_status"] == "INVALID_OR_EMPTY"
+    assert summary["admission_decision"]["status"] == "DENIED"
+    assert "ROLLING_VALIDATION_INVALID" in summary["admission_decision"]["reasons"]
+    assert summary["sample_sufficiency"]["status"] == "INSUFFICIENT"
 
 
 # --------------------------------------------------------------------------------------
@@ -612,7 +578,7 @@ def test_v33_t03_blocked_trades_and_open_position_are_recorded_not_hidden():
     assert summary["run_status"] == "COMPLETED"
     assert summary["admission"] == "INELIGIBLE"
     assert summary["sample_sufficiency"]["status"] == "INSUFFICIENT"
-    assert "ZERO_COMPLETED_TRADES" in summary["sample_sufficiency"]["reasons"]
+    assert "NO_COMPLETE_ROLLING_SAMPLE" in summary["sample_sufficiency"]["reasons"]
 
     # Last-minute entry: a decision made at the final close of the window never fills inside
     # the window (no glue-on future day, no forced sell).
@@ -754,44 +720,232 @@ def test_v33_t03_sub_trial_budget_and_sample_and_review_decisions():
     assert "ROLLING_VALIDATION_FAILED" in failed["failure_codes"]
     assert failed["run_status"] == "INVALID_OR_EMPTY"
     assert failed["admission_decision"]["status"] == "DENIED"
-    # Sample sufficiency and admission are separate fields: this positive fixture is a
-    # COMPLETED run that clears every declared hard line on the ledger rows alone, so the
-    # decision is ADMITTED for this accounting example (it is not an OOS validation pass and
-    # never upgrades the provisional thresholds); the same rows with a failed fold below are
-    # INVALID_OR_EMPTY and denied.
-    ok = _summary(
-        policy,
-        _v2_oos_from(window),
-        rolling=[_fold_payload(window, selected=0)],
-        fold_plan=plan,
-    )
-    assert ok["run_status"] == "COMPLETED"
-    assert "sample_sufficiency" in ok and "admission_decision" in ok
-    assert ok["sample_sufficiency"]["status"] == "SUFFICIENT"
-    assert ok["admission"] == "INELIGIBLE" and ok["threshold_status"] == "PROVISIONAL"
-    assert ok["admission_decision"] == {"status": "ADMITTED", "reasons": []}
-    # With a hard-line failure (a negative ledger) admission flips to DENIED while the run
-    # still reports COMPLETED and the sample stays SUFFICIENT: the three fields differ.
-    losing = _window("MOMENTUM", "CLOSE_DELTA", ticks=(1000, 1020, 1010, 990))
-    denied = _summary(
-        policy,
-        _v2_oos_from(losing),
-        rolling=[_fold_payload(window, selected=0)],
-        fold_plan=plan,
-    )
-    assert denied["run_status"] == "COMPLETED"
-    assert denied["sample_sufficiency"]["status"] == "SUFFICIENT"
-    assert denied["admission_decision"]["status"] == "DENIED"
-    assert denied["admission_decision"]["reasons"] == ["HARD_LINE_FAILED"]
+    # A short accounting leg cannot substitute for a full score window.
+    short = _summary(policy, _v2_oos_from(window), rolling=[_fold_payload(window)], fold_plan=plan)
+    assert short["run_status"] == "INVALID_OR_EMPTY"
+    assert short["sample_sufficiency"]["status"] == "INSUFFICIENT"
+    assert short["admission_decision"]["status"] == "DENIED"
     # Fit candidate must select by net return among COMPLETED candidates only: a failed
     # candidate is not silently treated as an eligible fit.
     rolling = _fold_payload(window, selected=0)
     rolling["fit"][1]["status"] = "FAILED"
     one_ok = _summary(policy, _v2_oos_from(window), rolling=[rolling], fold_plan=plan)
-    assert one_ok["rolling_folds"][0]["state"] == "COMPLETED"  # validation exists and ran
+    assert one_ok["rolling_folds"][0]["state"] == "INVALID_FIT_SELECTION"
     # but a fold whose fit list has no COMPLETED candidate with selection is invalid
     rolling2 = _fold_payload(window, selected=0)
     rolling2["selected_offset"] = None
     rolling2["validation"] = None
     both_failed = _summary(policy, _v2_oos_from(window), rolling=[rolling2], fold_plan=plan)
     assert both_failed["rolling_folds"][0]["state"] == "INVALID_FIT_SELECTION"
+
+
+def _review_backtest(tmp_path, train_ticks, oos_ticks):
+    from poc.backtest.lab_stock_backtest import ENGINE, evaluate_backtest
+    from poc.data.synthetic_ohlcv import FrozenOHLCVStore
+
+    store = FrozenOHLCVStore(tmp_path / "review.db")
+    train = _snapshots(train_ticks)
+    oos = _snapshots(oos_ticks, start=len(train_ticks) + 1)
+    draft = {
+        "symbol": _SYMBOL,
+        "method": "MOMENTUM",
+        "lookback": [2, 2],
+        "horizon": 1,
+        "max_holding_sessions": 2,
+        "allowed_features": ["CLOSE_DELTA"],
+        "max_trials": 1,
+        "direction": "LONG_OR_FLAT",
+        "max_position_units": 1,
+        "strategy_config": {"threshold_ticks": 1, "initial_cash": 10000, "max_drawdown_pct": 20},
+        "cost": {"fee_ticks_per_unit_change": 7},
+        "train": [store.save(item) for item in train],
+        "evaluation_policy": _v2_policy(),
+    }
+    spec = {"operator": "MOMENTUM", "window": 2, "feature": "CLOSE_DELTA"}
+    forged = compile_strategy(LabStrategyInput("PROTO", "REF", "", draft), spec)
+    strategy = {
+        "protocol_id": "PROTO",
+        "parameters_ref": "REF",
+        "code_digest": forged.code_digest,
+        "strategy_id": "STRATEGY",
+        "version": 1,
+        "spec": spec,
+    }
+    params = {
+        "draft": draft,
+        "oos": [store.save(item) for item in oos],
+        "engine": ENGINE,
+        "max_oos_evaluations": 1,
+        "train_cutoff": train[-1].bar.event_time.isoformat(),
+        "oos_cutoff": oos[-1].bar.event_time.isoformat(),
+    }
+    return json.loads(
+        evaluate_backtest(
+            forged.code,
+            params,
+            strategy,
+            store=store,
+            train_sessions=tuple(item.bar.event_time for item in train),
+            oos_sessions=tuple(item.bar.event_time for item in oos),
+        )
+    )
+
+
+@pytest.mark.parametrize("oos_ticks", [(1000,) * 6, (1000, 1000, 1000, 1000, 1020, 1010)])
+def test_review_independent_oos_trade_sample(tmp_path, oos_ticks):
+    ledger = _review_backtest(tmp_path, (1000,) * 7 + (1000, 1020, 1010, 990, 990), oos_ticks)
+    evaluation = ledger["stock_evaluation"]
+    assert evaluation["rolling_folds"][0]["completed"] == 1
+    assert evaluation["dimensions"]["trade_quality"]["completed_trades"] == 0
+    assert evaluation["sample_sufficiency"]["status"] == "INSUFFICIENT"
+    assert ledger["hypothesis_outcome"] == "NOT_EVALUATED"
+
+
+def test_review_rolling_no_fill_cannot_borrow_oos_round_trip(tmp_path):
+    ledger = _review_backtest(tmp_path, (1000,) * 12, (1000, 1020, 1010, 1050, 1040, 1100))
+    evaluation = ledger["stock_evaluation"]
+    assert evaluation["rolling_folds"][0]["completed"] == 0
+    assert evaluation["dimensions"]["trade_quality"]["completed_trades"] == 2
+    assert evaluation["sample_sufficiency"]["status"] == "INSUFFICIENT"
+    assert ledger["hypothesis_outcome"] == "NOT_EVALUATED"
+
+
+def test_review_actual_holding_and_structural_bound(tmp_path):
+    ledger = _review_backtest(tmp_path, (1000,) * 7 + (1000, 1020, 1030, 1040, 1050), (1000,) * 6)
+    plan = ledger["fold_plan"]
+    assert plan["max_holding"] == 2
+    assert plan["structural_hold_min_bars"] == 2 + 1 + 2
+    assert ledger["stock_evaluation"]["rolling_folds"][0]["effective_holding"] == 2
+    assert ledger["stock_evaluation"]["sample_sufficiency"]["status"] == "INSUFFICIENT"
+
+
+def test_review_overlapping_score_spans_rejected():
+    policy = _v2_policy()
+    policy["rolling_training"]["step_sessions"] = 4
+    with pytest.raises(ValueError, match="overlap|step"):
+        build_fold_plan(n_train=24, policy=policy)
+
+
+@pytest.mark.parametrize(
+    ("oos_ticks", "outcome", "admission"),
+    [
+        ((1000, 1020, 1010, 1050, 1040, 1100), "SUPPORTED_ON_FIXTURE", "ADMITTED"),
+        ((1000, 1020, 1010, 990, 990, 990), "FALSIFIED_ON_FIXTURE", "DENIED"),
+    ],
+)
+def test_review_complete_independent_samples(tmp_path, oos_ticks, outcome, admission):
+    ledger = _review_backtest(tmp_path, (1000,) * 7 + (1000, 1020, 1010, 990, 990), oos_ticks)
+    evaluation = ledger["stock_evaluation"]
+    assert evaluation["sample_sufficiency"]["status"] == "SUFFICIENT"
+    assert evaluation["sample_sufficiency"]["valid_rolling_folds"] == 1
+    assert ledger["hypothesis_outcome"] == outcome
+    assert evaluation["admission_decision"]["status"] == admission
+
+
+def test_review_actual_holding_over_bound_and_incomplete_oos(tmp_path):
+    ledger = _review_backtest(
+        tmp_path,
+        (1000,) * 7 + (1000, 1020, 1010, 990, 990),
+        (1000, 1020, 1030, 1040, 1050, 1060),
+    )
+    evaluation = ledger["stock_evaluation"]
+    assert evaluation["effective_holding"]["oos_observed"] == 3
+    assert ledger["oos"]["rows"][-1]["units"] == 1  # no fabricated terminal exit
+    assert "HOLDING_SPAN_EXCEEDED" in evaluation["sample_sufficiency"]["reasons"]
+    assert "INCOMPLETE_OOS_POSITION" in evaluation["sample_sufficiency"]["reasons"]
+    assert ledger["hypothesis_outcome"] == "NOT_EVALUATED"
+
+
+def test_review_old_plan_and_conflicting_declared_holding_rejected():
+    from hashlib import sha256
+
+    from poc.backtest.lab_stock_backtest import build_registered_fold_plan
+
+    policy = _v2_policy()
+    draft = {
+        "train": ["synthetic"] * 12,
+        "horizon": 1,
+        "lookback": [2, 2],
+        "max_holding_sessions": 1,
+    }
+    with pytest.raises(ValueError, match="holding span"):
+        build_registered_fold_plan(draft, policy)
+    draft["max_holding_sessions"] = 2
+    plan = build_registered_fold_plan(draft, policy)
+    old_plan = {
+        **plan,
+        "max_holding": 1,
+        "effective_holding_span": 3,
+        "structural_hold_min_bars": 3,
+    }
+    body = {k: v for k, v in old_plan.items() if k != "plan_digest"}
+    old_plan["plan_digest"] = sha256(
+        json.dumps(body, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    with pytest.raises(ValueError, match="complete hold"):
+        verify_fold_plan(old_plan)
+
+
+def test_review_incomplete_diagnostic_or_repeated_oos_not_evaluated(tmp_path):
+    ledger = _review_backtest(
+        tmp_path,
+        (1000,) * 7 + (1000, 1020, 1010, 990, 990),
+        (1000, 1020, 1010, 1050, 1040, 1100),
+    )
+    diagnostics = ledger["diagnostics"]
+    diagnostics[0]["status"] = "FAILED"
+    summary = summarize_stock_evaluation(
+        ledger["training"],
+        ledger["oos"],
+        diagnostics,
+        _v2_policy(),
+        rolling=ledger["rolling_training"],
+        fold_plan=ledger["fold_plan"],
+    )
+    assert summary["sample_sufficiency"]["status"] == "INSUFFICIENT"
+    assert summary["status"] == "NOT_EVALUATED"
+    diagnostics[0]["status"] = "COMPLETED"
+    ledger["oos"]["rows"][1]["time"] = ledger["oos"]["rows"][0]["time"]
+    summary = summarize_stock_evaluation(
+        ledger["training"],
+        ledger["oos"],
+        diagnostics,
+        _v2_policy(),
+        rolling=ledger["rolling_training"],
+        fold_plan=ledger["fold_plan"],
+    )
+    assert "OOS_NOT_INDEPENDENT" in summary["sample_sufficiency"]["reasons"]
+    assert summary["status"] == "NOT_EVALUATED"
+
+
+def test_review_oos_closed_trade_cannot_hide_later_open_position(tmp_path):
+    ledger = _review_backtest(
+        tmp_path,
+        (1000,) * 7 + (1000, 1020, 1010, 990, 990),
+        (1000, 1020, 1010, 1050, 1060, 1060),
+    )
+    assert ledger["oos"]["rows"][-1]["units"] == 1
+    assert ledger["stock_evaluation"]["dimensions"]["trade_quality"]["completed_trades"] == 1
+    assert ledger["stock_evaluation"]["sample_sufficiency"]["status"] == "INSUFFICIENT"
+    assert ledger["hypothesis_outcome"] == "NOT_EVALUATED"
+
+
+def test_review_minimum_trade_count_cannot_pool_folds_with_oos(tmp_path):
+    ledger = _review_backtest(
+        tmp_path,
+        (1000,) * 7 + (1000, 1020, 1010, 990, 990),
+        (1000, 1020, 1010, 1050, 1040, 1100),
+    )
+    policy = _v2_policy()
+    policy["thresholds"]["min_completed_trades"] = 2
+    summary = summarize_stock_evaluation(
+        ledger["training"],
+        ledger["oos"],
+        ledger["diagnostics"],
+        policy,
+        rolling=ledger["rolling_training"],
+        fold_plan=ledger["fold_plan"],
+    )
+    assert summary["sample_sufficiency"]["oos_completed_trades"] == 2
+    assert summary["sample_sufficiency"]["valid_rolling_folds"] == 0
+    assert summary["sample_sufficiency"]["status"] == "INSUFFICIENT"
