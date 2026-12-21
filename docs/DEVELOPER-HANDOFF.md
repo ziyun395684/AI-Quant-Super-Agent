@@ -1,6 +1,10 @@
 # AI Quant Super Agent — 开发接管检查点
 
-## 最新接管检查点（2026-12-21 V3.3 T01 完成，优先于下方全部历史记录）
+## 最新接管检查点（2026-12-21 V3.3 T03 完成，优先于下方全部历史记录）
+
+**V3.3 T03（修复三日滚动验证退化）已 PASS。** `lab_stock_evaluation.py` 新增版本化 V2 评价（6 日拟合、1 日隔离、5 日独立验证、步长 5、2 日信号、次收盘成交）与不可变 `FoldPlan`（`build_fold_plan`/`verify_fold_plan`，`plan_digest` 绑定依赖推导）；`lab_stock_backtest.py`、`lab_archive.py`、`lab_stock_review.py` 同版计划生成/复核/审计，篡改计划被 REJECT。V2 评价把 `run_status`、`sample_sufficiency`、`admission_decision` 三项分开报告；旧 `LAB_STOCK_EVAL_V1` 逐字保留复现且标为仅会计样例。验证：F2 108 组合无 V2 通过、F3 四例命中手算值、交易受阻/未平仓/末根建仓、追加未来行情不改历史信号、零折与子试验预算（6 折×3=18 次）。定向 `-k v33_t03` 12 passed，回归 167 passed，Ruff 通过。证据 `artifacts/v33/T03/T03-20261221-1220/result.json`，详见 [进度](../DEVELOPMENT_PROGRESS.md) 顶部。本地独立 Commit（未推送）。下一项按计划 **T04**（统一假设、指纹与实际策略身份）；依赖 T01/T03/T04 的 T05 尚需 T04。
+
+## 历史接管检查点（2026-12-21 V3.3 T01 完成，已被上方 T03 更新取代）
 
 **V3.3 T01（统一失败语义，恢复第二轮选题）已 PASS。** 新增纯函数适配层 `poc/research/feedback_semantics.py::normalize_feedback`，把旧码与增强评价码统一为版本化 `FeedbackV2`（causes/allowed_actions/stop_reason 等，安全/否决优先，矛盾码拒绝）；`lab_mission._feedback` 只读派生语义、不改归档字节，取消 `evaluation_config` 的旧路径标 `LEGACY_FIXTURE`（仅作历史路由对照，不计 V3.3 有效两轮），增强路径标 `V33_ENHANCED`。`scripts/run_autonomous_research.py::_mock` 消费版本化语义：增强路径在 `RETURN_HARD_LINE → BELOW_OR_EQUAL_CASH` 且有合法下跌候选时第二轮真正 `SELECT`/`REVERSION` 并归档；无 `failure_semantics` 或 schema 不符保持 fail-closed NO_OP。模型有界上下文（≤1600 字节）经 `bounded_feedback`/`bound_context` 分级裁剪，完整摘要留在归档。验证：定向 `-k v33_t01` 11 passed，三套回归 92 passed，Ruff 通过；B11 保持 OPEN（T06 已登记 `validate_security_scan.py` 历史豁免范围过大的收敛要求）。CI 复核确认 T02 通过。证据 `artifacts/v33/T01/T01-20261221-1035/result.json`，详见 [进度](../DEVELOPMENT_PROGRESS.md) 顶部。未 commit/push。下一项按计划 **T03**（修复三日滚动验证退化）；依赖 T01 的 T05 还需 T03/T04。
 

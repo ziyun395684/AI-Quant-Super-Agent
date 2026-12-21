@@ -7,7 +7,12 @@ from decimal import Decimal
 from fractions import Fraction
 from itertools import pairwise
 
-from poc.backtest.lab_stock_evaluation import rolling_folds, summarize_stock_evaluation
+from poc.backtest.lab_stock_evaluation import (
+    EVALUATION_VERSION,
+    build_fold_plan,
+    rolling_folds,
+    summarize_stock_evaluation,
+)
 from poc.backtest.local_daily_close import close_ticks
 from poc.backtest.local_daily_constraints import classify_day
 from poc.backtest.synthetic_close_accounting import (
@@ -22,6 +27,35 @@ from poc.data.synthetic_pit import PointKey
 from poc.research.lab_strategy import LabStrategyInput, compile_strategy, encode, target_units
 
 ENGINE = "lab-stock-next-close-v1"
+
+
+def _label_span(draft: dict, policy: dict) -> int:
+    """Real label/holding horizon in sessions; never hard-coded to 1.
+
+    A signal decided from the declared lookback and executed at the next close carries a
+    label span of horizon + lag; it must fit inside the registered purge, otherwise the
+    plan is rejected and a longer purge is required.
+    """
+    horizon = draft.get("horizon", 1)
+    if type(horizon) is not int or horizon < 1:
+        raise ValueError("invalid registered horizon")
+    lookback = draft.get("lookback")
+    if (
+        not isinstance(lookback, list)
+        or len(lookback) != 2
+        or any(type(v) is not int or v < 1 for v in lookback)
+    ):
+        raise ValueError("invalid registered signal lookback")
+    # One label interval per holding horizon (next-close execution is already inside the
+    # interval); builders with a longer label span call build_fold_plan directly, and its
+    # purge check rejects a span the registered purge cannot isolate.
+    if horizon > policy["rolling_training"].get("purge_sessions", 1):
+        raise ValueError(
+            "label span exceeds registered purge; longer dependency needs larger purge"
+        )
+    return horizon
+
+
 EXECUTION_PROFILE = "SYNTHETIC_UNADJUSTED_NEXT_CLOSE_ONE_UNIT"
 
 
@@ -246,12 +280,43 @@ def evaluate_backtest(
 
         return record_run(kind, refs, compute) if record_run is not None else compute()
 
+    fold_plan = None
     if policy is not None:
         diagnostics = [
             trial("DOUBLE_FEES", 0, len(train_sessions), multiplier=2),
             trial("THRESHOLD_PLUS_ONE", 0, len(train_sessions), offset=1),
         ]
-        if "rolling_training" in policy:
+        if policy.get("version") == EVALUATION_VERSION:
+            # V2: one frozen FoldPlan is the single source of fit/purge/score boundaries.
+            # The label span is taken from the registered horizon and lookback; longer
+            # dependencies raise here rather than being silently re-cut.
+            label_span = _label_span(draft, policy)
+            fold_plan = build_fold_plan(
+                n_train=len(train_sessions),
+                policy=policy,
+                label_span=label_span,
+                **({"max_holding": draft["horizon"]} if type(draft.get("horizon")) is int else {}),
+            )
+            for fold in fold_plan["folds"]:
+                index = fold["index"]
+                fit_lo, fit_hi = fold["fit_span"]
+                score_lo, score_hi = fold["score_span"]
+                fits = [
+                    trial(f"WF{index}_FIT{offset}", fit_lo, fit_hi, offset) for offset in (0, 1)
+                ]
+                eligible = [
+                    (Fraction(item["window"]["net_return"]), -offset)
+                    for offset, item in enumerate(fits)
+                    if item["status"] == "COMPLETED"
+                ]
+                selected = -max(eligible)[1] if len(eligible) == 2 else None
+                checked = (
+                    trial(f"WF{index}_VALIDATE{selected}", score_lo, score_hi, selected)
+                    if selected is not None
+                    else None
+                )
+                rolling.append({"fit": fits, "selected_offset": selected, "validation": checked})
+        elif "rolling_training" in policy:
             for index, (start, validation, end) in enumerate(
                 rolling_folds(len(train_sessions), policy["rolling_training"])
             ):
@@ -278,6 +343,7 @@ def evaluate_backtest(
             diagnostics,
             policy,
             rolling=rolling if "rolling_training" in policy else None,
+            **({"fold_plan": fold_plan} if fold_plan is not None else {}),
         )
         if policy is not None
         else None
@@ -302,6 +368,7 @@ def evaluate_backtest(
                 {
                     "diagnostics": diagnostics,
                     "stock_evaluation": evaluation,
+                    **({"fold_plan": fold_plan} if fold_plan is not None else {}),
                     **({"rolling_training": rolling} if "rolling_training" in policy else {}),
                 }
                 if policy is not None

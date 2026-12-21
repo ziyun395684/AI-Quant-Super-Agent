@@ -5,7 +5,8 @@ from datetime import datetime
 from hashlib import sha256
 
 from poc.audit.synthetic_review import ReviewDecision, ReviewRecord, SyntheticReviewLedger
-from poc.backtest.lab_stock_backtest import evaluate_backtest
+from poc.backtest.lab_stock_backtest import _label_span, evaluate_backtest
+from poc.backtest.lab_stock_evaluation import build_fold_plan, verify_fold_plan
 from poc.data.synthetic_ohlcv import FrozenOHLCVStore
 from poc.research.lab_archive import summarize_attempts
 from poc.research.lab_strategy import encode, load_lab_strategy
@@ -108,6 +109,27 @@ def review_stock_archive(
                 for ref in refs
             )
 
+        policy = params["draft"].get("evaluation_policy") or {}
+        if policy.get("version") == "LAB_STOCK_EVAL_V2":
+            # Audit verifies the stored archive carries the same immutable FoldPlan that the
+            # evaluator and archive recomputation used; mismatch is a hard reject.
+            ledger = json.loads(register.evidence(task.result))
+            plan = ledger.get("fold_plan")
+            if not isinstance(plan, dict) or plan.get("schema") != "FOLD_PLAN_V2":
+                raise ValueError("fold plan missing in audited ledger")
+            verified = verify_fold_plan(plan)
+            expected_plan = build_fold_plan(
+                n_train=len(params["draft"]["train"]),
+                policy=policy,
+                label_span=_label_span(params["draft"], policy),
+                **(
+                    {"max_holding": params["draft"]["horizon"]}
+                    if type(params["draft"].get("horizon")) is int
+                    else {}
+                ),
+            )
+            if expected_plan["plan_digest"] != verified["plan_digest"]:
+                raise ValueError("fold plan digest mismatch")
         expected = evaluate_backtest(
             code,
             params,

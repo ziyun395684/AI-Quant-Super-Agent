@@ -82,7 +82,7 @@ if (Test-Path .\tools\aqs_v33\check_plan.py) { python .\tools\aqs_v33\check_plan
 |---|---|---|---|---|---|
 | T01 | DEV | - | PASS | T01-20261221-1035 | [统一失败语义，恢复第二轮选题](#v33-t01) |
 | T02 | DEV | - | PASS | T02-20261221 | [让干净环境收集并运行全套测试](#v33-t02) |
-| T03 | DEV | - | PENDING | - | [修复三日滚动验证退化](#v33-t03) |
+| T03 | DEV | - | PASS | T03-20261221-1220 | [修复三日滚动验证退化](#v33-t03) |
 | T04 | DEV | - | PENDING | - | [统一假设、指纹与实际策略身份](#v33-t04) |
 | T05 | DEV | T01 T03 T04 | PENDING | - | [把增强评价接进同一次双轮 Mission](#v33-t05) |
 | T06 | DEV | - | PENDING | - | [查清 B11 并守住测试证据边界](#v33-t06) |

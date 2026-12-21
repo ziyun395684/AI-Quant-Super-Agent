@@ -10,7 +10,13 @@ from poc.backtest.lab_stock_backtest import (
     execution_assessment,
     validate_min_volume_lots,
 )
-from poc.backtest.lab_stock_evaluation import rolling_folds, summarize_stock_evaluation
+from poc.backtest.lab_stock_evaluation import (
+    EVALUATION_VERSION,
+    build_fold_plan,
+    rolling_folds,
+    summarize_stock_evaluation,
+    verify_fold_plan,
+)
 from poc.backtest.synthetic_close_accounting import validate_sell_surcharge
 from poc.research.lab_strategy import encode
 from poc.research.provisional_evaluation_defaults import StrategyEvaluationThresholds
@@ -199,7 +205,56 @@ def summarize_attempts(
                         item["window"], refs, fee * mult, initial, min_volume, surcharge * mult
                     )
 
-            if "rolling_training" in policy:
+            if policy.get("version") == EVALUATION_VERSION:
+                # V2: every archive/audit recomputation uses the same frozen FoldPlan as the
+                # backtest; the ledger must carry the identical plan digest.
+                if not isinstance(ledger.get("fold_plan"), dict):
+                    raise ValueError("fold plan missing")
+                stored_plan = verify_fold_plan(ledger["fold_plan"])
+                rebuilt = build_fold_plan(
+                    n_train=len(draft["train"]),
+                    policy=policy,
+                    label_span=stored_plan["label_span"],
+                    **(
+                        {"max_holding": draft["horizon"]}
+                        if type(draft.get("horizon")) is int
+                        else {}
+                    ),
+                )
+                if rebuilt["plan_digest"] != stored_plan["plan_digest"]:
+                    raise ValueError("fold plan digest mismatch")
+                fold_plan = stored_plan
+                if len(ledger.get("rolling_training", [])) != fold_plan["fold_count"]:
+                    raise ValueError("rolling fold count mismatch")
+                for item, kind in zip(
+                    ledger["diagnostics"], policy["training_diagnostics"], strict=True
+                ):
+                    verify_run(item, kind, draft["train"])
+                for fold, obs in zip(fold_plan["folds"], ledger["rolling_training"], strict=True):
+                    index = fold["index"]
+                    fit_lo, fit_hi = fold["fit_span"]
+                    score_lo, score_hi = fold["score_span"]
+                    for offset, item in enumerate(obs["fit"]):
+                        verify_run(item, f"WF{index}_FIT{offset}", draft["train"][fit_lo:fit_hi])
+                    if len(obs["fit"]) != 2:
+                        raise ValueError("rolling candidate count mismatch")
+                    eligible = [
+                        (Fraction(item["window"]["net_return"]), -offset)
+                        for offset, item in enumerate(obs["fit"])
+                        if item["status"] == "COMPLETED"
+                    ]
+                    selected = -max(eligible)[1] if len(eligible) == 2 else None
+                    if obs["selected_offset"] != selected:
+                        raise ValueError("rolling training selection mismatch")
+                    if selected is not None:
+                        verify_run(
+                            obs["validation"],
+                            f"WF{index}_VALIDATE{selected}",
+                            draft["train"][score_lo:score_hi],
+                        )
+                    elif obs["validation"] is not None:
+                        raise ValueError("invalid failed fold")
+            elif "rolling_training" in policy:
                 folds = rolling_folds(len(draft["train"]), policy["rolling_training"])
                 if len(ledger["rolling_training"]) != len(folds):
                     raise ValueError("rolling fold count mismatch")
@@ -254,9 +309,11 @@ def summarize_attempts(
                 ledger["diagnostics"],
                 policy,
                 rolling=ledger["rolling_training"] if "rolling_training" in policy else None,
+                **({"fold_plan": ledger["fold_plan"]} if "fold_plan" in ledger else {}),
             )
             if ledger["stock_evaluation"] != enhanced:
                 raise ValueError("stock evaluation mismatch")
+
     except (KeyError, TypeError, ValueError):
         return attempts, count, None
     limits = StrategyEvaluationThresholds()
@@ -279,7 +336,9 @@ def summarize_attempts(
             "oos": {
                 **oos,
                 "terminal_status": (
-                    attempts[0]["status"] if attempts and len(attempts) == 1 and count == 1 else None
+                    attempts[0]["status"]
+                    if attempts and len(attempts) == 1 and count == 1
+                    else None
                 ),
                 "evidence_refs": [result_digest],
             },
@@ -302,8 +361,14 @@ def summarize_attempts(
                             .get("net_return")
                             if fold["validation"]
                             else None,
+                            **(
+                                {"fold_record": ledger["stock_evaluation"]["rolling_folds"][index]}
+                                if "rolling_folds" in ledger.get("stock_evaluation", {})
+                                and index < len(ledger["stock_evaluation"]["rolling_folds"])
+                                else {}
+                            ),
                         }
-                        for fold in ledger["rolling_training"]
+                        for index, fold in enumerate(ledger["rolling_training"])
                     ]
                 }
                 if policy is not None and "rolling_training" in policy

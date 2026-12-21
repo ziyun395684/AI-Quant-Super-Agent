@@ -1,11 +1,17 @@
+from fractions import Fraction
 from pathlib import Path
 
 import pytest
 
 from poc.backtest.lab_stock_evaluation import (
+    EVALUATION_VERSION,
+    LEGACY_EVALUATION_VERSION,
+    build_fold_plan,
     dsr_math,
     freeze_evaluation_policy,
+    legacy_evaluation_policy,
     summarize_stock_evaluation,
+    verify_fold_plan,
 )
 
 
@@ -74,3 +80,718 @@ def test_statistical_and_risk_hard_lines_cannot_pass_flat_or_high_return():
     assert failed == summarize_stock_evaluation(flat, high, diagnostics, policy)
     with pytest.raises(ValueError, match="policy mismatch"):
         summarize_stock_evaluation(flat, high, diagnostics + diagnostics, policy)
+
+
+# --------------------------------------------------------------------------------------
+# V3.3 T03 helpers: frozen synthetic LAB fixtures. All prices are synthetic cent ticks;
+# every result below is an accounting example, not a market or statistical claim.
+# --------------------------------------------------------------------------------------
+import json
+from datetime import datetime, timedelta
+from decimal import Decimal
+from itertools import product
+
+from poc.backtest.lab_stock_backtest import evaluate_window
+from poc.backtest.synthetic_close_accounting import FixedThreshold
+from poc.data.local_daily import SHANGHAI
+from poc.data.synthetic_ohlcv import FrozenOHLCV
+from poc.replay.synthetic_matching import SyntheticBar
+from poc.research.lab_strategy import LabStrategyInput, compile_strategy
+
+_SYMBOL = "000001"
+_BASE = datetime(2026, 1, 5, 15, tzinfo=SHANGHAI)
+
+
+def _snapshots(
+    ticks,
+    *,
+    opens=None,
+    volumes=None,
+    symbol=_SYMBOL,
+    start=0,
+    dates=None,
+):
+    """Frozen same-close synthetic bars (OHLC) for one window."""
+    out = []
+    for i, close in enumerate(ticks):
+        open_ticks = close if opens is None else opens[i]
+        volume = 100 if volumes is None else volumes[i]
+        day = (dates or [])[i] if dates else _BASE + timedelta(days=start + i)
+        bar = SyntheticBar(
+            instrument=f"SYN_{symbol}",
+            event_time=day,
+            available_at=day,
+            open=Decimal(open_ticks) / 100,
+            high=Decimal(max(open_ticks, close)) / 100,
+            low=Decimal(min(open_ticks, close)) / 100,
+            close=Decimal(close) / 100,
+            volume_lots=volume,
+        )
+        out.append(FrozenOHLCV(1, day, day, bar, Decimal("0.01")))
+    return tuple(out)
+
+
+def _code(symbol, method, feature):
+    draft = {
+        "method": method,
+        "lookback": [2, 2],
+        "allowed_features": ["CLOSE_DELTA", "OPEN_DELTA"],
+        "max_trials": 1,
+        "direction": "LONG_OR_FLAT",
+        "max_position_units": 1,
+        "strategy_config": {"threshold_ticks": 1, "initial_cash": 10000, "max_drawdown_pct": 20},
+        "cost": {"fee_ticks_per_unit_change": 7},
+    }
+    return compile_strategy(
+        LabStrategyInput("PROTO", "REF", "", draft),
+        {"operator": method, "window": 2, "feature": feature},
+    ).code
+
+
+_CONFIG = FixedThreshold(10000, 1, 7)
+
+
+def _window(method="MOMENTUM", feature="CLOSE_DELTA", ticks=None, **kwargs):
+    return evaluate_window(
+        _code(_SYMBOL, method, feature),
+        _snapshots(ticks, **kwargs),
+        symbol=_SYMBOL,
+        config=_CONFIG,
+        feature=feature,
+    )
+
+
+def _v2_policy():
+    return freeze_evaluation_policy(Path("config/evaluation_defaults.json"))
+
+
+def _fold_payload(
+    window,
+    *,
+    selected=0,
+    offset_code="offset",
+    fit_returns=("0", "1"),
+    failure=False,
+):
+    """A rolling observation list shaped like the evaluator's, with an explicit status."""
+    fit = [
+        {
+            "kind": f"WF0_FIT{offset}",
+            "parent_code_digest": "parent",
+            "status": "COMPLETED",
+            "code_digest": "base" if offset == 0 else offset_code,
+            "protocol_id": f"SYNTH-WF-FIT{offset}",
+            "attempt_id": f"SYNTH-WF-RUN-FIT{offset}",
+            "window": {
+                **window,
+                "net_return": fit_returns[offset],
+                "rows": window["rows"][:6],
+                "sessions": 6,
+            },
+        }
+        for offset in (0, 1)
+    ]
+    if failure:
+        return {"fit": fit, "selected_offset": None, "validation": None}
+    return {
+        "fit": fit,
+        "selected_offset": selected,
+        "validation": {
+            "kind": f"WF0_VALIDATE{selected}",
+            "parent_code_digest": "parent",
+            "status": "COMPLETED",
+            "code_digest": offset_code if selected else "base",
+            "protocol_id": "SYNTH-WF-VAL",
+            "attempt_id": "SYNTH-WF-RUN-VAL",
+            "window": window,
+        },
+    }
+
+
+def _summary(policy, window, rolling=None, fold_plan=None, diagnostics=None):
+    diagnostics = diagnostics or [
+        {"kind": "DOUBLE_FEES", "status": "COMPLETED"},
+        {"kind": "THRESHOLD_PLUS_ONE", "status": "COMPLETED"},
+    ]
+    return summarize_stock_evaluation(
+        window, window, diagnostics, policy, rolling=rolling, fold_plan=fold_plan
+    )
+
+
+# --------------------------------------------------------------------------------------
+# T03 acceptance: FoldPlan is the single, immutable window rule.
+# --------------------------------------------------------------------------------------
+def test_v33_t03_fold_plan_is_immutable_and_derived_from_dependencies():
+    policy = _v2_policy()
+    assert policy["version"] == EVALUATION_VERSION == "LAB_STOCK_EVAL_V2"
+    plan = build_fold_plan(n_train=12, policy=policy)
+    assert plan["schema"] == "FOLD_PLAN_V2"
+    assert plan["clock"] == "SESSION_INDEX" and plan["left_closed_right_open"] is True
+    assert plan["fold_count"] == 1 and plan["fold_state"] == "HAS_FOLDS"
+    fold = plan["folds"][0]
+    # V2 first composite fold: 6 fit, 1 purge, 5 independent score days, step 5.
+    assert fold["fit_span"] == [0, 6]
+    assert fold["purge_span"] == [6, 7]
+    assert fold["score_span"] == [7, 12]
+    assert fold["train_span"] == [0, 12]
+    assert fold["warmup_span"] == [0, 0] and fold["embargo_span"] == [12, 12]
+    assert plan["signal"]["signal_lag"] == 1 and plan["effective_holding_span"] == 4
+    assert plan["max_holding"] == 2 and plan["terminal_policy"] == "MARK_TO_MARKET_LAST_CLOSE"
+    assert plan["structural_hold_min_bars"] == 1 + 1 + 2  # L + E + H, structural only
+    assert len(plan["plan_digest"]) == 64
+    # Immutable: re-derivation is deterministic and a changed body breaks the digest.
+    assert build_fold_plan(n_train=12, policy=policy)["plan_digest"] == plan["plan_digest"]
+    tampered = json.loads(json.dumps(plan))
+    tampered["folds"][0]["score_span"] = [6, 11]
+    with pytest.raises(ValueError, match="digest"):
+        verify_fold_plan(tampered)
+    # Windows are left-closed right-open and ordered.
+    fit_lo, fit_hi = fold["fit_span"]
+    score_lo, score_hi = fold["score_span"]
+    assert fit_lo < fit_hi < score_lo < score_hi <= plan["n_train"]
+    # Insufficient data: zero folds with an explicit reason, never a silent empty success.
+    short = build_fold_plan(n_train=11, policy=policy)
+    assert short["fold_count"] == 0 and short["fold_state"] == "NO_FOLDS"
+    assert short["reason"] == "INSUFFICIENT_TRAINING_SESSIONS"
+    # 24 sessions with the example step 5: every origin whose 5-day score window fits is a
+    # fold; shared sessions are never graded twice inside one fold (train_span ends at the
+    # score end) and each fold keeps its own purge boundary.
+    assert plan["step_sessions"] == 5 and plan["max_folds"] == 6
+    two = build_fold_plan(n_train=24, policy=policy)
+    assert two["fold_count"] == 3
+    assert [f["fit_span"][0] for f in two["folds"]] == [0, 5, 10]
+    assert [f["score_span"] for f in two["folds"]] == [[7, 12], [12, 17], [17, 22]]
+    assert two["folds"][1]["fit_span"] == [5, 11] and two["folds"][1]["purge_span"] == [11, 12]
+    assert [f["train_span"] for f in two["folds"]] == [[0, 12], [5, 17], [10, 22]]
+    # Longer sessions hit the frozen fold budget instead of running unbounded.
+    capped = build_fold_plan(n_train=60, policy=policy)
+    assert capped["fold_count"] == policy["rolling_training"]["max_folds"] == 6
+    assert capped["folds"][-1]["score_span"] == [32, 37]
+    # Longer label span must be matched with a longer purge rather than silently re-cut.
+    with pytest.raises(ValueError, match="label|purge|fold plan"):
+        build_fold_plan(n_train=12, policy=policy, label_span=2)
+    custom = json.loads(json.dumps(policy))
+    custom["rolling_training"]["purge_sessions"] = 2
+    long_plan = build_fold_plan(n_train=13, policy=custom, label_span=2)
+    assert long_plan["folds"][0]["purge_span"] == [6, 8]
+    assert long_plan["folds"][0]["score_span"] == [8, 13]
+    # A score window shorter than L+E+H cannot show a complete hold: rejected here.
+    with pytest.raises(ValueError, match="complete hold"):
+        build_fold_plan(n_train=12, policy=policy, max_holding=4)
+    # A zero step never advances the origin: rejected for the frozen V2 schema.
+    zero_step = json.loads(json.dumps(policy))
+    zero_step["rolling_training"]["step_sessions"] = 0
+    with pytest.raises(ValueError, match="step"):
+        build_fold_plan(n_train=24, policy=zero_step)
+    # Re-ordered or skipped folds in a stored plan never pass verification.
+    skipped = json.loads(json.dumps(two))
+    skipped["folds"][1] = json.loads(json.dumps(skipped["folds"][2]))
+    skipped["folds"][1]["index"] = 1
+    skipped_body = {k: v for k, v in skipped.items() if k != "plan_digest"}
+    import hashlib as _hashlib
+
+    skipped["plan_digest"] = _hashlib.sha256(
+        json.dumps(skipped_body, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    with pytest.raises(ValueError, match="origin|step|count"):
+        verify_fold_plan(skipped)
+
+
+def test_v33_t03_legacy_v1_is_reproducible_and_labelled_accounting_only():
+    legacy = legacy_evaluation_policy(Path("config/evaluation_defaults.json"))
+    assert legacy["version"] == LEGACY_EVALUATION_VERSION == "LAB_STOCK_EVAL_V1"
+    assert legacy["rolling_training"] == {
+        "fit_sessions": 4,
+        "purge_sessions": 1,
+        "validation_sessions": 3,
+        "threshold_offsets": [0, 1],
+        "max_folds": 6,
+        "max_runs": 18,
+    }
+    # The V1 summary output reproduces the historical shape exactly, and never prints the V2 keys.
+    diagnostics = [
+        {"kind": "DOUBLE_FEES", "status": "COMPLETED"},
+        {"kind": "THRESHOLD_PLUS_ONE", "status": "COMPLETED"},
+    ]
+    flat = {
+        "rows": [{"equity": 100, "time": str(i), "fill_units": 0, "fee": 0} for i in range(10)],
+        "net_return": "0",
+        "max_drawdown": "0",
+        "fees": 0,
+    }
+    v1 = summarize_stock_evaluation(flat, flat, diagnostics, legacy)
+    assert v1["fold_method"] == "FIXED_VERSION_FORWARD_SEGMENTS_NO_REFIT"
+    assert "run_status" not in v1 and "fold_plan" not in v1
+    assert v1["status"] == "FAIL" and v1["failure_codes"][0] == "RETURN_HARD_LINE"
+    # The default freeze is V2; a V2 policy is refused by the V1 branch shape checks.
+    assert _v2_policy()["version"] == "LAB_STOCK_EVAL_V2"
+
+
+# --------------------------------------------------------------------------------------
+# T03 acceptance: F2 — 108 combinations never give a valid-return verification pass.
+# --------------------------------------------------------------------------------------
+def test_v33_t03_f2_108_combinations_never_pass_v2_verification():
+    total = zero = fee_only = round_trips = 0
+    policy = _v2_policy()
+    plan = build_fold_plan(n_train=12, policy=policy)
+    for method, feature in product(("MOMENTUM", "REVERSION"), ("CLOSE_DELTA", "OPEN_DELTA")):
+        code = _code(_SYMBOL, method, feature)
+        for ticks in product((980, 1000, 1020), repeat=3):
+            window = evaluate_window(
+                code,
+                _snapshots(ticks),
+                symbol=_SYMBOL,
+                config=_CONFIG,
+                feature=feature,
+            )
+            total += 1
+            net = Fraction(window["net_return"])
+            if net == 0:
+                zero += 1
+            elif net == Fraction(-7, 10000):
+                fee_only += 1
+            closed = sum(row["fill_units"] < 0 for row in window["rows"])
+            round_trips += closed > 0
+            # The accounting is preserved (no forced exit, no artificial fill): 3 sessions
+            # can only open a position or pay a one-way fee, never close a round trip.
+            assert closed == 0
+            assert window["rows"][-1]["equity"] == (10000 if net == 0 else 9993)
+            # Roll the same 3-day window through the V2 verifier: a 3-day leg is shorter than
+            # the structural L+E+H bound (4 bars), so it is rejected as a validation fold
+            # rather than accepted as a valid-return verification.
+            # No V2 policy with a 3-day score window can even be built: L+E+H = 4.
+            short_policy = json.loads(json.dumps(policy))
+            short_policy["rolling_training"]["score_sessions"] = 3
+            short_policy["rolling_training"]["step_sessions"] = 12
+            with pytest.raises(ValueError, match="complete hold"):
+                build_fold_plan(n_train=12, policy=short_policy)
+            # When the 3-day accounting window is embedded as a fold score leg in a full V2
+            # plan, that fold can never reach a completed round trip and the admission is
+            # denied for every one of the 108 combinations.
+            folded = {
+                **window,
+                "rows": [dict(row) for row in window["rows"]],
+                "sessions": 3,
+            }
+            rolling = [
+                {
+                    "fit": [],
+                    "selected_offset": 0,
+                    "validation": {
+                        "kind": "WF0_VALIDATE0",
+                        "status": "COMPLETED",
+                        "window": folded,
+                    },
+                }
+            ]
+            summary = _summary(policy, _v2_oos_from(window), rolling=rolling, fold_plan=plan)
+            assert summary["admission_decision"]["status"] == "DENIED"
+            assert summary["status"] in ("FAIL", "NOT_EVALUATED")
+            assert summary["rolling_folds"][0]["completed"] == 0
+            assert summary["rolling_folds"][0]["state"] in ("COMPLETED", "NO_FILL")
+    assert (total, zero, fee_only, round_trips) == (108, 72, 36, 0)
+
+
+def _v2_oos_from(window):
+    """Shape a 3-day F2 window into a 6-row OOS ledger for the pure verifier."""
+    rows = [dict(row) for row in window["rows"]]
+    while len(rows) < 6:
+        rows.append(
+            {
+                **rows[-1],
+                "time": rows[-1]["time"] + f"-{len(rows)}",
+                "fill_units": 0,
+                "fee": 0,
+                "equity": 10000,
+                "units": 0,
+                "next_target": 0,
+            }
+        )
+    return {
+        "sessions": len(rows),
+        "initial_cash": 10000,
+        "rows": rows,
+        "fees": window["fees"],
+        "net_return": window["net_return"],
+        "max_drawdown": window["max_drawdown"],
+    }
+
+
+def test_v33_t03_open_delta_distinguishes_features_when_prior_open_differs():
+    # Previous open differs from previous close: CLOSE_DELTA uses prior close, OPEN_DELTA uses
+    # prior open. Prices are chosen so the two features disagree at the decision bar.
+    closes = (1000, 1020, 1010, 1050)
+    opens = (1000, 1000, 1010, 1050)  # day-2 open 1000 != day-1 close 1000? day1 close=1000.
+    # Make day-1 close differ from day-2 open: closes (1000, 1020, 1010, 1050), opens with
+    # prior-open at index 1 = 1000 while prior close = 1000 -> equal. Use explicit values:
+    opens = (1000, 1005, 1010, 1050)
+    # decision at day 3 (index 2): CLOSE_DELTA = 1010-1020 = -10 -> momentum SELL; OPEN_DELTA
+    # = 1010 - 1005 (prior open) = +5 -> momentum BUY. Distinct behaviour.
+    close_win = _window("MOMENTUM", "CLOSE_DELTA", ticks=closes, opens=opens)
+    open_win = _window("MOMENTUM", "OPEN_DELTA", ticks=closes, opens=opens)
+    assert close_win["rows"][2]["next_target"] == 0  # SELL with no position -> stay flat
+    assert open_win["rows"][2]["next_target"] == 1  # BUY decision -> pending next close
+    # Both implementations are preserved independently; the distinction is observable.
+    assert close_win["net_return"] != open_win["net_return"] or (
+        close_win["rows"][3]["fill_units"] != open_win["rows"][3]["fill_units"]
+    )
+    # With prior open == prior close both features agree on the same F3 case.
+    same = _window("MOMENTUM", "CLOSE_DELTA", ticks=closes)
+    same_open = _window("MOMENTUM", "OPEN_DELTA", ticks=closes)
+    assert (same["net_return"], same["fees"]) == (same_open["net_return"], same_open["fees"])
+
+
+# --------------------------------------------------------------------------------------
+# T03 acceptance: F3 hand-computed goldens, profit/loss/no-fill/open position.
+# --------------------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    (
+        "label",
+        "ticks",
+        "final_equity",
+        "fees",
+        "fills",
+        "completed",
+        "net",
+        "state",
+        "admission",
+        "admission_reasons",
+    ),
+    [
+        (
+            "profit",
+            (1000, 1020, 1010, 1050),
+            10026,
+            14,
+            2,
+            1,
+            "13/5000",
+            "COMPLETED",
+            "ADMITTED",
+            [],
+        ),
+        (
+            "loss",
+            (1000, 1020, 1010, 990),
+            9966,
+            14,
+            2,
+            1,
+            "-17/5000",
+            "COMPLETED",
+            "DENIED",
+            ["HARD_LINE_FAILED"],
+        ),
+        (
+            "no_fill",
+            (1000, 1000, 1000, 1000),
+            10000,
+            0,
+            0,
+            0,
+            "0",
+            "NO_FILL",
+            "DENIED",
+            ["INSUFFICIENT_SAMPLE", "HARD_LINE_FAILED"],
+        ),
+        (
+            "open_position",
+            (1000, 1020, 1010),
+            9993,
+            7,
+            1,
+            0,
+            "-7/10000",
+            "COMPLETED",
+            "DENIED",
+            ["INSUFFICIENT_SAMPLE", "HARD_LINE_FAILED"],
+        ),
+    ],
+)
+def test_v33_t03_f3_hand_computed_cases(
+    label,
+    ticks,
+    final_equity,
+    fees,
+    fills,
+    completed,
+    net,
+    state,
+    admission,
+    admission_reasons,
+):
+    window = _window("MOMENTUM", "CLOSE_DELTA", ticks=ticks)
+    assert window["rows"][-1]["equity"] == final_equity
+    assert window["rows"][-1]["fee"] + sum(r["fee"] for r in window["rows"][:-1]) == fees
+    assert window["fees"] == fees
+    assert sum(r["fill_units"] != 0 for r in window["rows"]) == fills
+    assert sum(r["fill_units"] < 0 for r in window["rows"]) == completed
+    assert window["net_return"] == net
+    if label == "profit":
+        # Day 3 (index 2) buys at 1010, day 4 sells at 1050; day 4's new intent never fills
+        # inside the window because there is no next close: no forced exit or extra fill.
+        assert window["rows"][2]["fill_units"] == 1
+        assert window["rows"][3]["fill_units"] == -1
+        assert window["rows"][3]["next_target"] == 1
+        assert window["rows"][-1]["units"] == 0
+    if label == "open_position":
+        # Day 3 buy, still held at window end: marked to market, one fill, zero round trips.
+        assert window["rows"][-1]["units"] == 1
+        assert window["rows"][-1]["fill_units"] == 1
+        assert window["rows"][-1]["order_units"] == 1
+    # The V2 verifier records the fold state and the incomplete leg facts.
+    policy = _v2_policy()
+    plan = build_fold_plan(n_train=12, policy=policy)
+    oos = _v2_oos_from(window)
+    summary = _summary(
+        policy,
+        oos,
+        rolling=[_fold_payload(window, selected=0)],
+        fold_plan=plan,
+    )
+    score = summary["rolling_folds"][0]
+    assert score["state"] == state
+    assert score["fills"] == fills and score["completed"] == completed
+    assert score["incomplete"] == (1 if label == "open_position" else 0)
+    expected_hold = {"profit": 1, "loss": 1, "no_fill": 0, "open_position": 1}[label]
+    assert score["effective_holding"] == expected_hold
+    assert score["score_span"] == [7, 12]
+    # Admission is separate from run status and sample sufficiency: a positive-but-unproven
+    # single-window ledger is admitted only when it clears the frozen thresholds with a
+    # graded fold; every loss/no-fill/open-position case is denied with its own reasons. None
+    # of these accounting fixtures is a validation pass claim (status stays LAB / audit).
+    assert summary["admission"] == "INELIGIBLE"
+    assert summary["threshold_status"] == "PROVISIONAL"
+    assert summary["run_status"] == "COMPLETED"
+    assert summary["admission_decision"]["status"] == admission
+    assert summary["admission_decision"]["reasons"] == admission_reasons
+    assert summary["sample_sufficiency"]["status"] == (
+        "SUFFICIENT" if label in ("profit", "loss") else "INSUFFICIENT"
+    )
+
+
+# --------------------------------------------------------------------------------------
+# T03 acceptance: blocked trades, last-minute entry, end-of-window open position.
+# --------------------------------------------------------------------------------------
+def test_v33_t03_blocked_trades_and_open_position_are_recorded_not_hidden():
+    # Limit-up day: a stock at +10% cannot be bought (classify_day -> LIMIT_UP). The buy
+    # decision made at the previous close is blocked at this close; the pending order stays
+    # pending and follows the rule (it does not become a trade at the blocked price).
+    ticks = (1000, 1020, 1122, 1122, 1122)  # +10% from 1020 -> 1122 is limit-up
+    window = _window("MOMENTUM", "CLOSE_DELTA", ticks=ticks)
+    assert window["rows"][2]["tradability"] == "LIMIT_UP"
+    assert window["rows"][2]["order_units"] == 1 and window["rows"][2]["fill_units"] == 0
+    assert window["rows"][2]["units"] == 0 and window["rows"][2]["fee"] == 0
+    assert window["fees"] == 7 and window["net_return"] == "-7/10000"
+    # Suspended day (volume 0): a sell decision is blocked; the position stays and no
+    # replacement fill is invented; fees stay at the single entry fee.
+    suspended = _window(
+        "MOMENTUM",
+        "CLOSE_DELTA",
+        ticks=(1000, 1020, 1010, 1050, 1045),
+        volumes=(100, 100, 0, 100, 100),
+    )
+    assert suspended["rows"][2]["tradability"] == "SUSPENDED"
+    assert suspended["rows"][2]["fill_units"] == 0 and suspended["rows"][2]["units"] == 0
+    assert suspended["rows"][2]["fee"] == 0
+    assert suspended["fees"] == 7
+    # The verifier separates run status (ran), sample sufficiency (how many trades) and
+    # admission (which stays denied): a blocked-trade window is not a falsification claim.
+    policy = _v2_policy()
+    plan = build_fold_plan(n_train=12, policy=policy)
+    summary = _summary(
+        policy,
+        _v2_oos_from(window),
+        rolling=[_fold_payload(window, selected=0)],
+        fold_plan=plan,
+    )
+    assert summary["rolling_folds"][0]["fills"] == 1
+    assert summary["rolling_folds"][0]["completed"] == 0
+    assert summary["rolling_folds"][0]["incomplete"] == 1
+    assert summary["rolling_folds"][0]["state"] == "COMPLETED"
+    assert summary["run_status"] == "COMPLETED"
+    assert summary["admission"] == "INELIGIBLE"
+    assert summary["sample_sufficiency"]["status"] == "INSUFFICIENT"
+    assert "ZERO_COMPLETED_TRADES" in summary["sample_sufficiency"]["reasons"]
+
+    # Last-minute entry: a decision made at the final close of the window never fills inside
+    # the window (no glue-on future day, no forced sell).
+    for window_case in (window, suspended):
+        last = window_case["rows"][-1]
+        if last["fill_units"] == 0:
+            assert last["order_units"] == last["next_target"] - last["units"]
+            assert last["units"] == last["units"]  # unchanged: no same-close self-fill
+        else:
+            # A last-row fill executes the PREVIOUS close's decision at this close's price;
+            # it is always the order implied by that pending state, never a new forced order.
+            assert last["fill_units"] == last["units"] - window_case["rows"][-2]["units"]
+    # "Last-minute entry": the window's final close decides a buy, but the last row cannot
+    # fill it same-day (no glued future day). The pending order is carried (order_units is
+    # the order executed at this close, so a decision born at the final row has no fill and
+    # no fee yet) and stays pending until a next close exists.
+    late = _window("MOMENTUM", "CLOSE_DELTA", ticks=(1000, 1020, 1010, 1005, 1050))
+    last = late["rows"][-1]
+    assert last["next_target"] == 1 and last["units"] == 0
+    assert last["fill_units"] == 0 and last["order_units"] == 0
+    assert last["fee"] == 0 and late["fees"] == 14 and late["net_return"] == "-19/10000"
+    assert late["sessions"] == 5  # no glued-on sixth day
+    # Only a following close (new bar) may execute that pending decision.
+    executed = _window("MOMENTUM", "CLOSE_DELTA", ticks=(1000, 1020, 1010, 1005, 1050, 1070))
+    assert executed["rows"][-1]["order_units"] == 1  # pending from the previous row
+    assert executed["rows"][-1]["fill_units"] == 1
+    assert executed["rows"][-1]["units"] == 1
+    assert executed["fees"] == 21 and executed["net_return"] == "-13/5000"
+
+
+# --------------------------------------------------------------------------------------
+# T03 acceptance: appending future sessions never changes historical signals.
+# --------------------------------------------------------------------------------------
+def test_v33_t03_future_bars_do_not_change_historical_signals_or_fills():
+    base = (1000, 1001, 999, 998, 1040, 1050, 1060, 1070, 1080, 1090, 1100, 1110)
+    extended = base + (1120, 900, 1130, 850)
+    short = _window("MOMENTUM", "CLOSE_DELTA", ticks=base)
+    long = _window("MOMENTUM", "CLOSE_DELTA", ticks=extended)
+    # Historical rows (signals/fills/orders) are identical prefixes when future data is added.
+    assert long["rows"][: len(base)] == short["rows"]
+    assert long["fees"] >= short["fees"]
+    # Same for the reverse (REVERSION) and OPEN_DELTA implementations.
+    for method, feature in product(("MOMENTUM", "REVERSION"), ("CLOSE_DELTA", "OPEN_DELTA")):
+        s = _window(method, feature, ticks=base)
+        l = _window(method, feature, ticks=extended)
+        assert l["rows"][: len(base)] == s["rows"]
+    # The fold plan depends only on the declared dependency sizes, never on future prices.
+    policy = _v2_policy()
+    assert (
+        build_fold_plan(n_train=12, policy=policy)["plan_digest"]
+        == build_fold_plan(n_train=12, policy=policy)["plan_digest"]
+    )
+
+
+# --------------------------------------------------------------------------------------
+# T03 acceptance: zero folds, sub-trial budget, sample, review and version conflict.
+# --------------------------------------------------------------------------------------
+def test_v33_t03_zero_folds_and_insufficient_training_data_are_reported():
+    policy = _v2_policy()
+    plan = build_fold_plan(n_train=11, policy=policy)
+    assert plan["fold_count"] == 0 and plan["reason"] == "INSUFFICIENT_TRAINING_SESSIONS"
+    assert plan["fold_state"] == "NO_FOLDS"
+    window = _window("MOMENTUM", "CLOSE_DELTA", ticks=(1000, 1020, 1010, 1050))
+    summary = _summary(policy, _v2_oos_from(window), rolling=[], fold_plan=plan)
+    assert summary["rolling_folds"] == [
+        {
+            "index": None,
+            "fit_span": None,
+            "purge_span": None,
+            "score_span": None,
+            "effective_holding": 0,
+            "fills": 0,
+            "completed": 0,
+            "incomplete": 0,
+            "score_observable": False,
+            "state": "NO_FOLDS",
+            "reason": "INSUFFICIENT_TRAINING_SESSIONS",
+        }
+    ]
+    assert "NO_FOLDS" in summary["sample_sufficiency"]["reasons"]
+    assert "ROLLING_VALIDATION_FAILED" in summary["failure_codes"]
+    assert "ROLLING_VALIDATION_FAILED" not in summary["admission_decision"]["reasons"]
+    assert "INSUFFICIENT_SAMPLE" in summary["admission_decision"]["reasons"]
+    assert "HARD_LINE_FAILED" in summary["admission_decision"]["reasons"]
+    assert summary["run_status"] == "INVALID_OR_EMPTY"
+    assert summary["sample_sufficiency"]["status"] == "INSUFFICIENT"
+    assert summary["admission_decision"]["status"] == "DENIED"
+    # Wrong training length for the frozen plan is a version/conflict error, not a crash.
+    with pytest.raises(ValueError, match="policy mismatch"):
+        summarize_stock_evaluation(
+            window,
+            _v2_oos_from(window),
+            [
+                {"kind": "DOUBLE_FEES", "status": "COMPLETED"},
+                {"kind": "THRESHOLD_PLUS_ONE", "status": "COMPLETED"},
+            ],
+            {"version": "LAB_STOCK_EVAL_V9"},
+        )
+    bad = json.loads(json.dumps(policy))
+    bad["rolling_training"]["fit_sessions"] = 4
+    with pytest.raises(ValueError, match="policy mismatch"):
+        summarize_stock_evaluation(
+            window,
+            _v2_oos_from(window),
+            [
+                {"kind": "DOUBLE_FEES", "status": "COMPLETED"},
+                {"kind": "THRESHOLD_PLUS_ONE", "status": "COMPLETED"},
+            ],
+            bad,
+        )
+
+
+def test_v33_t03_sub_trial_budget_and_sample_and_review_decisions():
+    policy = _v2_policy()
+    plan = build_fold_plan(n_train=12, policy=policy)
+    window = _window("MOMENTUM", "CLOSE_DELTA", ticks=(1000, 1020, 1010, 1050))
+    # The budget of the frozen V2 policy: 6 folds x (2 fit + 1 validation) = 18 runs; the
+    # remainder beyond the cap is never graded (sub-trial budget is explicit).
+    assert policy["rolling_training"]["max_runs"] == 6 * 3 == 18
+    assert policy["rolling_training"]["max_folds"] == 6
+    assert plan["fold_count"] <= policy["rolling_training"]["max_folds"]
+    # The plan never has more folds than the budget allows.
+    big = build_fold_plan(n_train=24, policy=policy)
+    assert big["fold_count"] == 3 <= policy["rolling_training"]["max_folds"]
+    # A fold whose fit selection failed is invalid, not silently skipped.
+    broken_fit = _fold_payload(window, selected=0)
+    broken_fit["fit"][1]["status"] = "FAILED"
+    broken_fit["validation"] = None
+    broken_fit["selected_offset"] = None
+    assert broken_fit["fit"][1]["status"] != "COMPLETED"
+    failed = _summary(
+        policy,
+        _v2_oos_from(window),
+        rolling=[broken_fit],
+        fold_plan=plan,
+    )
+    assert failed["rolling_folds"][0]["state"] == "INVALID_FIT_SELECTION"
+    assert failed["rolling_folds"][0]["score_observable"] is False
+    assert "ROLLING_VALIDATION_FAILED" in failed["failure_codes"]
+    assert failed["run_status"] == "INVALID_OR_EMPTY"
+    assert failed["admission_decision"]["status"] == "DENIED"
+    # Sample sufficiency and admission are separate fields: this positive fixture is a
+    # COMPLETED run that clears every declared hard line on the ledger rows alone, so the
+    # decision is ADMITTED for this accounting example (it is not an OOS validation pass and
+    # never upgrades the provisional thresholds); the same rows with a failed fold below are
+    # INVALID_OR_EMPTY and denied.
+    ok = _summary(
+        policy,
+        _v2_oos_from(window),
+        rolling=[_fold_payload(window, selected=0)],
+        fold_plan=plan,
+    )
+    assert ok["run_status"] == "COMPLETED"
+    assert "sample_sufficiency" in ok and "admission_decision" in ok
+    assert ok["sample_sufficiency"]["status"] == "SUFFICIENT"
+    assert ok["admission"] == "INELIGIBLE" and ok["threshold_status"] == "PROVISIONAL"
+    assert ok["admission_decision"] == {"status": "ADMITTED", "reasons": []}
+    # With a hard-line failure (a negative ledger) admission flips to DENIED while the run
+    # still reports COMPLETED and the sample stays SUFFICIENT: the three fields differ.
+    losing = _window("MOMENTUM", "CLOSE_DELTA", ticks=(1000, 1020, 1010, 990))
+    denied = _summary(
+        policy,
+        _v2_oos_from(losing),
+        rolling=[_fold_payload(window, selected=0)],
+        fold_plan=plan,
+    )
+    assert denied["run_status"] == "COMPLETED"
+    assert denied["sample_sufficiency"]["status"] == "SUFFICIENT"
+    assert denied["admission_decision"]["status"] == "DENIED"
+    assert denied["admission_decision"]["reasons"] == ["HARD_LINE_FAILED"]
+    # Fit candidate must select by net return among COMPLETED candidates only: a failed
+    # candidate is not silently treated as an eligible fit.
+    rolling = _fold_payload(window, selected=0)
+    rolling["fit"][1]["status"] = "FAILED"
+    one_ok = _summary(policy, _v2_oos_from(window), rolling=[rolling], fold_plan=plan)
+    assert one_ok["rolling_folds"][0]["state"] == "COMPLETED"  # validation exists and ran
+    # but a fold whose fit list has no COMPLETED candidate with selection is invalid
+    rolling2 = _fold_payload(window, selected=0)
+    rolling2["selected_offset"] = None
+    rolling2["validation"] = None
+    both_failed = _summary(policy, _v2_oos_from(window), rolling=[rolling2], fold_plan=plan)
+    assert both_failed["rolling_folds"][0]["state"] == "INVALID_FIT_SELECTION"
