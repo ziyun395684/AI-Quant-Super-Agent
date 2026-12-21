@@ -432,6 +432,8 @@ class LabMission:
             evaluation_sessions * _LAB_TRIALS * (_LAB_FEE_TICKS + self._sell_surcharge_ticks)
         )
         evidence = {"excluded": scan.excluded}
+        if feedback is not None:
+            evidence["feedback"] = feedback
         if not scan.candidates:
             return self._finish("NO_OP", "NO_CANDIDATES", evidence)
         if max_fee_ticks >= _LAB_CASH_TICKS:
@@ -485,8 +487,6 @@ class LabMission:
         }
         evidence["candidates"] = features
         prefix = f"r{self._round}"
-        if feedback is not None:
-            evidence["feedback"] = feedback
         try:
             scout = self._gateway.invoke(
                 LabModelRequest(

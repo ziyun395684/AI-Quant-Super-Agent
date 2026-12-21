@@ -1619,7 +1619,16 @@ def _f1_runner(lab, env, name, mock):
 
 
 @pytest.mark.parametrize(
-    "review_case", ["baseline", "stop_changed", "stop_missing", "corrupt", "dual"]
+    "review_case",
+    [
+        "baseline",
+        "stop_changed",
+        "stop_missing",
+        "corrupt",
+        "dual",
+        "zero_volume",
+        "missing_quotes",
+    ],
 )
 def test_v33_t07_cli_provisioned_host(lab, tmp_path, monkeypatch, capsys, review_case):
     from scripts import run_autonomous_research as cli
@@ -1641,6 +1650,14 @@ def test_v33_t07_cli_provisioned_host(lab, tmp_path, monkeypatch, capsys, review
         monkeypatch.setattr(cli, "_mock", decline_second)
     journal, control, _, _ = lab
     env = _f1_setup(lab, tmp_path)
+    if review_case in {"zero_volume", "missing_quotes"}:
+        second = env["root"] / "data" / "000002.csv"
+        rows = second.read_text(encoding="utf-8").splitlines()
+        if review_case == "zero_volume":
+            rows = [rows[0], *(row.rsplit(",", 1)[0] + ",0" for row in rows[1:])]
+        else:
+            rows = [rows[0], *rows[2:]]
+        second.write_text("\n".join(rows) + "\n", encoding="utf-8")
     control.set_operation_mode(
         "AUTONOMOUS", actor="test", reason="local fixture", human_confirmed=True
     )
@@ -1663,7 +1680,9 @@ def test_v33_t07_cli_provisioned_host(lab, tmp_path, monkeypatch, capsys, review
     spec = tmp_path / "mission.json"
     body = json.loads(Path("config/examples/v33_lab.json").read_text(encoding="utf-8"))
     body["limits"].update(
-        rounds=2 if review_case == "dual" else 1, candidate_count=2, strategy_trials_per_round=1
+        rounds=2 if review_case in {"dual", "zero_volume", "missing_quotes"} else 1,
+        candidate_count=2,
+        strategy_trials_per_round=1,
     )
     spec.write_text(json.dumps(body), encoding="utf-8")
     before = {
@@ -1714,9 +1733,14 @@ def test_v33_t07_cli_provisioned_host(lab, tmp_path, monkeypatch, capsys, review
             assert not damaged["round_refs"]
         assert len(journal.list_tasks()) == count
         return
-    if review_case == "dual":
+    if review_case in {"dual", "zero_volume", "missing_quotes"}:
+        assert result["state"] == "NO_OP"
         assert len(result["archives"]) == 2
-        assert result["archives"][1]["archive"]["terminal_status"] == "NO_OP"
+        first, second = result["archives"]
+        assert second["archive"]["terminal_status"] == "NO_OP"
+        assert second["archive"]["previous_archive_digest"] == first["digest"]
+        if review_case != "dual":
+            assert "NO_CANDIDATES" in second["archive"]["failure_codes"]
         assert main(["run", "--spec", str(spec), "--mock"]) == 0
         repeated = json.loads(capsys.readouterr().out)
         assert repeated["archives"] == result["archives"] and repeated["usage"] == result["usage"]

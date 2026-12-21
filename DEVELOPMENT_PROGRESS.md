@@ -1,3 +1,7 @@
+## 2026-12-21 — T07 第二轮无候选边界复核（3ed97ed，PASS）
+
+- 将前轮 feedback 写入提前至扫描证据初始化后、所有提前返回前，历史归档不变。真实 V2 CLI 第二轮零成交量、缺失行情两项红测均误 BLOCKED/ARCHIVE_EVIDENCE_MISMATCH；修复后 NO_CANDIDATES/NO_OP、双档案前摘要关联正确、重复任务/调用/归档不增加，实际损坏仍拒绝。受影响回归 113 passed /83.78s /exit 0，Ruff 通过。[证据](artifacts/v33/REVIEW-3ed97ed/T07/result.json)。先独立提交 T07；用户已授权随后执行 T08，暂不推送。
+
 ## 2026-12-21 — T07 专项复核（a7f2e88，DEV PASS）
 
 - 独立停止只依赖授权与唯一可信 journal/control 域，不要求研究配置或归档可读；CLI 缺评价文件也能停止，拒绝未知/歧义域和未授权主体。status/archive/run 统一校验归档摘要、身份及前轮链，损坏明确 BLOCKED；NO_OP/CANCELLED 双轮实测均完成第二轮归档，重复运行无新增调用/任务/归档，额度耗尽缺档明确阻断。
