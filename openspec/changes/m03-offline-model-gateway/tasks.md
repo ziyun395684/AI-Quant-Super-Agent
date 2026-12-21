@@ -5,6 +5,8 @@
 
 ## 2. 未完成验收（截止 M17-V）
 
+- [x] 2.5 V3.3 T09 DEV：五角色 `ResearchRole.v1`，显式 MOCK / 受控 TEST_TRANSPORT，授权摘要、严格结构、单次独立计量修复、工件校验及零外发。39 定向、71 路由回归、188 其它受影响回归通过；[证据](../../../artifacts/v33/T09/T09-20261221/result.json)。T12 真实传输/持久保护工件仍 NOT_RUN。
+
 - [x] 2.4 V3.3 T08 DEV：同库原子价格/授权/预留/单次发送许可/收据结算；UNKNOWN 保留及重启不重发，默认旧角色/连接/群聊真实出口关闭。15 定向、87 预算相关、182 旧出口回归通过；[证据](../../../artifacts/v33/T08/T08-20261221/result.json)，[出口与恢复](../../../docs/T08-MODEL-EGRESS.md)。仅可信计数传输；真实适配器 T09、真实授权及 MySQL/实机验收保持未完成。
 
 - [x] 2.1a POC-09 阶段一：无网络固定子进程 Mock 的成功计量、发出前取消、超时和发出后取消通过。见 `artifacts/m03-process-fixture/affected.xml` 及 `docs/poc-reports/M03-PROCESS-FIXTURE-REPORT.md`。

@@ -197,7 +197,8 @@ class RoleModelRouter:
     def _now(self) -> str:
         return self._clock().astimezone(UTC).isoformat()
 
-    def _resolve(self, agent_id: str | AgentId) -> tuple[RoleModelConfig, str | None]:
+    def preflight_metadata(self, agent_id: str | AgentId) -> RoleModelConfig:
+        """Validate configured role availability without resolving a credential or egress."""
         try:
             config = self.configs.get_role(agent_id)
         except ModelConfigRejected as exc:
@@ -206,6 +207,10 @@ class RoleModelRouter:
             raise RoleCallRejected(f"角色 {config.agent_id} 的模型尚未配置")
         if not config.enabled:
             raise RoleCallRejected(f"角色 {config.agent_id} 的模型已停用")
+        return config
+
+    def _resolve(self, agent_id: str | AgentId) -> tuple[RoleModelConfig, str | None]:
+        config = self.preflight_metadata(agent_id)
         if self._transport is None or self._transport is _http_post_json:
             raise RoleCallRejected(_EGRESS_CLOSED)
         preset = PROVIDER_PRESETS[config.provider]

@@ -1,6 +1,10 @@
 # AI Quant Super Agent — 开发接管检查点
 
-## 最新接管检查点（2026-12-21 V3.3 T08 完成，优先于下方历史记录）
+## 最新接管检查点（2026-12-21 W01 A 树 T09 局部完成）
+
+手工 W01 接管，BASE `ebe66212b506ba4ba68a3e7eee10e11f09ae9c84`，原 develop 保留 T01–T08。A/T09 DEV PASS，39 定向、71 路由、188 其它受影响回归，Ruff/OpenSpec 通过。[T09 收据](../artifacts/v33/T09/T09-20261221/result.json)。五角色统一版本化契约，经 CallGate 的 TEST_TRANSPORT 与 LAB MOCK 明确分离；严格授权引用、配置摘要、单次安全修复计量、工件摘要，零外发；真实模型/硬超时/持久保护工件 T12 NOT_RUN。A 冻结，仅等待 B T10/T11 和 C 精确 I SHA 复核，不启动 T12/T13、不推送。本树的局部 PASS 不是 develop 的集成状态。协调目录 `D:\AQS_V33_Parallel\run\notes`。
+
+## 历史接管检查点（2026-12-21 V3.3 T08 完成，优先于下方历史记录）
 
 T07 无候选提前返回边界独立提交 `1e8d3e0`，113 回归通过。T08 DEV PASS：同一文件 SQLite 权威库原子预留及单次发送意图、UNKNOWN 保留风险不重发、独立收据结算；默认旧模型真实出口均关闭。15 定向、87 预算/控制、182 角色/群聊回归通过（87 含定向），Ruff 与 OpenSpec strict 通过。[T08 收据](../artifacts/v33/T08/T08-20261221/result.json)，[迁移及恢复说明](T08-MODEL-EGRESS.md)。未调用真实模型、未验证 MySQL/正式身份/实机硬故障；下一项 T09（真实适配器与 Mock 分离、零外发联调），等待用户指令与复核，不推送、不合并。
 

@@ -443,3 +443,274 @@ def test_messages_digest_is_deterministic_and_sensitive():
     )
     with pytest.raises(RoleCallRejected):
         messages_digest("bad")
+
+
+@pytest.fixture
+def v33_t09_host(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from datetime import timedelta
+
+    from sqlalchemy import create_engine
+
+    from poc.budget.ledger import BudgetLedger
+    from poc.model_gateway.call_gate import CallGate, CallPolicy, CallRequest, PriceQuote
+    from poc.model_gateway.research_roles import (
+        ControlledResearchRoles,
+        FixtureRoleTransport,
+        ResearchRoleRequest,
+        config_binding,
+    )
+    from poc.scheduler.agent_roster import AgentId
+    from poc.security.approval import BoundApprovalLedger
+    from poc.security.authz import ServerAuthorizer
+    from poc.security.control import SafetyControl
+
+    service = _service(tmp_path)
+    engine = create_engine(f"sqlite+pysqlite:///{tmp_path / 'gate.db'}")
+    services = ("executor", "scheduler")
+    control = SafetyControl(engine, services=services, local_fixture=True)
+    control.initialize()
+    approvals = BoundApprovalLedger(
+        engine,
+        ServerAuthorizer(lambda _: None),
+        verify_execution_start=lambda *_: True,
+        verify_execution_result=lambda *_: True,
+    )
+    approvals.initialize()
+    budget = BudgetLedger(engine)
+    budget.initialize()
+    scopes = {"project": "project-a", "task": "task-a"}
+    for name in services:
+        control.acknowledge_stopped(service_id=name, fencing_token=control.snapshot().fencing_token)
+    fence = control.recover(actor="alice", reason="fixture", human_confirmed=True).fencing_token
+    control.set_operation_mode("AUTONOMOUS", actor="alice", reason="fixture", human_confirmed=True)
+    now = datetime.now(UTC)
+    scopes.update(global_monthly=now.strftime("%Y-%m"), global_daily=now.date().isoformat())
+    for tier, key in scopes.items():
+        budget.configure(tier, key, 100)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("actual HTTP or secret read attempted")
+
+    monkeypatch.setattr("urllib.request.build_opener", forbidden)
+    monkeypatch.setattr("socket.socket.connect", forbidden)
+    monkeypatch.setattr(LocalModelSecretStore, "get", forbidden)
+
+    def create(role, replies, *, configured=True):
+        if configured:
+            _configure(service, role)
+        request = ResearchRoleRequest("m1", 1, "task-a", "call-a", AgentId(role), (_T09_REF,))
+        sent, permits = [], {}
+
+        def fixture(req, payload):
+            sent.append((req, payload))
+            reply = replies.pop(0)
+            if isinstance(reply, Exception):
+                raise reply
+            return reply, 4, 2
+
+        transport = FixtureRoleTransport(fixture)
+
+        def policy(conn, req):
+            return CallPolicy(
+                permits[req.attempt].authorization_digest,
+                PriceQuote("v1", 0, 0, 0),
+                True,
+                "l1",
+                2,
+                10000,
+            )
+
+        gate = CallGate(control, approvals, budget, policy=policy, transport=transport)
+        gate.initialize()
+        adapter = ControlledResearchRoles(service, gate, request)
+
+        def permit(attempt, digest):
+            endpoint, version = config_binding(service.get_role(role))
+            req = CallRequest(
+                "m1",
+                "1",
+                "task-a",
+                role,
+                attempt,
+                "commander",
+                endpoint,
+                "model-a",
+                "research-role",
+                digest,
+                tuple(sorted(scopes.items())),
+                version,
+                "v1",
+                fence,
+                "l1",
+                now + timedelta(minutes=10),
+                None,
+                4000,
+                256,
+            )
+            permits[attempt] = req
+            return req
+
+        return adapter, request, permit, sent, transport, gate, replace
+
+    return create
+
+
+_T09_REF = sha256(b"authorized test reference").hexdigest()
+_T09_VALID = [
+    ("A00", b'{"decision":"SELECT","ref":"ref-1"}'),
+    ("A01", b'{"ref":"ref-1"}'),
+    ("A02", b'{"ref":"ref-1","method":"MOMENTUM"}'),
+    ("A04", b'{"operator":"MOMENTUM","window":2}'),
+    ("A09", b'{"ref":"ref-1","disposition":"KEEP"}'),
+]
+
+
+@pytest.mark.parametrize("role,valid", _T09_VALID)
+@pytest.mark.parametrize(
+    "case", ["valid", "extra", "unauthorized", "bad_json", "timeout", "unavailable"]
+)
+def test_v33_t09_five_roles(v33_t09_host, role, valid, case):
+    from poc.model_gateway.research_roles import ResearchRoleRejected
+
+    valid = valid.replace(b"ref-1", _T09_REF.encode())
+    raw = valid
+    if case == "extra":
+        raw = valid[:-1] + b',"qualified":true}'
+    elif case == "unauthorized":
+        raw = (
+            valid.replace(_T09_REF.encode(), b"not-approved")
+            if role != "A04"
+            else valid[:-1] + b',"ref":"not-approved"}'
+        )
+    elif case == "bad_json":
+        raw = valid[:-1] + b",}"
+    elif case == "timeout":
+        raw = TimeoutError("secret must not appear")
+    adapter, request, permit, sent, _, gate, _ = v33_t09_host(
+        role, [raw, valid], configured=case != "unavailable"
+    )
+    if case in ("valid", "bad_json"):
+        result = adapter.invoke(request, permit=permit)
+        assert result.model_source == "TEST_TRANSPORT"
+        assert result.decision == json.loads(valid)
+        assert result.response_digest == sha256(valid).hexdigest()
+        assert result.usage.input_tokens == 4 and result.usage.output_tokens == 2
+        assert result.artifact_ref and result.prompt_digest and result.schema
+        assert len(sent) == (2 if case == "bad_json" else 1)
+        assert adapter.invoke(request, permit=permit) == result
+        assert len(sent) == (2 if case == "bad_json" else 1)
+    else:
+        with pytest.raises((ResearchRoleRejected, RoleCallRejected)) as error:
+            adapter.invoke(request, permit=permit)
+        assert "secret must not appear" not in str(error.value)
+        assert len(sent) == (0 if case == "unavailable" else 1)
+    assert all(
+        SECRET_A.encode() not in payload and b"not-approved" not in payload for _, payload in sent
+    )
+    with gate.engine.connect() as conn:
+        metadata = conn.exec_driver_sql(
+            "SELECT request_metadata, state FROM aqs_model_call_intent"
+        ).all()
+    assert len(metadata) == len(sent)
+    assert SECRET_A not in str(metadata) and "secret must not appear" not in str(metadata)
+    if case == "bad_json":
+        assert len({req.intent_key for req, _ in sent}) == 2
+        assert [req.attempt for req, _ in sent] == [1, 2]
+        assert all(state == "SETTLED" for _, state in metadata)
+
+
+@pytest.mark.parametrize("damage", ["missing", "tamper"])
+def test_v33_t09_context_and_artifact_integrity(v33_t09_host, damage):
+    from poc.model_gateway.research_roles import ControlledResearchRoles, ResearchRoleRejected
+
+    role, raw = _T09_VALID[0]
+    raw = raw.replace(b"ref-1", _T09_REF.encode())
+    adapter, request, permit, sent, transport, gate, replace = v33_t09_host(role, [raw])
+    with pytest.raises(ResearchRoleRejected):
+        adapter.invoke(replace(request, refs=(SECRET_A,)), permit=permit)
+    with pytest.raises(ResearchRoleRejected):
+        ControlledResearchRoles(adapter._router.configs, gate, replace(request, refs=(SECRET_A,)))
+    assert not sent
+    adapter.invoke(request, permit=permit)
+    if damage == "missing":
+        transport._artifacts.clear()
+    else:
+        key = next(iter(transport._artifacts))
+        transport._artifacts[key] = b'{"decision":"NO_OP","ref":null}'
+    with pytest.raises(ResearchRoleRejected):
+        adapter.invoke(request, permit=permit)
+    assert len(sent) == 1
+
+
+@pytest.mark.parametrize("raw", [b"", b'{"ref":"bad",}', b'{"ref":"bad","ref":"bad"}', b"not json"])
+def test_v33_t09_no_unsafe_repair(v33_t09_host, raw):
+    from poc.model_gateway.research_roles import ResearchRoleRejected
+
+    adapter, request, permit, sent, *_ = v33_t09_host("A01", [raw])
+    with pytest.raises(ResearchRoleRejected):
+        adapter.invoke(request, permit=permit)
+    assert len(sent) == 1
+
+
+def test_v33_t09_repair_exhausted(v33_t09_host):
+    from poc.model_gateway.research_roles import ResearchRoleRejected
+
+    raw = b'{"ref":"' + _T09_REF.encode() + b'",}'
+    adapter, request, permit, sent, *_ = v33_t09_host("A01", [raw, raw])
+    with pytest.raises(ResearchRoleRejected, match="exhausted"):
+        adapter.invoke(request, permit=permit)
+    assert len(sent) == 2
+
+
+def test_v33_t09_changed_config_rejects(v33_t09_host):
+    from poc.model_gateway.research_roles import ResearchRoleRejected
+
+    adapter, request, permit, sent, *_ = v33_t09_host("A01", [])
+
+    def changed(attempt, digest):
+        authorization = permit(attempt, digest)
+        # Inject the concurrent persisted metadata change without touching secrets.
+        with closing(sqlite3.connect(adapter._router.configs.database)) as conn:
+            conn.execute(
+                "UPDATE role_model_configs SET model='changed', revision=revision+1 WHERE agent_id='A01'"
+            )
+            conn.commit()
+        return authorization
+
+    with pytest.raises(ResearchRoleRejected, match="configuration"):
+        adapter.invoke(request, permit=changed)
+    assert not sent
+
+
+def test_v33_t09_explicit_mock_and_deterministic_roles(v33_t09_host):
+    from poc.model_gateway.lab_roles import LabModelRequest, LabRoleGateway
+    from poc.model_gateway.offline import Denied, Fixture, Outcome, Usage
+    from poc.model_gateway.research_roles import MockResearchRoles, ResearchRoleRejected
+    from poc.scheduler.agent_roster import AgentId
+
+    _, request, _, sent, _, gate, replace = v33_t09_host("A01", [])
+    raw = b'{"ref":"' + _T09_REF.encode() + b'"}'
+    gateway = LabRoleGateway(
+        gate.control,
+        fence=gate.control.snapshot().fencing_token,
+        mission_id=request.mission_id,
+        mock=lambda *_: Fixture(Outcome.RESPONSE, "mock", raw.decode(), Usage(4, 2)),
+    )
+    result = MockResearchRoles(gateway, request).invoke(request)
+    assert result.model_source == "MOCK" and result.decision == json.loads(raw)
+    assert result.artifact_ref.startswith("lab-call:") and not sent
+    forged = LabModelRequest(
+        "forged",
+        request.mission_id,
+        1,
+        request.task_id,
+        request.role,
+        request.refs,
+        source="TEST_TRANSPORT",
+    )
+    with pytest.raises(Denied):
+        gateway.invoke(forged)
+    for role in (AgentId.A03, AgentId.A05, AgentId.A06, AgentId.A07, AgentId.A08):
+        with pytest.raises(ResearchRoleRejected):
+            replace(request, role=role)

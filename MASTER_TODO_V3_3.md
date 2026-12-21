@@ -88,7 +88,7 @@ if (Test-Path .\tools\aqs_v33\check_plan.py) { python .\tools\aqs_v33\check_plan
 | T06 | DEV | - | PASS | T06-20261221 | [查清 B11 并守住测试证据边界](#v33-t06) |
 | T07 | DEV | T05 | PASS | T07-20261221 | [建立同一套 Mission 规格和运行入口](#v33-t07) |
 | T08 | DEV | T07 | PASS | T08-20261221 | [封闭模型出口并原子控制预算](#v33-t08) |
-| T09 | DEV | T08 | PENDING | - | [分离真实角色适配器与 Mock，完成零外发联调](#v33-t09) |
+| T09 | DEV | T08 | PASS | T09-20261221 | [分离真实角色适配器与 Mock，完成零外发联调](#v33-t09) |
 | T10 | DEV | T07 | PENDING | - | [从授权历史构建可追溯的研究池](#v33-t10) |
 | T11 | DEV | T03 T10 | PENDING | - | [接入可复核的股票日线撮合与基准](#v33-t11) |
 | T12 | REAL | T06 T09 | PENDING | - | [验证 X-01 实机边界与 X-02 最小授权调用](#v33-t12) |
