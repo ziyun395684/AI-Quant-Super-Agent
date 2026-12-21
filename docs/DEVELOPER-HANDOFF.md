@@ -1,6 +1,10 @@
 # AI Quant Super Agent — 开发接管检查点
 
-## 最新接管检查点（2026-12-21 V3.3 T04 完成，优先于下方全部历史记录）
+## 最新接管检查点（2026-12-21 V3.3 T05 完成，优先于下方全部历史记录）
+
+**T05 已 PASS（DEV / LAB_OFFLINE）。** 实际增强 CLI 双轮：首轮亏损触发 MOMENTUM→REVERSION，两个真实 OOS 往返、逐笔对账；仅改变首轮 OOS 的盈利对照触发 MODEL_DECLINED / NO_OP，第二候选集不变。双轮授权日历隔离及最少有效折守卫、round_evidence 索引、STOP/过期/篡改拒绝、重复启动不增加试验。7 项定向、91 项受影响回归（含定向），Ruff 与 OpenSpec strict 通过。[收据](../artifacts/v33/T05/T05-20261221-1447/result.json)。仅 MOCK、零费用、零资产，审计/G6/回放 NOT_RUN；R2-11S 未整体通过。无新增阻塞，B11 仍 OPEN。下一项 **T06：查清 B11 并守住测试证据边界**，等待用户指令，不自动推送/合并。
+
+## 历史接管检查点（2026-12-21 V3.3 T04 完成）
 
 **T04 已 PASS（DEV / LAB_OFFLINE）。** 分离机会占用、A02 实际假设、策略与实验身份；同证据重复提案不派发新协议，独立进程竞争仅一个有效任务，新证据复验带父引用，旧档只读不重签。统一 V1 规格、窗口 2、真实 OPEN_DELTA 语义及有界机械修复。定向 11 passed，受影响回归 168 passed（含定向），Ruff check/format、OpenSpec strict、盲 worker 标准库导入通过。[收据](../artifacts/v33/T04/T04-20261221-1428/result.json)。不重宣告正式盲测或 G6，未启动 Docker、未调用真实模型。下一项 **T05：把增强评价接进同一次双轮 Mission**，等待用户指令；不自动推送/合并。
 

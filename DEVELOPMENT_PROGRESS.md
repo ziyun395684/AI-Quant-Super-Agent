@@ -1,3 +1,10 @@
+## 2026-12-21 — V3.3 T05 增强评价双轮 Mission（PASS，DEV / LAB_OFFLINE）
+
+- 复用 T01/T03/T04 的真实 CLI、角色调用、调度、冻结、回测、评价、归档及私有记忆链。`LabMission` 双轮启动增加授权日历跨轮标签/embargo 校验、每轮至少一个结构可评分 V2 折；增强输出增加 round_evidence，绑定前档案摘要、任务/协议/记忆、试验及真实 OOS 对账。未改变门槛或旧档字节。
+- 实际合成 CSV 每轮 12 日训练、10 日 OOS；仅改变首轮 OOS，第二候选集合完全相同。亏损组 MOMENTUM → REVERSION，两轮各有真实滚动验证完整交易与 OOS 往返，各 2 笔成交、费用 14，终值 9936（-4/625）→10026（13/5000），8 个持久任务。盈利对照首轮终值 10006（3/5000），第二轮 MODEL_DECLINED / NO_OP，仅 4 个任务。逐行重算现金、持仓、市值、费用及归档终值；前轮引用一致，重复启动返回完全相同结果。STOP、过期记忆、篡改归档均阻止第二轮调用/任务；跨轮隔离、零折在任务启动前拒绝。
+- Windows p311 Python 3.11.17，PYTHONUTF8=1。初次红测 4 passed/2 failed（第二轮夹具无完整交易、缺证据索引）；修正合成价格序列与业务缺口后，`python -m pytest tests/unit/test_r1_lab_mission.py -k v33_t05 -q -p no:cacheprovider` → **7 passed / 11.06s / exit 0**；受影响回归 `python -m pytest tests/unit/test_r1_lab_mission.py tests/unit/test_r2_research_windows.py -q -p no:cacheprovider` → **91 passed / 85.85s / exit 0**（含专项）。Ruff check/format、OpenSpec 2.4.0 strict valid。实际命令、JUnit、摘要见 [收据](artifacts/v33/T05/T05-20261221-1447/result.json)；[两组账本及候选集](artifacts/v33/T05/T05-20261221-1447/counterfactual.json)。
+- 仅 MOCK、零费用、零资产、INELIGIBLE；审计/G6/回放 NOT_RUN，不代表 R2-11S 全通过；未启动 Docker、未外发、未开放实盘。无新增阻塞，B11 仍 OPEN；下一项 **T06**（查清 B11），本轮独立本地提交后停止，不推送或合并。
+
 ## 2026-12-21 — V3.3 T04 统一假设、指纹与实际策略身份（PASS，DEV / LAB_OFFLINE）
 
 - 接续另一智能体未提交实现（HEAD `0e62c85`）；原红测 9 failed/1 passed，本次接管复测 6 failed/5 passed。定位策略证据错误为测试读尚未执行的 A05 任务结果而非其 A04 父任务摘要；归档需终态 tick，选题内联、实际四个持久任务。未放宽证据校验。

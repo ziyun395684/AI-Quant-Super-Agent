@@ -2580,3 +2580,168 @@ print(json.dumps({"status": state.status, "task_id": state.task_id}))
         assert sorted(row[1] for row in rows) == ["NO_OP", "QUEUED"]
         assert [row[2] for row in rows if row[1] == "QUEUED"] == [queued[0]["task_id"]]
         assert conn.exec_driver_sql("SELECT COUNT(*) FROM aqs_research_index").scalar_one() == 1
+
+
+@pytest.mark.parametrize(
+    "case", ["loss", "profit", "stop", "expired", "tamper", "gap", "zero_fold"]
+)
+def test_v33_t05_enhanced_cli_dual_round(lab, tmp_path, capsys, monkeypatch, case):
+    from poc.research.synthetic_experiment_register import SyntheticExperimentRegister
+    from scripts.run_autonomous_research import main
+
+    journal, control, _, _ = lab
+    env = _f1_setup(lab, tmp_path)
+    db = Path(journal.engine.url.database)
+    # Keep both rounds' training and the entire second opportunity pool identical.
+    # Only the first OOS outcome changes in the counterfactual.
+    path = env["root"] / "data" / "000001.csv"
+    lines = path.read_text(encoding="utf-8").splitlines()
+    for i, ticks in enumerate([1000, 1020, 1010, 1050, 1050], start=8):
+        cells = lines[i].split(",")
+        cells[2:6] = [f"{ticks / 100:.2f}"] * 4
+        lines[i] = ",".join(cells)
+    if case == "profit":
+        for i, ticks in enumerate(
+            [1000, 1010, 1020, 1050, 1040, 1040, 1040, 1040, 1040, 1040], start=13
+        ):
+            cells = lines[i].split(",")
+            cells[2:6] = [f"{ticks / 100:.2f}"] * 4
+            lines[i] = ",".join(cells)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    path2 = env["root"] / "data" / "000002.csv"
+    lines2 = path2.read_text(encoding="utf-8").splitlines()
+    for i, ticks in enumerate([920, 910, 900, 930, 900], start=8):
+        cells = lines2[i].split(",")
+        cells[2:6] = [f"{ticks / 100:.2f}"] * 4
+        lines2[i] = ",".join(cells)
+    for i, ticks in enumerate([900, 890, 880, 910, 920, 920, 920, 920, 920, 920], start=13):
+        cells = lines2[i].split(",")
+        cells[2:6] = [f"{ticks / 100:.2f}"] * 4
+        lines2[i] = ",".join(cells)
+    path2.write_text("\n".join(lines2) + "\n", encoding="utf-8")
+    args = [
+        "run",
+        "--mock",
+        "--database",
+        str(db),
+        "--snapshots",
+        str(db.parent / "bars.db"),
+        "--root",
+        str(env["root"] / "data"),
+        "--mission",
+        "t05",
+        "--fence",
+        str(control.snapshot().fencing_token),
+        "--symbols",
+        "000001",
+        "000002",
+        "--as-of",
+        env["train1"][-1].isoformat(),
+        "--evaluation-config",
+        str(env["config"]),
+    ]
+    for flag, window in (
+        ("--sessions", "train1"),
+        ("--oos-sessions", "oos1"),
+        ("--second-sessions", "train2"),
+        ("--second-oos-sessions", "oos2"),
+        ("--session-calendar", "calendar"),
+    ):
+        args.extend([flag, *(day.isoformat() for day in env[window])])
+    if case == "zero_fold":
+        start = args.index("--second-sessions") + 1
+        del args[start : start + 4]
+        with pytest.raises(ValueError, match="at least one fold"):
+            main(args)
+        assert not journal.list_tasks()
+        return
+    if case == "gap":
+        # Keep each train/OOS split valid, but remove the unused session between rounds.
+        start = args.index("--second-sessions") + 1
+        args[start : start + 12] = [day.isoformat() for day in env["calendar"][23:35]]
+        with pytest.raises(ValueError, match="embargo"):
+            main(args)
+        assert not journal.list_tasks()
+        return
+    if case in ("stop", "expired", "tamper"):
+        archive = LabMission._archive_terminal
+
+        def interrupt(self):
+            state = archive(self)
+            if case == "stop":
+                control.stop(actor="test", reason="between enhanced rounds")
+            else:
+                with journal.engine.begin() as conn:
+                    if case == "expired":
+                        conn.exec_driver_sql(
+                            "UPDATE synthetic_memories SET created_at=?",
+                            (
+                                (datetime.now(UTC) - timedelta(days=8)).isoformat(
+                                    timespec="microseconds"
+                                ),
+                            ),
+                        )
+                    else:
+                        conn.exec_driver_sql("UPDATE aqs_lab_archives SET payload=?", (b"{}",))
+            return state
+
+        monkeypatch.setattr(LabMission, "_archive_terminal", interrupt)
+        with pytest.raises(OperationBlocked if case == "stop" else ValueError):
+            main(args)
+        with journal.engine.connect() as conn:
+            assert not conn.exec_driver_sql(
+                "SELECT 1 FROM aqs_lab_model_calls WHERE round_no=2"
+            ).scalar()
+        assert len(journal.list_tasks()) == 4
+        return
+    main(args)
+    result = json.loads(capsys.readouterr().out)
+    assert result["assets_admitted"] == 0 and result["model_source"] == "MOCK"
+    first, second = result["archives"]
+    assert second["archive"]["previous_archive_digest"] == first["digest"]
+    register = SyntheticExperimentRegister(db)
+    for entry in result["archives"]:
+        arc = entry["archive"]
+        assert arc["audit"] == arc["g6"] == arc["replay"] == "NOT_RUN"
+        assert arc["admission"] == "INELIGIBLE"
+        if arc["terminal_status"] == "BACKTESTED":
+            (attempt,) = arc["attempts"]
+            ledger = json.loads(register.evidence(attempt["evidence_digest"]))
+            assert ledger["fold_plan"]["fold_count"] == 1
+            assert (
+                arc["evaluation"]["stock_evaluation"]["fold_plan"]["plan_digest"]
+                == ledger["fold_plan"]["plan_digest"]
+            )
+            assert arc["evaluation"]["oos"]["completed_trades"] > 0
+            assert arc["evaluation"]["stock_evaluation"]["rolling_folds"][0]["completed"] > 0
+            rows = ledger["oos"]["rows"]
+            cash, units = ledger["oos"]["initial_cash"], 0
+            for row in rows:
+                units += row["fill_units"]
+                cash -= row["fill_units"] * row["price"] + row["fee"]
+                assert (row["units"], row["cash"], row["equity"]) == (
+                    units,
+                    cash,
+                    cash + units * row["price"],
+                )
+            assert sum(row["fee"] for row in rows) == arc["evaluation"]["oos"]["fees"]
+            assert rows[-1]["equity"] == arc["evaluation"]["oos"]["final_equity"]
+    if case == "loss":
+        assert (
+            first["archive"]["method"] == "MOMENTUM" and second["archive"]["method"] == "REVERSION"
+        )
+        assert first["archive"]["evaluation"]["oos"]["net_return"] == "-4/625"
+        assert len(journal.list_tasks()) == 8
+    else:
+        assert second["archive"]["terminal_status"] == "NO_OP"
+        assert second["archive"]["failure_codes"] == ["MODEL_DECLINED"]
+        assert first["archive"]["evaluation"]["oos"]["net_return"] == "3/5000"
+        assert len(journal.list_tasks()) == 4
+    main(args)
+    assert json.loads(capsys.readouterr().out) == result
+    # Public result includes explicit, replayable round evidence index for the enhanced run.
+    assert len(result["round_evidence"]) == 2
+    assert [entry["archive_digest"] for entry in result["round_evidence"]] == [
+        first["digest"],
+        second["digest"],
+    ]

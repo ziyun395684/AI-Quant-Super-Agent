@@ -84,7 +84,7 @@ if (Test-Path .\tools\aqs_v33\check_plan.py) { python .\tools\aqs_v33\check_plan
 | T02 | DEV | - | PASS | T02-20261221 | [让干净环境收集并运行全套测试](#v33-t02) |
 | T03 | DEV | - | PASS | T03-20261221-1220 | [修复三日滚动验证退化](#v33-t03) |
 | T04 | DEV | - | PASS | T04-20261221-1428 | [统一假设、指纹与实际策略身份](#v33-t04) |
-| T05 | DEV | T01 T03 T04 | PENDING | - | [把增强评价接进同一次双轮 Mission](#v33-t05) |
+| T05 | DEV | T01 T03 T04 | PASS | T05-20261221-1447 | [把增强评价接进同一次双轮 Mission](#v33-t05) |
 | T06 | DEV | - | PENDING | - | [查清 B11 并守住测试证据边界](#v33-t06) |
 | T07 | DEV | T05 | PENDING | - | [建立同一套 Mission 规格和运行入口](#v33-t07) |
 | T08 | DEV | T07 | PENDING | - | [封闭模型出口并原子控制预算](#v33-t08) |

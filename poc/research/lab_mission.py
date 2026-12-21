@@ -21,7 +21,7 @@ from poc.backtest.lab_stock_backtest import (
     evaluate_backtest,
     validate_min_volume_lots,
 )
-from poc.backtest.lab_stock_evaluation import freeze_evaluation_policy
+from poc.backtest.lab_stock_evaluation import build_fold_plan, freeze_evaluation_policy
 from poc.backtest.synthetic_close_accounting import validate_sell_surcharge
 from poc.data.research_windows import validate_research_windows
 from poc.data.synthetic_ohlcv import FrozenOHLCVStore
@@ -262,6 +262,21 @@ class LabMission:
                 or not oos_sessions[-1] < second_sessions[0]
             ):
                 raise ValueError("second round needs new training and OOS strictly after first OOS")
+            if session_calendar is not None:
+                validate_research_windows(
+                    session_calendar,
+                    oos_sessions,
+                    second_sessions,
+                    label_horizon=1,
+                    embargo=embargo_sessions,
+                )
+            if self._evaluation_policy is not None and any(
+                not build_fold_plan(n_train=len(window), policy=self._evaluation_policy)[
+                    "fold_count"
+                ]
+                for window in (sessions, second_sessions)
+            ):
+                raise ValueError("enhanced dual-round Mission requires at least one fold per round")
             self._second = LabMission(
                 journal,
                 control,
@@ -1397,6 +1412,31 @@ class LabMission:
                 "model_source": "MOCK",
                 "assets_admitted": 0,
                 "archives": archives,
+                **(
+                    {
+                        "round_evidence": [
+                            {
+                                "round_no": entry["archive"]["round_no"],
+                                "archive_digest": entry["digest"],
+                                "previous_archive_digest": entry["archive"][
+                                    "previous_archive_digest"
+                                ],
+                                "task_id": entry["archive"]["task_id"],
+                                "protocol_id": entry["archive"]["protocol_id"],
+                                "memory_id": entry["archive"]["memory_id"],
+                                "attempts": entry["archive"]["attempts"],
+                                "oos": entry["archive"]["evaluation"]["oos"]
+                                if entry["archive"]["evaluation"]
+                                else None,
+                                "terminal_status": entry["archive"]["terminal_status"],
+                                "failure_codes": entry["archive"]["failure_codes"],
+                            }
+                            for entry in archives
+                        ]
+                    }
+                    if self._evaluation_policy is not None
+                    else {}
+                ),
             }
         return {"mission_id": self._mission, "status": "INCOMPLETE", "reason": "TICK_LIMIT"}
 
