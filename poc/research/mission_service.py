@@ -392,15 +392,21 @@ class MissionService:
 
     @staticmethod
     def _output(spec, state, reason=""):
+        return MissionService._result(
+            spec.mission_id, spec.digest, state, reason, spec.model_source, spec.data_kind
+        )
+
+    @staticmethod
+    def _result(mission_id, digest, state, reason, model_source, data_kind):
         return {
             "schema": "MissionResult.v33",
-            "mission_id": spec.mission_id,
-            "run_id": spec.digest,
-            "config_digest": spec.digest,
+            "mission_id": mission_id,
+            "run_id": digest,
+            "config_digest": digest,
             "state": state,
             "reason": reason,
-            "model_source": spec.model_source,
-            "data_kind": spec.data_kind,
+            "model_source": model_source,
+            "data_kind": data_kind,
             "round_refs": [],
             "usage": {"cost_minor": 0},
             "gate_states": {"G6": "NOT_RUN", "G7": "NOT_RUN"},
@@ -411,8 +417,14 @@ class MissionService:
 
     def status(self, mission_id: str) -> dict:
         self._require(Action.VIEW_AUTHORIZED_PROGRESS)
+        result = self._status(mission_id)
+        result.pop("archives")
+        return result
+
+    def _status(self, mission_id):
         spec, scope, row = self._load(mission_id)
         result = self._output(spec, "READY")
+        result["archives"] = []
         if row.reason or row.paused or row.busy:
             result.update(
                 state="BLOCKED" if row.reason or row.busy else "PAUSED",
@@ -454,19 +466,44 @@ class MissionService:
                     output_tokens=outputs,
                 )
             if inspect(conn).has_table("aqs_lab_archives"):
-                refs = (
-                    conn.execute(
-                        text(
-                            "SELECT digest FROM aqs_lab_archives WHERE mission IN (:id,:second) ORDER BY mission"
-                        ),
-                        {"id": mission_id, "second": f"r2:{mission_id}"},
-                    )
-                    .scalars()
-                    .all()
-                )
-                result["round_refs"] = list(refs)
-                result["evidence_index"] = list(refs)
-        if row.ticks >= 8 * spec.limits.rounds and not result["round_refs"]:
+                stored = conn.execute(
+                    text(
+                        "SELECT mission, digest, payload FROM aqs_lab_archives "
+                        "WHERE mission IN (:id,:second) ORDER BY CASE WHEN mission=:id THEN 0 ELSE 1 END"
+                    ),
+                    {"id": mission_id, "second": f"r2:{mission_id}"},
+                ).all()
+                for index, entry in enumerate(stored):
+                    try:
+                        expected = mission_id if index == 0 else f"r2:{mission_id}"
+                        if (
+                            entry.mission != expected
+                            or index >= spec.limits.rounds
+                            or hashlib.sha256(entry.payload).hexdigest() != entry.digest
+                        ):
+                            raise ValueError("LAB archive evidence mismatch")
+                        archive = json.loads(entry.payload)
+                        if (
+                            archive["mission_id"] != mission_id
+                            or archive["round_no"] != index + 1
+                            or archive["scope"] != "LAB_OFFLINE"
+                            or archive["terminal_status"] not in _TERMINAL
+                            or "task_id" not in archive
+                            or archive["previous_archive_digest"]
+                            != (result["archives"][-1]["digest"] if index else None)
+                        ):
+                            raise ValueError("LAB archive identity mismatch")
+                        result["archives"].append({"digest": entry.digest, "archive": archive})
+                    except (ValueError, KeyError, TypeError):
+                        result.update(state="BLOCKED", reason="ARCHIVE_EVIDENCE_MISMATCH")
+                        break
+        result["round_refs"] = [a["digest"] for a in result["archives"]]
+        result["evidence_index"] = result["round_refs"]
+        if (
+            row.ticks >= 8 * spec.limits.rounds
+            and not self._archives_complete(result, spec.limits.rounds)
+            and result["state"] not in ("BLOCKED", "PAUSED")
+        ):
             result.update(state="BLOCKED", reason="MISSION_DISPATCH_LIMIT")
         return result
 
@@ -504,43 +541,29 @@ class MissionService:
 
     def archive(self, mission_id: str) -> dict:
         self._require(Action.VIEW_AUTHORIZED_PROGRESS)
-        spec, scope, row = self._load(mission_id)
-        result = self.status(mission_id)
-        runner = self._runner(spec, scope, row)
-        archives = []
-        with scope.journal.engine.connect() as conn:
-            initialized = inspect(conn).has_table("aqs_lab_selection")
-        for candidate in (runner, runner._second) if initialized else ():
-            if candidate is not None:
-                try:
-                    archives.append(candidate.archive())
-                except (KeyError, ValueError):
-                    break
-        result["archives"] = archives
-        result["round_refs"] = [a["digest"] for a in archives]
-        result["evidence_index"] = result["round_refs"]
-        return result
+        return self._status(mission_id)
+
+    @staticmethod
+    def _archives_complete(result, rounds):
+        archives = result["archives"]
+        return len(archives) == rounds or bool(
+            archives
+            and (
+                archives[0]["archive"]["task_id"] is None
+                or archives[0]["archive"]["terminal_status"] == "CANCELLED"
+            )
+        )
 
     def run(self, spec: MissionSpec) -> dict:
         self.start(spec)
         for _ in range(8 * spec.limits.rounds):
             result = self.archive(spec.mission_id)
-            if (
-                result["state"] in ("BLOCKED", "PAUSED")
-                or len(result["archives"]) == spec.limits.rounds
-                or (result["archives"] and result["state"] in ("NO_OP", "CANCELLED"))
+            if result["state"] in ("BLOCKED", "PAUSED") or self._archives_complete(
+                result, spec.limits.rounds
             ):
                 return result
             self.tick(spec.mission_id)
-        result = self.archive(spec.mission_id)
-        if len(result["archives"]) < spec.limits.rounds and result["state"] not in (
-            "NO_OP",
-            "CANCELLED",
-            "BLOCKED",
-            "PAUSED",
-        ):
-            result.update(state="BLOCKED", reason="MISSION_DISPATCH_LIMIT")
-        return result
+        return self.archive(spec.mission_id)
 
     def _pause(self, mission_id, paused):
         self._require(Action.PAUSE_ABNORMAL_TASK if paused else Action.ASSIGN_RESEARCH_TASK)
@@ -565,11 +588,39 @@ class MissionService:
 
     def stop(self, mission_id):
         self._require(Action.EMERGENCY_STOP)
-        _, scope, _ = self._load(mission_id)
-        SafetyControlApplication(scope.control, self._authorizer).request_emergency_stop(
+        # Emergency stop identifies a registered control domain by its durable mission
+        # key, not by research configuration, calendar, fixture or archive integrity.
+        domains = {}
+        for scope in self._scopes:
+            if scope.journal is None or scope.control is None:
+                continue
+            engine = scope.journal.engine
+            if (
+                engine is not scope.control.engine
+                or engine.dialect.name != "sqlite"
+                or not Path(engine.url.database or "").is_file()
+            ):
+                continue
+            with engine.connect() as conn:
+                if inspect(conn).has_table(_TABLE):
+                    row = self._row(conn, mission_id)
+                    if row is not None:
+                        domains[engine] = (scope.control, row)
+        if len(domains) != 1:
+            raise MissionServiceError("unknown or ambiguous mission control domain")
+        control, row = next(iter(domains.values()))
+        SafetyControlApplication(control, self._authorizer).request_emergency_stop(
             self._credential, reason="LAB mission emergency stop"
         )
-        return self.status(mission_id)
+        # Do not call status: the stop has succeeded even if research metadata is unreadable.
+        digest = (
+            row.digest
+            if isinstance(row.digest, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", row.digest)
+            else None
+        )
+        return self._result(
+            mission_id, digest, "BLOCKED", "INDEPENDENT_CONTROL_CHANGED", "MOCK", "SYNTHETIC"
+        )
 
     def execute(self, action, *, spec=None, mission_id=None, dry_run=False, mock=False):
         if action == "plan" and dry_run and spec is not None:

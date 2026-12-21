@@ -1,3 +1,8 @@
+## 2026-12-21 — T07 专项复核（a7f2e88，DEV PASS）
+
+- 独立停止只依赖授权与唯一可信 journal/control 域，不要求研究配置或归档可读；CLI 缺评价文件也能停止，拒绝未知/歧义域和未授权主体。status/archive/run 统一校验归档摘要、身份及前轮链，损坏明确 BLOCKED；NO_OP/CANCELLED 双轮实测均完成第二轮归档，重复运行无新增调用/任务/归档，额度耗尽缺档明确阻断。
+- 服务基线红测 5 failed；最终服务 15 passed，受影响服务/CLI/LAB 回归 115 passed（155.12s）；最终定向 24 passed（22.30s），Ruff 与 OpenSpec strict 通过。[证据](artifacts/v33/REVIEW-a7f2e88/T07/result.json)。CLI 真实 V2 测试覆盖评价变更/缺失紧停、归档篡改及双轮 NO_OP。原历史收据不动，T08 按用户指令暂停，未推送，正式安全门槛不变。
+
 ## 2026-12-21 — T06 专项复核（a7f2e88，PASS）
 
 - 凭证占位符仅判断捕获的值，不再因 TEST_PASSWORD 字段名或 URL 用户名中的 test 误豁免。真实临时 Git 仓库红测 3 failed/1 passed；修复后扫描/配置回归 52 passed（57.68s），完整历史扫描 exit 0，250 commits、762 跟踪文件，13 个既有历史处置、7 项既有警告。[证据与命令](artifacts/v33/REVIEW-a7f2e88/T06/result.json)。原始历史及收据不变。T08 暂停，单独本地提交，不推送。

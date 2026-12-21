@@ -164,13 +164,13 @@ def _spec_main(argv: list[str]) -> int:
                 or host["schema"] != "AQS.LocalFixtureHost.v1"
             ):
                 raise ValueError("INVALID_LOCAL_FIXTURE_HOST")
-            calendar = tuple(datetime.fromisoformat(day) for day in host["calendar"])
-            options = dict(
-                refs,
-                symbols=tuple(host["symbols"]),
-                calendar=calendar,
-                evaluation_config=(host_file.parent / host["evaluation_config"]),
-            )
+            options = dict(refs, symbols=(), calendar=())
+            if args.action != "stop":
+                options.update(
+                    symbols=tuple(host["symbols"]),
+                    calendar=tuple(datetime.fromisoformat(day) for day in host["calendar"]),
+                    evaluation_config=(host_file.parent / host["evaluation_config"]),
+                )
             if args.action == "plan":
                 database = (host_file.parent / host["database"]).resolve()
                 options.update(
@@ -188,24 +188,25 @@ def _spec_main(argv: list[str]) -> int:
                 def existing(key: str) -> Path:
                     return (host_file.parent / host[key]).resolve(strict=True)
 
-                database, snapshots = existing("database"), existing("snapshots")
-                root, evaluation = existing("root"), existing("evaluation_config")
-                if (
-                    not database.is_file()
-                    or not snapshots.is_file()
-                    or not root.is_dir()
-                    or not evaluation.is_file()
-                ):
+                database = existing("database")
+                if not database.is_file():
                     raise ValueError("PREPROVISIONED_FIXTURE_REQUIRED")
                 engine = create_engine(URL.create("sqlite", database=str(database)))
                 options.update(
-                    root=root,
                     journal=SyntheticTaskJournal(engine),
                     control=SafetyControl(engine, services=("scheduler",)),
-                    store=FrozenOHLCVStore(snapshots),
-                    mock=_mock,
-                    evaluation_config=evaluation,
                 )
+                if args.action != "stop":
+                    snapshots = existing("snapshots")
+                    root, evaluation = existing("root"), existing("evaluation_config")
+                    if not snapshots.is_file() or not root.is_dir() or not evaluation.is_file():
+                        raise ValueError("PREPROVISIONED_FIXTURE_REQUIRED")
+                    options.update(
+                        root=root,
+                        store=FrozenOHLCVStore(snapshots),
+                        mock=_mock,
+                        evaluation_config=evaluation,
+                    )
                 # Explicit local fixture registration by the trusted CLI operator, not a
                 # request-supplied role or production identity. No external transport exists.
                 credential = "local-fixture-operator"

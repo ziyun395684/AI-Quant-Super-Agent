@@ -262,3 +262,143 @@ def test_v33_t07_mode_change_during_mock_blocks_publication(provisioned):
     with host.journal.engine.connect() as conn:
         assert conn.execute(text("SELECT status FROM aqs_lab_model_calls")).scalar() == "RESERVED"
     assert service.status("v33-test")["state"] == "BLOCKED"
+
+
+@pytest.mark.parametrize("damage", ["spec", "digest", "scope"])
+def test_review_t07_stop_with_damaged_binding(provisioned, damage):
+    from sqlalchemy import text
+
+    host, auth, seen = provisioned
+    service = MissionService((host,), auth, "local-fixture")
+    service.start(spec())
+    with host.journal.engine.begin() as conn:
+        conn.execute(text(f"UPDATE aqs_v33_mission_binding SET {damage}='invalid'"))
+    with pytest.raises(PermissionError):
+        MissionService((host,), auth, "wrong").stop("v33-test")
+    with pytest.raises(MissionServiceError):
+        service.stop("unknown")
+    assert host.control.snapshot().status == "RUNNING"
+    assert service.stop("v33-test")["state"] == "BLOCKED"
+    assert host.control.snapshot().status == "STOPPING"
+    assert not seen
+
+
+def test_review_t07_archive_corruption(provisioned):
+    from sqlalchemy import text
+
+    host, auth, seen = provisioned
+    service = MissionService((host,), auth, "local-fixture")
+    service.start(spec())
+    assert service.archive("v33-test")["state"] == "READY"
+    assert service.run(spec())["archives"]
+    with host.journal.engine.begin() as conn:
+        conn.execute(text("UPDATE aqs_lab_archives SET payload=X'00'"))
+    calls = list(seen)
+    for result in (service.status("v33-test"), service.archive("v33-test"), service.run(spec())):
+        assert result["state"] == "BLOCKED"
+        assert result["reason"] == "ARCHIVE_EVIDENCE_MISMATCH"
+        assert not result["round_refs"] and not result["evidence_index"]
+    assert seen == calls
+
+
+def test_review_t07_second_round_no_op_archived(provisioned):
+    from poc.model_gateway.offline import Fixture, Outcome, Usage
+    from poc.scheduler.agent_roster import AgentId
+
+    host, auth, seen = provisioned
+    original = host.mock
+
+    def decline_second(req, messages):
+        if req.round_no == 2 and req.role is AgentId.A00:
+            seen.append(req.role)
+            return Fixture(
+                Outcome.RESPONSE, "review", '{"decision":"NO_OP","ref":null}', Usage(5, 5)
+            )
+        return original(req, messages)
+
+    config = replace(spec(), limits=replace(spec().limits, rounds=2))
+    service = MissionService((replace(host, mock=decline_second),), auth, "local-fixture")
+    result = service.run(config)
+    assert result["state"] == "NO_OP"
+    assert [entry["archive"]["terminal_status"] for entry in result["archives"]] == [
+        "BACKTESTED",
+        "NO_OP",
+    ]
+    calls = list(seen)
+    assert service.run(config) == result
+    assert seen == calls
+    # A missing second archive at the durable tick ceiling is not a successful NO_OP.
+    with host.journal.engine.begin() as conn:
+        conn.exec_driver_sql("DELETE FROM aqs_lab_archives WHERE mission='r2:v33-test'")
+        conn.exec_driver_sql("UPDATE aqs_v33_mission_binding SET ticks=16")
+    for incomplete in (
+        service.status("v33-test"),
+        service.archive("v33-test"),
+        service.run(config),
+    ):
+        assert incomplete["state"] == "BLOCKED"
+        assert incomplete["reason"] == "MISSION_DISPATCH_LIMIT"
+    assert seen == calls
+
+
+def test_review_t07_second_round_cancelled_archived(provisioned):
+    from time import time
+
+    from sqlalchemy import text
+
+    from poc.scheduler.task_journal import Action, Command
+
+    host, auth, seen = provisioned
+    config = replace(spec(), limits=replace(spec().limits, rounds=2))
+    service = MissionService((host,), auth, "local-fixture")
+    service.start(config)
+    for _ in range(8):
+        service.tick("v33-test")
+        with host.journal.engine.connect() as conn:
+            task_id = conn.execute(
+                text("SELECT task_id FROM aqs_lab_selection WHERE mission='r2:v33-test'")
+            ).scalar()
+        if task_id:
+            break
+    assert task_id
+    task = host.journal.load(task_id)
+    host.journal.transition(task_id, Command(Action.CANCEL, task.revision, int(time())))
+    result = service.run(config)
+    assert result["state"] == "CANCELLED"
+    assert [entry["archive"]["terminal_status"] for entry in result["archives"]] == [
+        "BACKTESTED",
+        "CANCELLED",
+    ]
+    calls = list(seen)
+    assert service.run(config) == result
+    assert seen == calls
+
+
+def test_review_t07_stop_rejects_ambiguous_domains(provisioned, tmp_path):
+    from sqlalchemy import create_engine
+
+    from poc.scheduler.task_journal import SyntheticTaskJournal
+    from poc.security.control import SafetyControl
+
+    host, auth, _ = provisioned
+    MissionService((host,), auth, "local-fixture").start(spec())
+    engine = create_engine(f"sqlite:///{tmp_path / 'other.db'}")
+    try:
+        journal = SyntheticTaskJournal(engine)
+        journal.initialize()
+        control = SafetyControl(engine, services=("scheduler",), local_fixture=True)
+        control.initialize()
+        control.acknowledge_stopped(service_id="scheduler", fencing_token=0)
+        control.recover(actor="fixture", reason="offline", human_confirmed=True)
+        other = replace(host, journal=journal, control=control, pool_ref="other-pool")
+        MissionService((other,), auth, "local-fixture").start(spec(pool_ref="other-pool"))
+        service = MissionService((host, other), auth, "local-fixture")
+        with pytest.raises(MissionServiceError, match="ambiguous"):
+            service.stop("v33-test")
+        assert host.control.snapshot().status == control.snapshot().status == "RUNNING"
+        wrong_domain = replace(host, control=control)
+        with pytest.raises(MissionServiceError):
+            MissionService((wrong_domain,), auth, "local-fixture").stop("v33-test")
+        assert host.control.snapshot().status == control.snapshot().status == "RUNNING"
+    finally:
+        engine.dispose()

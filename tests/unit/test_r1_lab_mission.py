@@ -1618,9 +1618,27 @@ def _f1_runner(lab, env, name, mock):
     )
 
 
-def test_v33_t07_cli_provisioned_host(lab, tmp_path, monkeypatch, capsys):
-    from scripts.run_autonomous_research import main
+@pytest.mark.parametrize(
+    "review_case", ["baseline", "stop_changed", "stop_missing", "corrupt", "dual"]
+)
+def test_v33_t07_cli_provisioned_host(lab, tmp_path, monkeypatch, capsys, review_case):
+    from scripts import run_autonomous_research as cli
 
+    main = cli.main
+    if review_case == "dual":
+        original_mock = cli._mock
+
+        def decline_second(request, messages):
+            if request.role is AgentId.A00 and request.round_no == 2:
+                return Fixture(
+                    Outcome.RESPONSE,
+                    "review",
+                    json.dumps({"decision": "NO_OP", "ref": None}),
+                    Usage(0, 0),
+                )
+            return original_mock(request, messages)
+
+        monkeypatch.setattr(cli, "_mock", decline_second)
     journal, control, _, _ = lab
     env = _f1_setup(lab, tmp_path)
     control.set_operation_mode(
@@ -1644,7 +1662,9 @@ def test_v33_t07_cli_provisioned_host(lab, tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("AQS_V33_LAB_HOST", str(host))
     spec = tmp_path / "mission.json"
     body = json.loads(Path("config/examples/v33_lab.json").read_text(encoding="utf-8"))
-    body["limits"].update(rounds=1, candidate_count=2, strategy_trials_per_round=1)
+    body["limits"].update(
+        rounds=2 if review_case == "dual" else 1, candidate_count=2, strategy_trials_per_round=1
+    )
     spec.write_text(json.dumps(body), encoding="utf-8")
     before = {
         file.name: file.read_bytes()
@@ -1664,6 +1684,44 @@ def test_v33_t07_cli_provisioned_host(lab, tmp_path, monkeypatch, capsys):
     assert result["admitted_count"] == 0
     assert journal.list_tasks()
     count = len(journal.list_tasks())
+    if review_case in {"stop_changed", "stop_missing"}:
+        # Invalid evaluation content must not prevent independent emergency stop.
+        config = json.loads(env["config"].read_text(encoding="utf-8"))
+        config["strategy"]["max_drawdown_pct"] = "19"
+        env["config"].write_text(json.dumps(config), encoding="utf-8")
+        if review_case == "stop_missing":
+            env["config"].rename(env["config"].with_suffix(".unavailable"))
+        assert main(["stop", "--mission", body["mission_id"]]) == 0
+        assert json.loads(capsys.readouterr().out)["state"] == "BLOCKED"
+        assert control.snapshot().status == "STOPPING"
+        assert len(journal.list_tasks()) == count
+        return
+    if review_case == "corrupt":
+        with journal.engine.begin() as conn:
+            conn.exec_driver_sql(
+                "UPDATE aqs_lab_archives SET payload=? WHERE mission=?", (b"{}", body["mission_id"])
+            )
+        for args in (
+            ["status", "--mission", body["mission_id"]],
+            ["archive", "--mission", body["mission_id"]],
+            ["run", "--spec", str(spec), "--mock"],
+        ):
+            assert main(args) in (0, 4)
+            damaged = json.loads(capsys.readouterr().out)
+            assert (
+                damaged["state"] == "BLOCKED" and damaged["reason"] == "ARCHIVE_EVIDENCE_MISMATCH"
+            )
+            assert not damaged["round_refs"]
+        assert len(journal.list_tasks()) == count
+        return
+    if review_case == "dual":
+        assert len(result["archives"]) == 2
+        assert result["archives"][1]["archive"]["terminal_status"] == "NO_OP"
+        assert main(["run", "--spec", str(spec), "--mock"]) == 0
+        repeated = json.loads(capsys.readouterr().out)
+        assert repeated["archives"] == result["archives"] and repeated["usage"] == result["usage"]
+        assert len(journal.list_tasks()) == count
+        return
     assert main(["status", "--mission", body["mission_id"]]) == 0
     assert json.loads(capsys.readouterr().out)["run_id"] == result["run_id"]
     assert main(["archive", "--mission", body["mission_id"]]) == 0
