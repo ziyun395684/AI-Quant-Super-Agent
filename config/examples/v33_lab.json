@@ -1,0 +1,30 @@
+{
+  "schema": "MissionSpec.v33",
+  "mission_id": "v33-lab-001",
+  "mode": "AUTONOMOUS",
+  "market": "STOCK",
+  "periods": ["1d"],
+  "model_source": "MOCK",
+  "data_kind": "SYNTHETIC",
+  "pool_ref": "fixture-stock-v33",
+  "calendar_ref": "fixture-calendar-v33",
+  "clock_policy_ref": "rolling-split-v2",
+  "execution_ref": "next-close-fixture-v2",
+  "evaluation_ref": "provisional-v33",
+  "memory_mode": "VALIDATED_PLUS_OWN_PREVIOUS",
+  "limits": {
+    "rounds": 3,
+    "candidate_count": 3,
+    "strategy_trials_per_round": 3,
+    "max_compute_runs": 120,
+    "model_calls_per_round": 12,
+    "tokens_per_round": 30000,
+    "repair_per_artifact": 1,
+    "concurrency": 1,
+    "wall_seconds": 1800,
+    "cost_minor": 0
+  },
+  "allow_real_transport": false,
+  "allow_blind": false,
+  "allow_live_orders": false
+}

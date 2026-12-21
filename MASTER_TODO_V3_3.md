@@ -86,7 +86,7 @@ if (Test-Path .\tools\aqs_v33\check_plan.py) { python .\tools\aqs_v33\check_plan
 | T04 | DEV | - | PASS | T04-RECHECK-535e8c1 | [统一假设、指纹与实际策略身份](#v33-t04) |
 | T05 | DEV | T01 T03 T04 | PASS | T05-RECHECK-535e8c1 | [把增强评价接进同一次双轮 Mission](#v33-t05) |
 | T06 | DEV | - | PASS | T06-20261221 | [查清 B11 并守住测试证据边界](#v33-t06) |
-| T07 | DEV | T05 | PENDING | - | [建立同一套 Mission 规格和运行入口](#v33-t07) |
+| T07 | DEV | T05 | PASS | T07-20261221 | [建立同一套 Mission 规格和运行入口](#v33-t07) |
 | T08 | DEV | T07 | PENDING | - | [封闭模型出口并原子控制预算](#v33-t08) |
 | T09 | DEV | T08 | PENDING | - | [分离真实角色适配器与 Mock，完成零外发联调](#v33-t09) |
 | T10 | DEV | T07 | PENDING | - | [从授权历史构建可追溯的研究池](#v33-t10) |
@@ -718,7 +718,7 @@ if (Test-Path .\tools\aqs_v33\check_plan.py) { python .\tools\aqs_v33\check_plan
 
 ### 5.3 Mission 与 CLI 契约
 
-**拟实现的命令，当前不能直接执行**。T07 负责参数、计划和控制入口，T17 验完整运行与归档，最后一行验收工具在 T41 实现。新增子命令时保留旧参数兼容；当前仓库旧脚本仍要求 `--mock`。下列路径由 T07 创建示例，T17 必须能一键在临时区建立所需账本、快照、合成池与控制状态。禁止为运行样例清空本地库。真实配置只在本机登记，命令行和 Git 不留秘密。
+**T07 已交付参数、计划和控制入口（DEV）**。下方 plan 可直接干跑；run/status/archive 需独立预置可信本地 LAB 宿主，且当前最多两轮、单试验、MOCK/SYNTHETIC。样例三轮明确报告未接线容量，不伪造成功。T17 验完整运行与归档并一键在临时区建立账本、快照、合成池与控制状态；最后一行验收工具在 T41 实现。旧 CLI 参数保持兼容，运行仍要求 `--mock`。GUIDED/APPROVAL 未绑定人工方向/批准时拒绝派发，完整模式联验留 T23/T31/T34。禁止为运行样例清空本地库。真实配置只在本机登记，命令行和 Git 不留秘密。
 
 ```powershell
 python -m scripts.run_autonomous_research plan --spec config/examples/v33_lab.json --dry-run

@@ -1618,6 +1618,80 @@ def _f1_runner(lab, env, name, mock):
     )
 
 
+def test_v33_t07_cli_provisioned_host(lab, tmp_path, monkeypatch, capsys):
+    from scripts.run_autonomous_research import main
+
+    journal, control, _, _ = lab
+    env = _f1_setup(lab, tmp_path)
+    control.set_operation_mode(
+        "AUTONOMOUS", actor="test", reason="local fixture", human_confirmed=True
+    )
+    host = tmp_path / "host.json"
+    host.write_text(
+        json.dumps(
+            {
+                "schema": "AQS.LocalFixtureHost.v1",
+                "symbols": ["000001", "000002"],
+                "calendar": [day.isoformat() for day in env["calendar"]],
+                "root": "data",
+                "database": "tasks.db",
+                "snapshots": "bars.db",
+                "evaluation_config": "evaluation.json",
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("AQS_V33_LAB_HOST", str(host))
+    spec = tmp_path / "mission.json"
+    body = json.loads(Path("config/examples/v33_lab.json").read_text(encoding="utf-8"))
+    body["limits"].update(rounds=1, candidate_count=2, strategy_trials_per_round=1)
+    spec.write_text(json.dumps(body), encoding="utf-8")
+    before = {
+        file.name: file.read_bytes()
+        for file in (host, spec, tmp_path / "tasks.db", tmp_path / "bars.db")
+    }
+    assert main(["plan", "--spec", str(spec), "--dry-run"]) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["state"] == "PLANNED"
+    assert before == {
+        file.name: file.read_bytes()
+        for file in (host, spec, tmp_path / "tasks.db", tmp_path / "bars.db")
+    }
+    assert not journal.list_tasks()
+    assert main(["run", "--spec", str(spec), "--mock"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["run_id"] and result["round_refs"] and result["evidence_index"]
+    assert result["admitted_count"] == 0
+    assert journal.list_tasks()
+    count = len(journal.list_tasks())
+    assert main(["status", "--mission", body["mission_id"]]) == 0
+    assert json.loads(capsys.readouterr().out)["run_id"] == result["run_id"]
+    assert main(["archive", "--mission", body["mission_id"]]) == 0
+    assert json.loads(capsys.readouterr().out)["run_id"] == result["run_id"]
+    assert main(["run", "--spec", str(spec), "--mock"]) == 0
+    assert json.loads(capsys.readouterr().out)["run_id"] == result["run_id"]
+    assert len(journal.list_tasks()) == count
+    # Read-only plan sees the previous reservation and advances to the next authorized window.
+    body["mission_id"] = "v33-lab-next"
+    spec.write_text(json.dumps(body), encoding="utf-8")
+    db_bytes = (tmp_path / "tasks.db").read_bytes()
+    assert main(["plan", "--spec", str(spec), "--dry-run"]) == 0
+    next_plan = json.loads(capsys.readouterr().out)
+    assert next_plan["plan"]["windows"][0]["train"][0] > plan["plan"]["windows"][0]["oos"][-1]
+    assert (tmp_path / "tasks.db").read_bytes() == db_bytes
+    body["mission_id"] = "v33-lab-001"
+    body["limits"]["wall_seconds"] += 1
+    spec.write_text(json.dumps(body), encoding="utf-8")
+    assert main(["run", "--spec", str(spec), "--mock"]) == 2
+    assert json.loads(capsys.readouterr().out)["state"] == "REJECTED"
+    assert len(journal.list_tasks()) == count
+    assert main(["stop", "--mission", body["mission_id"]]) == 0
+    assert json.loads(capsys.readouterr().out)["state"] == "BLOCKED"
+    assert main(["tick", "--mission", body["mission_id"]]) == 2
+    assert json.loads(capsys.readouterr().out)["state"] == "REJECTED"
+    assert len(journal.list_tasks()) == count
+
+
 def test_v33_t01_enhanced_feedback_equivalence(lab, tmp_path):
     from poc.research.feedback_semantics import FEEDBACK_SCHEMA, normalize_feedback
 

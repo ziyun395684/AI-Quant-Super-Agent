@@ -1,0 +1,585 @@
+"""Trusted host adapter for the bounded, offline LAB Mission engine.
+
+The journal owns research tasks and results. This table binds the new entry
+point to its immutable configuration, consumed windows and dispatch ceiling.
+It is not another task scheduler. Interrupted ticks are never replayed here.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from itertools import pairwise
+from pathlib import Path
+from time import time
+
+from sqlalchemy import inspect, select, text
+from sqlalchemy.engine import Connection
+
+from poc.backtest.lab_stock_evaluation import build_fold_plan, freeze_evaluation_policy
+from poc.data.synthetic_ohlcv import FrozenOHLCVStore
+from poc.model_gateway.lab_roles import MockFixture
+from poc.research.lab_mission import LabMission
+from poc.research.mission_spec import MissionSpec, parse_mission_spec
+from poc.scheduler.task_journal import SyntheticTaskJournal
+from poc.security.application import SafetyControlApplication
+from poc.security.authz import Action, ServerAuthorizer
+from poc.security.control import OperationBlocked, SafetyControl, operation_mode
+
+
+class MissionServiceError(ValueError):
+    """Unregistered scope, unsupported configuration or unsafe operation."""
+
+
+@dataclass(frozen=True)
+class LabHostScope:
+    pool_ref: str
+    calendar_ref: str
+    clock_policy_ref: str
+    execution_ref: str
+    evaluation_ref: str
+    symbols: tuple[str, ...]
+    calendar: tuple[datetime, ...]
+    root: Path | None = None
+    journal: SyntheticTaskJournal | None = None
+    control: SafetyControl | None = None
+    store: FrozenOHLCVStore | None = None
+    mock: MockFixture | None = None
+    memory_database: Path | None = None
+    evaluation_config: Path | None = None
+    snapshot_path: Path | None = None
+
+    @property
+    def refs(self) -> tuple[str, ...]:
+        return (
+            self.pool_ref,
+            self.calendar_ref,
+            self.clock_policy_ref,
+            self.execution_ref,
+            self.evaluation_ref,
+        )
+
+    @property
+    def identity(self) -> str:
+        # Only host-resolved data enters this digest; no host paths are disclosed.
+        value = [
+            self.refs,
+            self.symbols,
+            [d.astimezone(UTC).isoformat() for d in self.calendar],
+            str(self.root.resolve()) if self.root else None,
+            str(self.store.path.resolve())
+            if self.store
+            else (str(self.snapshot_path.resolve()) if self.snapshot_path else None),
+            str(self.memory_database.resolve()) if self.memory_database else None,
+            freeze_evaluation_policy(self.evaluation_config) if self.evaluation_config else None,
+        ]
+        return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+class _ModeBoundControl(SafetyControl):
+    """Narrow LAB's existing transaction gate, never replace independent control."""
+
+    def __init__(
+        self,
+        control: SafetyControl,
+        revision: int,
+        *,
+        started: float | None = None,
+        wall_seconds: int = 0,
+    ):
+        self.engine = control.engine
+        self._delegate = control
+        self._revision = revision
+        self._started = started
+        self._wall_seconds = wall_seconds
+
+    def assert_allowed(self, conn: Connection, fencing_token: int) -> None:
+        self._delegate.assert_allowed(conn, fencing_token)
+        if (
+            self._started is not None
+            and not self._started <= time() < self._started + self._wall_seconds
+        ):
+            raise OperationBlocked("mission durable wall deadline expired")
+        row = conn.execute(
+            select(operation_mode).where(operation_mode.c.singleton_id == "global")
+        ).one()
+        if row.mode != "AUTONOMOUS" or row.revision != self._revision or row.scope != "global":
+            raise OperationBlocked("mission operation mode changed")
+
+
+_TABLE = "aqs_v33_mission_binding"
+_DDL = """CREATE TABLE IF NOT EXISTS aqs_v33_mission_binding (
+ mission TEXT PRIMARY KEY, spec TEXT NOT NULL, digest TEXT NOT NULL, scope TEXT NOT NULL,
+ pool TEXT NOT NULL, end_session TEXT NOT NULL, offset INTEGER NOT NULL, fence INTEGER NOT NULL,
+ mode_revision INTEGER NOT NULL, started REAL NOT NULL, ticks INTEGER NOT NULL DEFAULT 0,
+ busy INTEGER NOT NULL DEFAULT 0, paused INTEGER NOT NULL DEFAULT 0, reason TEXT NOT NULL DEFAULT ''
+)"""
+_TERMINAL = ("BACKTESTED", "FAILED", "NO_OP", "CANCELLED")
+
+
+class MissionService:
+    def __init__(
+        self,
+        scopes: tuple[LabHostScope, ...],
+        authorizer: ServerAuthorizer | None = None,
+        credential: str | None = None,
+    ):
+        self._scopes = scopes
+        self._authorizer, self._credential = authorizer, credential
+        if len({scope.refs for scope in scopes}) != len(scopes):
+            raise MissionServiceError("ambiguous host registry")
+
+    def _require(self, action: Action):
+        if self._authorizer is None:
+            raise PermissionError("host authorizer required")
+        return self._authorizer.require(self._credential, action)
+
+    def _resolve(self, spec: MissionSpec) -> LabHostScope:
+        refs = (
+            spec.pool_ref,
+            spec.calendar_ref,
+            spec.clock_policy_ref,
+            spec.execution_ref,
+            spec.evaluation_ref,
+        )
+        scope = next((item for item in self._scopes if item.refs == refs), None)
+        if scope is None:
+            raise MissionServiceError("unregistered host scope")
+        if (
+            not scope.symbols
+            or len(set(scope.symbols)) != len(scope.symbols)
+            or any(not re.fullmatch(r"[0-9]{6}", symbol) for symbol in scope.symbols)
+            or any(d.utcoffset() is None or d > datetime.now(UTC) for d in scope.calendar)
+            or any(a >= b for a, b in pairwise(scope.calendar))
+        ):
+            raise MissionServiceError("invalid authorized calendar or pool")
+        return scope
+
+    @staticmethod
+    def _windows(spec, scope, offset):
+        train, oos = (12, 10) if scope.evaluation_config else (3, 3)
+        result = []
+        for _ in range(min(spec.limits.rounds, 2)):
+            a = scope.calendar[offset : offset + train]
+            b = scope.calendar[offset + train + 1 : offset + train + 1 + oos]
+            if len(a) != train or len(b) != oos:
+                break
+            result.append((a, b))
+            offset += train + oos + 2
+        return result
+
+    def _plan(self, spec, scope, offset=0):
+        limits = spec.limits
+        windows = self._windows(spec, scope, offset)
+        folds = 0
+        if scope.evaluation_config:
+            policy = freeze_evaluation_policy(scope.evaluation_config)
+            folds = build_fold_plan(n_train=12, policy=policy)["fold_count"]
+        # Includes train/OOS, two stress checks, three evaluations per fold,
+        # and reserve the same amount for any independent recomputation.
+        compute = 2 * (4 + 3 * folds) * limits.rounds
+        reason = ""
+        if not re.fullmatch(r"[a-zA-Z0-9_-]{1,48}", spec.mission_id):
+            reason = "UNSUPPORTED_LAB_IDENTIFIER"
+        elif spec.mode != "AUTONOMOUS":
+            reason = "MODE_NOT_IMPLEMENTED"
+        elif (
+            spec.model_source != "MOCK"
+            or spec.market != "STOCK"
+            or spec.data_kind != "SYNTHETIC"
+            or spec.allow_real_transport
+            or spec.allow_blind
+            or spec.allow_live_orders
+        ):
+            reason = "UNSUPPORTED_TRANSPORT_OR_DATA"
+        elif (
+            limits.rounds > 2
+            or len(scope.symbols) > min(3, limits.candidate_count)
+            or limits.concurrency != 1
+        ):
+            reason = "UNSUPPORTED_LAB_CAPACITY"
+        elif len(windows) != limits.rounds or (scope.evaluation_config and not folds):
+            reason = "INSUFFICIENT_AUTHORIZED_WINDOWS"
+        elif (
+            limits.max_compute_runs < compute
+            or limits.model_calls_per_round < 12
+            or limits.tokens_per_round < 9000
+            or limits.repair_per_artifact < 1
+            or limits.wall_seconds < 60 * limits.rounds
+        ):
+            reason = "INSUFFICIENT_RESOURCE_LIMITS"
+        result = self._output(spec, "BLOCKED" if reason else "PLANNED", reason)
+        result["plan"] = {
+            "windows": [
+                {
+                    "train": [d.isoformat() for d in a],
+                    "oos": [d.isoformat() for d in b],
+                    "cutoff": a[-1].isoformat(),
+                }
+                for a, b in windows
+            ],
+            "candidate_ceiling": len(scope.symbols),
+            "strategy_trials_per_round": 1,
+            "folds_per_round": folds,
+            "stress_per_round": 2 if scope.evaluation_config else 0,
+            "compute_runs_upper": compute,
+            "model_calls_per_round_upper": 12,
+            "tokens_per_round_upper": 9000,
+            "cost_minor_upper": 0,
+            "wall_deadline": "dispatch boundary, trusted fixture only",
+            "evaluation": "V2" if scope.evaluation_config else "LEGACY_DEV",
+        }
+        return result
+
+    def plan(self, spec: MissionSpec) -> dict:
+        scope = self._resolve(spec)
+        offset = 0
+        # Metadata-only plans never open a database. Provisioned plans only read.
+        if scope.journal is not None and Path(scope.journal.engine.url.database or "").is_file():
+            with scope.journal.engine.connect() as conn:
+                if inspect(conn).has_table(_TABLE):
+                    existing = self._row(conn, spec.mission_id)
+                    if existing:
+                        self._match(existing, spec, scope)
+                        offset = existing.offset
+                    else:
+                        offset = self._offset(conn, scope)
+        return self._plan(spec, scope, offset)
+
+    @staticmethod
+    def _row(conn, mission_id):
+        return conn.execute(
+            text(f"SELECT * FROM {_TABLE} WHERE mission=:id"), {"id": mission_id}
+        ).one_or_none()
+
+    @staticmethod
+    def _offset(conn, scope):
+        last = conn.execute(
+            text(f"SELECT MAX(end_session) FROM {_TABLE} WHERE pool=:pool"),
+            {"pool": scope.pool_ref},
+        ).scalar()
+        return next(
+            (
+                i
+                for i, d in enumerate(scope.calendar)
+                if last is None or d.astimezone(UTC).isoformat() > last
+            ),
+            len(scope.calendar),
+        ) + (1 if last else 0)
+
+    @staticmethod
+    def _match(row, spec, scope):
+        if row.digest != spec.digest or row.scope != scope.identity:
+            raise MissionServiceError(
+                "mission ID already binds another configuration or host scope"
+            )
+
+    @staticmethod
+    def _provision(scope):
+        if (
+            scope.journal is None
+            or scope.control is None
+            or scope.root is None
+            or scope.store is None
+            or not callable(scope.mock)
+            or scope.journal.engine is not scope.control.engine
+            or scope.journal.engine.dialect.name != "sqlite"
+            or not Path(scope.journal.engine.url.database or "").is_file()
+            or not scope.store.path.is_file()
+            or not scope.root.is_dir()
+        ):
+            raise MissionServiceError("preprovisioned isolated LAB host required")
+
+    def _runner(self, spec, scope, row):
+        windows = self._windows(spec, scope, row.offset)
+        first = windows[0]
+        second = windows[1] if len(windows) == 2 else ((), ())
+        return LabMission(
+            scope.journal,
+            _ModeBoundControl(
+                scope.control,
+                row.mode_revision,
+                started=row.started,
+                wall_seconds=spec.limits.wall_seconds,
+            ),
+            scope.store,
+            fence=row.fence,
+            mission_id=spec.mission_id,
+            root=scope.root,
+            symbols=scope.symbols,
+            sessions=first[0],
+            oos_sessions=first[1],
+            as_of=first[0][-1],
+            mock=scope.mock,
+            second_sessions=second[0],
+            second_oos_sessions=second[1],
+            session_calendar=scope.calendar,
+            memory_database=scope.memory_database,
+            evaluation_config=scope.evaluation_config,
+        )
+
+    def start(self, spec: MissionSpec) -> dict:
+        self._require(Action.CREATE_RESEARCH_PROJECT)
+        scope = self._resolve(spec)
+        self._provision(scope)
+        control = scope.control
+        snapshot, mode = control.snapshot(), control.operation_mode()
+        if mode.mode != "AUTONOMOUS" or mode.scope != "global":
+            raise MissionServiceError("global autonomous mode is not authorized")
+        with scope.journal.engine.begin() as conn:
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
+            _ModeBoundControl(control, mode.revision).assert_allowed(conn, snapshot.fencing_token)
+            conn.exec_driver_sql(_DDL)
+            row = self._row(conn, spec.mission_id)
+            if row is not None:
+                self._match(row, spec, scope)
+            else:
+                if (
+                    inspect(conn).has_table("aqs_lab_selection")
+                    and conn.execute(
+                        text("SELECT 1 FROM aqs_lab_selection WHERE mission=:id"),
+                        {"id": spec.mission_id},
+                    ).scalar()
+                ):
+                    raise MissionServiceError("legacy mission ID already exists")
+                offset = self._offset(conn, scope)
+                plan = self._plan(spec, scope, offset)
+                if plan["state"] == "BLOCKED":
+                    raise MissionServiceError(plan["reason"])
+                end = self._windows(spec, scope, offset)[-1][1][-1].astimezone(UTC).isoformat()
+                conn.execute(
+                    text(f"""INSERT INTO {_TABLE}(mission,spec,digest,scope,pool,end_session,offset,fence,mode_revision,started)
+                    VALUES(:id,:spec,:digest,:scope,:pool,:end,:offset,:fence,:revision,:started)"""),
+                    {
+                        "id": spec.mission_id,
+                        "spec": json.dumps(spec.to_dict()),
+                        "digest": spec.digest,
+                        "scope": scope.identity,
+                        "pool": scope.pool_ref,
+                        "end": end,
+                        "offset": offset,
+                        "fence": snapshot.fencing_token,
+                        "revision": mode.revision,
+                        "started": time(),
+                    },
+                )
+                row = self._row(conn, spec.mission_id)
+        if row.paused or row.busy or row.reason:
+            return self.status(spec.mission_id)
+        self._runner(spec, scope, row).start()
+        return self.status(spec.mission_id)
+
+    def _load(self, mission_id):
+        matches = []
+        for scope in self._scopes:
+            if scope.journal is None or not Path(scope.journal.engine.url.database or "").is_file():
+                continue
+            with scope.journal.engine.connect() as conn:
+                if not inspect(conn).has_table(_TABLE):
+                    continue
+                row = self._row(conn, mission_id)
+            if row is not None:
+                spec = parse_mission_spec(row.spec)
+                if self._resolve(spec) is scope:
+                    self._match(row, spec, scope)
+                    matches.append((spec, scope, row))
+        if len(matches) != 1:
+            raise MissionServiceError("unknown or ambiguous mission")
+        return matches[0]
+
+    @staticmethod
+    def _output(spec, state, reason=""):
+        return {
+            "schema": "MissionResult.v33",
+            "mission_id": spec.mission_id,
+            "run_id": spec.digest,
+            "config_digest": spec.digest,
+            "state": state,
+            "reason": reason,
+            "model_source": spec.model_source,
+            "data_kind": spec.data_kind,
+            "round_refs": [],
+            "usage": {"cost_minor": 0},
+            "gate_states": {"G6": "NOT_RUN", "G7": "NOT_RUN"},
+            "admitted_count": 0,
+            "next_wakeup": None,
+            "evidence_index": [],
+        }
+
+    def status(self, mission_id: str) -> dict:
+        self._require(Action.VIEW_AUTHORIZED_PROGRESS)
+        spec, scope, row = self._load(mission_id)
+        result = self._output(spec, "READY")
+        if row.reason or row.paused or row.busy:
+            result.update(
+                state="BLOCKED" if row.reason or row.busy else "PAUSED",
+                reason=row.reason
+                or ("INTERRUPTED_OR_ACTIVE_TICK" if row.busy else "OPERATOR_PAUSE"),
+            )
+        elif (
+            scope.control.snapshot().fencing_token != row.fence
+            or scope.control.snapshot().status != "RUNNING"
+            or scope.control.operation_mode().revision != row.mode_revision
+        ):
+            result.update(state="BLOCKED", reason="INDEPENDENT_CONTROL_CHANGED")
+        elif not row.started <= time() < row.started + spec.limits.wall_seconds:
+            result.update(state="BLOCKED", reason="MISSION_DEADLINE")
+        else:
+            with scope.journal.engine.connect() as conn:
+                initialized = inspect(conn).has_table("aqs_lab_selection")
+            if initialized:
+                try:
+                    state = self._runner(spec, scope, row).status()
+                    result.update(state=state.status, reason=state.reason)
+                except (ValueError, KeyError):
+                    result.update(state="BLOCKED", reason="MISSION_NOT_STARTED")
+            else:
+                result.update(state="BLOCKED", reason="MISSION_NOT_STARTED")
+        result["usage"]["dispatch_ticks"] = row.ticks
+        with scope.journal.engine.connect() as conn:
+            if inspect(conn).has_table("aqs_lab_model_calls"):
+                count, reserved, inputs, outputs = conn.execute(
+                    text("""SELECT COUNT(*), COALESCE(SUM(reserved_units),0),
+                    COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0)
+                    FROM aqs_lab_model_calls WHERE mission=:id"""),
+                    {"id": mission_id},
+                ).one()
+                result["usage"].update(
+                    model_calls=count,
+                    reserved_units=reserved,
+                    input_tokens=inputs,
+                    output_tokens=outputs,
+                )
+            if inspect(conn).has_table("aqs_lab_archives"):
+                refs = (
+                    conn.execute(
+                        text(
+                            "SELECT digest FROM aqs_lab_archives WHERE mission IN (:id,:second) ORDER BY mission"
+                        ),
+                        {"id": mission_id, "second": f"r2:{mission_id}"},
+                    )
+                    .scalars()
+                    .all()
+                )
+                result["round_refs"] = list(refs)
+                result["evidence_index"] = list(refs)
+        if row.ticks >= 8 * spec.limits.rounds and not result["round_refs"]:
+            result.update(state="BLOCKED", reason="MISSION_DISPATCH_LIMIT")
+        return result
+
+    def tick(self, mission_id: str) -> dict:
+        self._require(Action.ASSIGN_RESEARCH_TASK)
+        spec, scope, row = self._load(mission_id)
+        with scope.journal.engine.begin() as conn:
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
+            row = self._row(conn, mission_id)
+            if row.paused or row.busy or row.reason:
+                raise MissionServiceError("mission paused or interrupted")
+            _ModeBoundControl(scope.control, row.mode_revision).assert_allowed(conn, row.fence)
+            if (
+                time() >= row.started + spec.limits.wall_seconds
+                or row.ticks >= 8 * spec.limits.rounds
+            ):
+                raise MissionServiceError("mission dispatch limit exhausted")
+            conn.execute(
+                text(f"UPDATE {_TABLE} SET busy=1,ticks=ticks+1 WHERE mission=:id"),
+                {"id": mission_id},
+            )
+        # A crash leaves busy=1; do not automatically replay a possibly consumed tick.
+        try:
+            self._runner(spec, scope, row).tick()
+        except Exception:
+            with scope.journal.engine.begin() as conn:
+                conn.execute(
+                    text(f"UPDATE {_TABLE} SET reason='TICK_INTERRUPTED',busy=0 WHERE mission=:id"),
+                    {"id": mission_id},
+                )
+            raise
+        with scope.journal.engine.begin() as conn:
+            conn.execute(text(f"UPDATE {_TABLE} SET busy=0 WHERE mission=:id"), {"id": mission_id})
+        return self.status(mission_id)
+
+    def archive(self, mission_id: str) -> dict:
+        self._require(Action.VIEW_AUTHORIZED_PROGRESS)
+        spec, scope, row = self._load(mission_id)
+        result = self.status(mission_id)
+        runner = self._runner(spec, scope, row)
+        archives = []
+        with scope.journal.engine.connect() as conn:
+            initialized = inspect(conn).has_table("aqs_lab_selection")
+        for candidate in (runner, runner._second) if initialized else ():
+            if candidate is not None:
+                try:
+                    archives.append(candidate.archive())
+                except (KeyError, ValueError):
+                    break
+        result["archives"] = archives
+        result["round_refs"] = [a["digest"] for a in archives]
+        result["evidence_index"] = result["round_refs"]
+        return result
+
+    def run(self, spec: MissionSpec) -> dict:
+        self.start(spec)
+        for _ in range(8 * spec.limits.rounds):
+            result = self.archive(spec.mission_id)
+            if (
+                result["state"] in ("BLOCKED", "PAUSED")
+                or len(result["archives"]) == spec.limits.rounds
+                or (result["archives"] and result["state"] in ("NO_OP", "CANCELLED"))
+            ):
+                return result
+            self.tick(spec.mission_id)
+        result = self.archive(spec.mission_id)
+        if len(result["archives"]) < spec.limits.rounds and result["state"] not in (
+            "NO_OP",
+            "CANCELLED",
+            "BLOCKED",
+            "PAUSED",
+        ):
+            result.update(state="BLOCKED", reason="MISSION_DISPATCH_LIMIT")
+        return result
+
+    def _pause(self, mission_id, paused):
+        self._require(Action.PAUSE_ABNORMAL_TASK if paused else Action.ASSIGN_RESEARCH_TASK)
+        _, scope, _ = self._load(mission_id)
+        with scope.journal.engine.begin() as conn:
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
+            row = self._row(conn, mission_id)
+            if row.busy or row.reason:
+                raise MissionServiceError("cannot change an active or interrupted tick")
+            _ModeBoundControl(scope.control, row.mode_revision).assert_allowed(conn, row.fence)
+            conn.execute(
+                text(f"UPDATE {_TABLE} SET paused=:paused WHERE mission=:id"),
+                {"id": mission_id, "paused": int(paused)},
+            )
+        return self.status(mission_id)
+
+    def pause(self, mission_id):
+        return self._pause(mission_id, True)
+
+    def resume(self, mission_id):
+        return self._pause(mission_id, False)
+
+    def stop(self, mission_id):
+        self._require(Action.EMERGENCY_STOP)
+        _, scope, _ = self._load(mission_id)
+        SafetyControlApplication(scope.control, self._authorizer).request_emergency_stop(
+            self._credential, reason="LAB mission emergency stop"
+        )
+        return self.status(mission_id)
+
+    def execute(self, action, *, spec=None, mission_id=None, dry_run=False, mock=False):
+        if action == "plan" and dry_run and spec is not None:
+            return self.plan(spec)
+        if action in ("start", "run") and mock and spec is not None and not dry_run:
+            return self.start(spec) if action == "start" else self.run(spec)
+        if (
+            action in ("status", "archive", "tick", "pause", "resume", "stop")
+            and mission_id is not None
+            and not dry_run
+        ):
+            return getattr(self, action)(mission_id)
+        raise MissionServiceError("invalid mission operation")

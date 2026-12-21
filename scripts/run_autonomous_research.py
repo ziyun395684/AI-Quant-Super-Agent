@@ -2,11 +2,15 @@
 
 import argparse
 import json
+import os
+import sqlite3
+import sys
 from dataclasses import asdict
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from sqlalchemy import URL, create_engine
+from sqlalchemy.exc import SQLAlchemyError
 
 from poc.data.synthetic_ohlcv import FrozenOHLCVStore
 from poc.model_gateway.offline import Fixture, Outcome, Usage
@@ -14,7 +18,7 @@ from poc.research.feedback_semantics import feedback_blocks_selection
 from poc.research.lab_mission import VALUE_DIMENSIONS, LabMission
 from poc.scheduler.agent_roster import AgentId
 from poc.scheduler.task_journal import SyntheticTaskJournal
-from poc.security.control import SafetyControl
+from poc.security.control import OperationBlocked, SafetyControl
 
 
 def _mock(request, messages):
@@ -87,7 +91,211 @@ def _mock(request, messages):
     return Fixture(Outcome.RESPONSE, "review", json.dumps(body), Usage(0, 0))
 
 
-def main(argv=None) -> None:
+def _spec_main(argv: list[str]) -> int:
+    """V3.3 entry. The operator registry is separate from untrusted MissionSpec."""
+    from poc.research.mission_service import LabHostScope, MissionService, MissionServiceError
+    from poc.research.mission_spec import MissionSpecError, load_mission_spec
+    from poc.security.authz import Principal, Role, ServerAuthorizer
+
+    class SpecParser(argparse.ArgumentParser):
+        def error(self, message):
+            raise ValueError("INVALID_CLI_ARGUMENTS")
+
+    parser = SpecParser(description="V3.3 Mission specification entry", allow_abbrev=False)
+    parser.add_argument(
+        "action",
+        choices=("plan", "start", "tick", "run", "status", "archive", "pause", "resume", "stop"),
+    )
+    parser.add_argument("--spec", type=Path)
+    parser.add_argument("--mission")
+    parser.add_argument("--mock", action="store_true")
+    parser.add_argument("--dry-run", action="store_true")
+    args = None
+    spec = None
+    engine = None
+    try:
+        args = parser.parse_args(argv)
+        if args.spec:
+            spec = load_mission_spec(args.spec)
+        if args.action in {"plan", "run", "start"} and spec is None:
+            raise ValueError("SPEC_REQUIRED")
+        if args.action not in {"plan", "run", "start"} and not args.mission:
+            raise ValueError("MISSION_REQUIRED")
+        if args.dry_run and args.action != "plan":
+            raise ValueError("DRY_RUN_PLAN_ONLY")
+        if args.action in {"run", "start"} and not args.mock:
+            raise ValueError("EXPLICIT_MOCK_REQUIRED")
+        if args.mission and spec and args.mission != spec.mission_id:
+            raise ValueError("MISSION_ID_MISMATCH")
+        refs = {
+            "pool_ref": "fixture-stock-v33",
+            "calendar_ref": "fixture-calendar-v33",
+            "clock_policy_ref": "rolling-split-v2",
+            "execution_ref": "next-close-fixture-v2",
+            "evaluation_ref": "provisional-v33",
+        }
+        # The built-in registry has metadata only: plan does not provision a single file.
+        first = datetime(2026, 10, 1, 7, tzinfo=UTC)
+        scope = LabHostScope(
+            **refs,
+            symbols=("000001", "000002", "000003"),
+            calendar=tuple(first + timedelta(days=i) for i in range(72)),
+            evaluation_config=Path(__file__).resolve().parents[1]
+            / "config/evaluation_defaults.json",
+        )
+        authorizer = None
+        credential = None
+        host_path = os.environ.get("AQS_V33_LAB_HOST")
+        if host_path:
+            host_file = Path(host_path).resolve(strict=True)
+            host = json.loads(host_file.read_text(encoding="utf-8"))
+            if (
+                not isinstance(host, dict)
+                or set(host)
+                != {
+                    "schema",
+                    "symbols",
+                    "calendar",
+                    "root",
+                    "database",
+                    "snapshots",
+                    "evaluation_config",
+                }
+                or host["schema"] != "AQS.LocalFixtureHost.v1"
+            ):
+                raise ValueError("INVALID_LOCAL_FIXTURE_HOST")
+            calendar = tuple(datetime.fromisoformat(day) for day in host["calendar"])
+            options = dict(
+                refs,
+                symbols=tuple(host["symbols"]),
+                calendar=calendar,
+                evaluation_config=(host_file.parent / host["evaluation_config"]),
+            )
+            if args.action == "plan":
+                database = (host_file.parent / host["database"]).resolve()
+                options.update(
+                    root=(host_file.parent / host["root"]).resolve(),
+                    snapshot_path=(host_file.parent / host["snapshots"]).resolve(),
+                )
+                if database.is_file():
+                    engine = create_engine(
+                        URL.create("sqlite", database=str(database)),
+                        creator=lambda: sqlite3.connect(database.as_uri() + "?mode=ro", uri=True),
+                    )
+                    options["journal"] = SyntheticTaskJournal(engine)
+            else:
+
+                def existing(key: str) -> Path:
+                    return (host_file.parent / host[key]).resolve(strict=True)
+
+                database, snapshots = existing("database"), existing("snapshots")
+                root, evaluation = existing("root"), existing("evaluation_config")
+                if (
+                    not database.is_file()
+                    or not snapshots.is_file()
+                    or not root.is_dir()
+                    or not evaluation.is_file()
+                ):
+                    raise ValueError("PREPROVISIONED_FIXTURE_REQUIRED")
+                engine = create_engine(URL.create("sqlite", database=str(database)))
+                options.update(
+                    root=root,
+                    journal=SyntheticTaskJournal(engine),
+                    control=SafetyControl(engine, services=("scheduler",)),
+                    store=FrozenOHLCVStore(snapshots),
+                    mock=_mock,
+                    evaluation_config=evaluation,
+                )
+                # Explicit local fixture registration by the trusted CLI operator, not a
+                # request-supplied role or production identity. No external transport exists.
+                credential = "local-fixture-operator"
+                principal = Principal("V33_LOCAL_FIXTURE", Role.HUMAN_ADMIN, "LOCAL_FIXTURE_ONLY")
+                authorizer = ServerAuthorizer(
+                    lambda token: principal if token == credential else None
+                )
+            scope = LabHostScope(**options)
+        service = MissionService((scope,), authorizer=authorizer, credential=credential)
+        result = service.execute(
+            args.action, spec=spec, mission_id=args.mission, dry_run=args.dry_run, mock=args.mock
+        )
+        print(json.dumps(result, ensure_ascii=False))
+        return (
+            0
+            if args.action in {"plan", "status", "stop"}
+            or result["state"] not in {"BLOCKED", "REJECTED", "FAILED"}
+            else 4
+            if result["state"] == "BLOCKED"
+            else 2
+            if result["state"] == "REJECTED"
+            else 3
+        )
+    except (
+        MissionSpecError,
+        MissionServiceError,
+        ValueError,
+        PermissionError,
+        OperationBlocked,
+    ) as exc:
+        print(
+            json.dumps(
+                {
+                    "schema": "MissionResult.v33",
+                    "mission_id": spec.mission_id if spec else (args.mission if args else None),
+                    "run_id": None,
+                    "state": "REJECTED",
+                    "reason": str(exc),
+                    "model_source": spec.model_source if spec else None,
+                    "data_kind": spec.data_kind if spec else None,
+                    "round_refs": [],
+                    "usage": {},
+                    "gate_states": {},
+                    "admitted_count": 0,
+                    "next_wakeup": None,
+                    "evidence_index": [],
+                }
+            )
+        )
+        return 2
+    except (OSError, RuntimeError, KeyError, TypeError, SQLAlchemyError, sqlite3.Error):
+        print(
+            json.dumps(
+                {
+                    "schema": "MissionResult.v33",
+                    "mission_id": spec.mission_id if spec else (args.mission if args else None),
+                    "run_id": None,
+                    "state": "FAILED",
+                    "reason": "HOST_OR_RUNTIME_UNAVAILABLE",
+                    "model_source": spec.model_source if spec else None,
+                    "data_kind": spec.data_kind if spec else None,
+                    "round_refs": [],
+                    "usage": {},
+                    "gate_states": {},
+                    "admitted_count": 0,
+                    "next_wakeup": None,
+                    "evidence_index": [],
+                }
+            )
+        )
+        return 3
+    finally:
+        if engine is not None:
+            engine.dispose()
+
+
+def main(argv=None) -> int | None:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    # Legacy scripts retain their exact invocation and result semantics.
+    if (
+        "--spec" in argv
+        or any(arg.startswith("--spec=") for arg in argv)
+        or (argv and argv[0] in {"plan", "pause", "resume", "stop"})
+        or (
+            ("--mission" in argv or any(arg.startswith("--mission=") for arg in argv))
+            and "--database" not in argv
+            and not any(arg.startswith("--database=") for arg in argv)
+        )
+    ):
+        return _spec_main(argv)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("run", "start", "tick", "status", "archive"))
     parser.add_argument("--mock", action="store_true", required=True)
@@ -169,4 +377,4 @@ def main(argv=None) -> None:
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

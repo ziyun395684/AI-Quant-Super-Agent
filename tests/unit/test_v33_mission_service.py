@@ -1,0 +1,264 @@
+import json
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+
+import pytest
+
+from poc.research.mission_service import LabHostScope, MissionService, MissionServiceError
+from poc.research.mission_spec import parse_mission_spec
+
+
+def spec(**changes):
+    raw = {
+        "schema": "MissionSpec.v33",
+        "mission_id": "v33-test",
+        "mode": "AUTONOMOUS",
+        "market": "STOCK",
+        "periods": ["1d"],
+        "model_source": "MOCK",
+        "data_kind": "SYNTHETIC",
+        "pool_ref": "fixture-stock-v33",
+        "calendar_ref": "fixture-calendar-v33",
+        "clock_policy_ref": "rolling-split-v2",
+        "execution_ref": "next-close-fixture-v2",
+        "evaluation_ref": "provisional-v33",
+        "memory_mode": "VALIDATED_PLUS_OWN_PREVIOUS",
+        "limits": {
+            "rounds": 1,
+            "candidate_count": 1,
+            "strategy_trials_per_round": 1,
+            "max_compute_runs": 120,
+            "model_calls_per_round": 12,
+            "tokens_per_round": 9000,
+            "repair_per_artifact": 1,
+            "concurrency": 1,
+            "wall_seconds": 1800,
+            "cost_minor": 0,
+        },
+        "allow_real_transport": False,
+        "allow_blind": False,
+        "allow_live_orders": False,
+    }
+    raw.update(changes)
+    return parse_mission_spec(json.dumps(raw))
+
+
+def scope():
+    calendar = tuple(datetime(2025, 1, 1, tzinfo=UTC) + timedelta(days=i) for i in range(40))
+    return LabHostScope(
+        "fixture-stock-v33",
+        "fixture-calendar-v33",
+        "rolling-split-v2",
+        "next-close-fixture-v2",
+        "provisional-v33",
+        ("000001",),
+        calendar,
+    )
+
+
+def test_v33_t07_plan_read_only(tmp_path):
+    service = MissionService((scope(),))
+    result = service.plan(spec())
+    assert result["state"] == "PLANNED"
+    assert result["plan"]["windows"][0]["train"][-1] < result["plan"]["windows"][0]["oos"][0]
+    assert not list(tmp_path.iterdir())
+    with pytest.raises(MissionServiceError):
+        service.plan(spec(pool_ref="unknown"))
+
+
+def test_v33_t07_reject_capacity_and_modes():
+    service = MissionService((scope(),))
+    configuration = spec()
+    assert (
+        service.plan(replace(configuration, limits=replace(configuration.limits, rounds=3)))[
+            "state"
+        ]
+        == "BLOCKED"
+    )
+    assert (
+        service.plan(
+            replace(configuration, limits=replace(configuration.limits, tokens_per_round=1))
+        )["state"]
+        == "BLOCKED"
+    )
+    assert service.plan(spec(mode="GUIDED"))["state"] == "BLOCKED"
+    assert service.plan(spec(mode="APPROVAL"))["state"] == "BLOCKED"
+    with pytest.raises((PermissionError, MissionServiceError)):
+        service.start(configuration)
+
+
+def test_v33_t07_insufficient_calendar():
+    service = MissionService((replace(scope(), calendar=scope().calendar[:3]),))
+    assert service.plan(spec())["state"] == "BLOCKED"
+
+
+@pytest.fixture
+def provisioned(tmp_path):
+    from sqlalchemy import create_engine
+
+    from poc.data.local_daily import SHANGHAI
+    from poc.data.synthetic_ohlcv import FrozenOHLCVStore
+    from poc.model_gateway.offline import Fixture, Outcome, Usage
+    from poc.scheduler.agent_roster import AgentId
+    from poc.scheduler.task_journal import SyntheticTaskJournal
+    from poc.security.authz import Principal, Role, ServerAuthorizer
+    from poc.security.control import SafetyControl
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'tasks.db'}")
+    journal = SyntheticTaskJournal(engine)
+    journal.initialize()
+    control = SafetyControl(engine, services=("scheduler",), local_fixture=True)
+    control.initialize()
+    control.acknowledge_stopped(service_id="scheduler", fencing_token=0)
+    control.recover(actor="fixture", reason="offline", human_confirmed=True)
+    root = tmp_path / "data"
+    root.mkdir()
+    calendar = tuple(
+        datetime(2025, 1, 1, 15, tzinfo=SHANGHAI) + timedelta(days=i) for i in range(40)
+    )
+    rows = [f"{d.date()},000001,{p},{p},{p},{p},100\n" for d, p in zip(calendar, range(10, 50))]
+    (root / "000001.csv").write_text(
+        "日期,股票代码,开盘,收盘,最高,最低,成交量\n" + "".join(rows), encoding="utf-8"
+    )
+    seen = []
+
+    def mock(req, messages):
+        seen.append(req.role)
+        if req.role is AgentId.A01:
+            body = {"ref": req.refs[0]}
+        elif req.role is AgentId.A00:
+            body = {"decision": "SELECT", "ref": req.refs[0]}
+        elif req.role is AgentId.A02:
+            body = {"ref": req.refs[0], "method": "MOMENTUM"}
+        else:
+            body = {"operator": json.loads(messages[-1].content)["operator"], "window": 2}
+        return Fixture(Outcome.RESPONSE, "review", json.dumps(body), Usage(5, 5))
+
+    host = replace(
+        scope(),
+        calendar=calendar,
+        root=root,
+        journal=journal,
+        control=control,
+        store=FrozenOHLCVStore(tmp_path / "bars.db"),
+        mock=mock,
+    )
+    authorizer = ServerAuthorizer(
+        lambda credential: (
+            Principal("fixture", Role.HUMAN_ADMIN, "fixture")
+            if credential == "local-fixture"
+            else None
+        )
+    )
+    yield host, authorizer, seen
+    engine.dispose()
+
+
+def test_v33_t07_actual_run_and_binding(provisioned):
+    host, auth, seen = provisioned
+    service = MissionService((host,), auth, "local-fixture")
+    assert service.start(spec())["state"] == "READY"
+    assert service.pause("v33-test")["state"] == "PAUSED"
+    with pytest.raises(MissionServiceError):
+        service.tick("v33-test")
+    assert not seen
+    # Reconstruct the service; pause, configuration and dispatch counters persist.
+    service = MissionService((host,), auth, "local-fixture")
+    assert service.status("v33-test")["state"] == "PAUSED"
+    with pytest.raises(MissionServiceError):
+        service.start(replace(spec(), limits=replace(spec().limits, wall_seconds=3600)))
+    assert service.resume("v33-test")["state"] == "READY"
+    result = service.run(spec())
+    assert result["archives"] and result["round_refs"]
+    assert result["state"] == "BACKTESTED"
+    assert seen
+    assert result["admitted_count"] == 0
+    assert result["usage"]["cost_minor"] == 0
+    assert (
+        service.plan(spec(mission_id="other"))["plan"]["windows"][0]["train"][0]
+        > service.plan(spec())["plan"]["windows"][0]["oos"][-1]
+    )
+    assert service.stop("v33-test")["state"] == "BLOCKED"
+    assert host.control.snapshot().status == "STOPPING"
+
+
+def test_v33_t07_actual_mode_change_blocks_dispatch(provisioned):
+    from poc.security.application import SafetyControlApplication
+    from poc.security.control import OperationBlocked
+
+    host, auth, seen = provisioned
+    service = MissionService((host,), auth, "local-fixture")
+    denied = MissionService((host,), auth, "wrong")
+    with pytest.raises(PermissionError):
+        denied.start(spec())
+    service.start(spec())
+    app = SafetyControlApplication(host.control, auth)
+    app.switch_global_mode("local-fixture", mode="APPROVAL", reason="fixture", confirmed=True)
+    with pytest.raises(OperationBlocked):
+        service.tick("v33-test")
+    assert not seen
+    assert service.status("v33-test")["state"] == "BLOCKED"
+    with pytest.raises(MissionServiceError):
+        service.start(spec(mode="APPROVAL"))
+    app.switch_global_mode("local-fixture", mode="AUTONOMOUS", reason="fixture", confirmed=True)
+    with pytest.raises(OperationBlocked):
+        service.tick("v33-test")
+    assert not seen
+
+
+def test_v33_t07_plan_existing_binding_is_read_only(provisioned):
+    from pathlib import Path
+
+    host, auth, seen = provisioned
+    service = MissionService((host,), auth, "local-fixture")
+    service.start(spec())
+    database = Path(host.journal.engine.url.database)
+    before = database.read_bytes(), host.store.path.read_bytes()
+    assert service.plan(spec())["state"] == "PLANNED"
+    assert (database.read_bytes(), host.store.path.read_bytes()) == before
+    assert not seen
+
+
+def test_v33_t07_deadline_not_reset_by_restart(provisioned, monkeypatch):
+    import poc.research.mission_service as module
+
+    host, auth, seen = provisioned
+    service = MissionService((host,), auth, "local-fixture")
+    clock = module.time()
+    monkeypatch.setattr(module, "time", lambda: clock)
+    service.start(spec())
+    monkeypatch.setattr(module, "time", lambda: clock + 1801)
+    service = MissionService((host,), auth, "local-fixture")
+    assert service.status("v33-test")["reason"] == "MISSION_DEADLINE"
+    from poc.security.control import OperationBlocked
+
+    with pytest.raises(OperationBlocked):
+        service.start(spec())
+    with pytest.raises(MissionServiceError):
+        service.tick("v33-test")
+    assert not seen
+
+
+def test_v33_t07_mode_change_during_mock_blocks_publication(provisioned):
+    from sqlalchemy import text
+
+    from poc.security.application import SafetyControlApplication
+    from poc.security.control import OperationBlocked
+
+    host, auth, seen = provisioned
+    app = SafetyControlApplication(host.control, auth)
+    original = host.mock
+
+    def change_mode(req, messages):
+        reply = original(req, messages)
+        app.switch_global_mode("local-fixture", mode="GUIDED", reason="fixture", confirmed=True)
+        return reply
+
+    service = MissionService((replace(host, mock=change_mode),), auth, "local-fixture")
+    service.start(spec())
+    with pytest.raises(OperationBlocked):
+        service.tick("v33-test")
+    assert len(seen) == 1
+    with host.journal.engine.connect() as conn:
+        assert conn.execute(text("SELECT status FROM aqs_lab_model_calls")).scalar() == "RESERVED"
+    assert service.status("v33-test")["state"] == "BLOCKED"

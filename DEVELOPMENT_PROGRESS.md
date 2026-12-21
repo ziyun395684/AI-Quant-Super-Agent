@@ -1,3 +1,9 @@
+## 2026-12-21 — V3.3 T07 版本化 Mission 规格与运行入口（DEV PASS）
+
+- 基线 `e960371`。新增 `poc/research/mission_spec.py` 严格不可变规格、`poc/research/mission_service.py` 复用 LAB 任务与独立控制；新 CLI 由可信宿主注册表（本地 `AQS_V33_LAB_HOST`，`AQS.LocalFixtureHost.v1`）提供数据、控制账本、日历与策略引用，Mission JSON 不接受任意路径、标的、日期、命令或凭证。默认样例仅元数据干跑；预置宿主的干跑以 SQLite 只读连接读取消费窗口，库字节不变。
+- 绑定摘要、run_id、窗口消费、持久截止/派发限额和模式版本；同 ID 异配置拒绝。实际 V2 单轮 CLI 无聊天运行 BACKTESTED，4 Mock 调用、6 tick、零费用/资产，归档及状态可回读，重复启动无新任务；下一计划在前轮 OOS 后自动分配。独立 STOP、暂停/继续、过期及模式切换阻断均有实测。当前限定 STOCK/SYNTHETIC/MOCK AUTONOMOUS、最多两轮/每轮单策略，GUIDED 无方向、APPROVAL 无绑定批准拒绝；不宣告完整模式、三轮或真实模型已接线。
+- p311 Python 3.11.17：规格/服务/CLI 合并定向 `-k v33_t07` 132 passed；受影响旧 CLI 回归 19 passed；最终 CLI 控制退出码复验 5 passed（含于定向范围）。初始缺模块收集错误及 CLI 2 failed 红测保留。Ruff 7 文件 check/format、OpenSpec strict 通过。完整命令、退出码、原始归档、样例计划和 JUnit 见 [收据](artifacts/v33/T07/T07-20261221/result.json)。正式 G6/G7、真实模型、真实数据、进程硬杀、完整模式联验 NOT_RUN；未扩大权限。下一项 T08，等待用户指令，不推送。
+
 ## 2026-12-21 — V3.3 T06 历史安全扫描与证据边界（PASS）
 
 - 用户解除 T06 暂停，基线 `bef0ebc`（用户确认独立复核及远端 CI 均通过）。非浅仓库全部可达历史 248 commits，当前跟踪 756 文件，原扫描虽 exit 0 但三个隔离 Git 红测实际漏报（3 failed/1 passed）。仅记录规则、路径、短提交及处置；15 个匹配对应 13 个许可组合，其中 `2d4f2a0` 11 个测试匹配、`c6fb4c9` 两个合成负例匹配、`f1a3e6f` 一个负例文档匹配、`d775b34` 一个 B03 已轮换凭证。AST/夹具声明、T02 和 B03 记录核对来源，未读秘密文件、未输出匹配值、未改历史。
