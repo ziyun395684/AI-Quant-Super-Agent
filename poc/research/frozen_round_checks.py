@@ -346,7 +346,19 @@ def _check_write_failure(archive, node):
         "backtest": "RESULT",
     }[node["key"]]
     code = detail["code"]
+    if (
+        node["key"] == "strategy"
+        and archive.get("schema") == opportunity_search.SCHEMA
+        and code in ("TRAINING_PREPARE_ERROR", "TRAINING_STORAGE_ERROR")
+    ):
+        stage = "TRAINING_PREPARE" if code == "TRAINING_PREPARE_ERROR" else "TRAINING_RECEIPT"
     expected = {"stage": stage, "code": code}
+    if stage == "TRAINING_RECEIPT":
+        record = archive["exploration"]["training_receipt"]
+        _require(record["state"] == "WRITE_FAILED", "uncommitted training receipt")
+        expected["receipt_digest"] = record["digest"]
+    if stage == "TRAINING_PREPARE":
+        _require(archive["exploration"]["comparison"] is None, "comparison before training")
     if stage == "RESULT":
         tag = sha256(archive["mission_id"].encode()).hexdigest()[:10].upper()
         expected["attempt_id"] = f"SYNTH-V33-{tag}-{archive['round_no']}"
@@ -358,23 +370,26 @@ def _check_write_failure(archive, node):
         _require(call["status"] == "SETTLED", "proposal before failed write")
     summary = f"UNKNOWN_FAULT:{code}"
     _require(
-        archive.get("schema") in ("AutonomousRoundArchive.v4", opportunity_search.SCHEMA)
+        archive.get("schema") in ("AutonomousRoundArchive.v4", *opportunity_search.SCHEMAS)
         and archive["reason"] == "UNKNOWN_FAULT"
         and archive["failure_codes"] == [code]
-        and code
-        in {
-            "DUPLICATE_STAGE",
-            "EXECUTION_CONFLICT",
-            "LINEAGE_STORAGE_ERROR",
-            "LINEAGE_LINK_MISMATCH",
-            "UNKNOWN_EXECUTION",
-            "STAGE_ORDER_INVALID",
-            "TAMPERED",
-            "INVALID_PAYLOAD",
-            "INVALID_DIGEST",
-            "DIGEST_MISMATCH",
-            "INVALID_CONTRACT",
-        }
+        and (
+            stage in ("TRAINING_PREPARE", "TRAINING_RECEIPT")
+            or code
+            in {
+                "DUPLICATE_STAGE",
+                "EXECUTION_CONFLICT",
+                "LINEAGE_STORAGE_ERROR",
+                "LINEAGE_LINK_MISMATCH",
+                "UNKNOWN_EXECUTION",
+                "STAGE_ORDER_INVALID",
+                "TAMPERED",
+                "INVALID_PAYLOAD",
+                "INVALID_DIGEST",
+                "DIGEST_MISMATCH",
+                "INVALID_CONTRACT",
+            }
+        )
         and detail == expected
         and node["summary"] == summary
         and node["result_digest"] == failure_result(f"{summary}:{_digest(detail)}").digest,
@@ -469,6 +484,10 @@ def _check_terminal(archive):
             return
         if reason == "UNKNOWN_FAULT":
             _require(
+                codes[0] not in ("TRAINING_PREPARE_ERROR", "TRAINING_STORAGE_ERROR"),
+                "missing training failure evidence",
+            )
+            _require(
                 last["summary"].startswith("UNKNOWN_FAULT:")
                 and last["result_digest"] == failure_result(last["summary"]).digest,
                 "unknown fault digest",
@@ -505,7 +524,7 @@ def _check_terminal(archive):
             if key == "hypothesis"
             else reason
         )
-        if key == "strategy" and archive.get("schema") == opportunity_search.SCHEMA:
+        if key == "strategy" and archive.get("schema") in opportunity_search.SCHEMAS:
             summary = opportunity_search.strategy_summary(
                 reason, archive["exploration"]["comparison"]
             )
@@ -516,7 +535,7 @@ def _check_terminal(archive):
         if key == "pool":
             empty = (
                 opportunity_search.pool_digest(archive["pool_ref"], None, archive["exploration"])
-                if archive.get("schema") == opportunity_search.SCHEMA
+                if archive.get("schema") in opportunity_search.SCHEMAS
                 else failure_result(f"{reason}:{reason}").digest
             )
             _require(last["result_digest"] == empty, "empty pool")
@@ -534,7 +553,7 @@ def _check_terminal(archive):
         )
     elif key == "hypothesis":
         _require(
-            archive.get("schema") in ("AutonomousRoundArchive.v4", opportunity_search.SCHEMA)
+            archive.get("schema") in ("AutonomousRoundArchive.v4", *opportunity_search.SCHEMAS)
             and status == "NO_OP"
             and reason in ("NO_NEW_EVIDENCE", "LEGACY_EVIDENCE_UNKNOWN")
             and codes == [reason]
@@ -559,7 +578,10 @@ def _check_terminal(archive):
             "strategy": ("NO_OP", "INEFFECTIVE_REVISION"),
             "archive": ("FAILED", "A09_REJECTED"),
         }
-        if archive.get("schema") == opportunity_search.SCHEMA and reason in opportunity_search.STOP:
+        if (
+            archive.get("schema") in opportunity_search.SCHEMAS
+            and reason in opportunity_search.STOP
+        ):
             expected["strategy"] = ("NO_OP", reason)
         _require(expected.get(key) == (status, reason) and codes == [reason], "terminal node")
 
@@ -646,7 +668,7 @@ def _check_failed_call(archive, node, calls):
     reason = node["terminal_reason"]
     call = calls.get(role)
     # Training arms and the OOS attempt share the mission's compute ceiling.
-    if role == "A04" and archive.get("schema") == opportunity_search.SCHEMA:
+    if role == "A04" and archive.get("schema") in opportunity_search.SCHEMAS:
         required = opportunity_search.required_compute(archive, calls)
     elif (
         role == "A04"
@@ -777,7 +799,7 @@ def _check_settled_call(archive, node, call, request, messages, input_cap):
     ):
         _require(
             (
-                archive.get("schema") == opportunity_search.SCHEMA
+                archive.get("schema") in opportunity_search.SCHEMAS
                 and call["role"] == "A04"
                 and archive["reason"] == "STRATEGY_REJECTED"
             )

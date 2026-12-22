@@ -59,21 +59,44 @@ def _expression(node: list, *, structure: bool, negate: bool = False) -> list:
     return [op, *children]
 
 
-def _identity(spec: dict, *, structure: bool) -> str:
+def _identity(spec: dict, *, structure: bool, effective_holding: int | None = None) -> str:
     tree = dict(spec)
     for field in ("entry", "exit"):
         tree[field] = _expression(spec[field], structure=structure)
     if structure:
         tree.pop("max_holding_sessions", None)
         tree["sizing"] = {"kind": spec["sizing"]["kind"]}
+    elif effective_holding is not None:
+        tree["max_holding_sessions"] = effective_holding
     else:
         tree.setdefault("max_holding_sessions", ss.MAX_HELD_SESSIONS)
     return _digest(tree)
 
 
-def logic_key(spec: object) -> str:
-    """Strategy identity including actual parameters, independent of mission and title."""
-    return _identity(ss.validate_strategy_spec(spec), structure=False)
+def _validated_training(
+    spec: object, hypothesis: dict, scope: runtime.SearchScope
+) -> tuple[dict, int]:
+    proposal = hypothesis_from_raw(hypothesis, allowed_refs=scope.allowed_features)
+    validated = runtime._compile_checked_spec(proposal, scope, spec).spec
+    holding = runtime.effective_holding_sessions(validated, training_config(), proposal, scope)
+    return validated, holding
+
+
+def training_holding(spec: object, hypothesis: dict, scope: runtime.SearchScope) -> int:
+    """Reconstruct a training receipt's binding limit without running a probe."""
+    return _validated_training(spec, hypothesis, scope)[1]
+
+
+def logic_key(
+    spec: object, *, hypothesis: dict | None = None, scope: runtime.SearchScope | None = None
+) -> str:
+    """Key the executable proposal. Bare specs retain the v1 declared-limit identity."""
+    if hypothesis is None and scope is None:
+        return _identity(ss.validate_strategy_spec(spec), structure=False)
+    if hypothesis is None or scope is None:
+        raise ValueError("training identity requires both hypothesis and scope")
+    validated, holding = _validated_training(spec, hypothesis, scope)
+    return _identity(validated, structure=False, effective_holding=holding)
 
 
 def structure_key(spec: object) -> str:
@@ -139,9 +162,15 @@ def _position(row: dict) -> tuple[int, int]:
 
 
 def compare_training(
-    spec: object, control: object, hypothesis: dict, bars: list[dict], scope: runtime.SearchScope
+    spec: object,
+    control: object,
+    hypothesis: dict,
+    bars: list[dict],
+    scope: runtime.SearchScope,
+    *,
+    legacy: bool = False,
 ) -> dict:
-    """Replay both approved arms on the same already-frozen training partition."""
+    """Replay frozen training arms, retaining v1 declared-limit keys for old archives."""
     proposal = hypothesis_from_raw(hypothesis, allowed_refs=scope.allowed_features)
     # Compile both before either run incurs a computation.
     proposed = runtime._compile_checked_spec(proposal, scope, spec)
@@ -170,8 +199,12 @@ def compare_training(
     size = len(valid)
     signal = sum(_signals(a) == _signals(b) for a, b in valid) / size if size else None
     behavior = sum(_position(a) == _position(b) for a, b in valid) / size if size else None
-    key = _identity(proposed.spec, structure=False)
-    prior_key = _identity(reference.spec, structure=False)
+    holding = runtime.effective_holding_sessions(proposed.spec, config, proposal, scope)
+    control_holding = runtime.effective_holding_sessions(reference.spec, config, proposal, scope)
+    key = _identity(proposed.spec, structure=False, effective_holding=None if legacy else holding)
+    prior_key = _identity(
+        reference.spec, structure=False, effective_holding=None if legacy else control_holding
+    )
     shape = _identity(proposed.spec, structure=True)
     prior_shape = _identity(reference.spec, structure=True)
 
@@ -192,8 +225,8 @@ def compare_training(
     # Ranking only. Even identical behavior for a different tree retains half
     # its original weight. Unavailable sessions cannot inflate agreement.
     priority = 1 / (1 + max(signal, behavior)) if size else None
-    return {
-        "schema": "TrainingComparison.v1",
+    result = {
+        "schema": "TrainingComparison.v1" if legacy else "TrainingComparison.v2",
         "spec": proposed.spec,
         "control": reference.spec,
         "spec_digest": proposed.digest,
@@ -222,3 +255,6 @@ def compare_training(
         "novel_logic": reason == "NEW_LOGIC",
         "reason": reason,
     }
+    if not legacy:
+        result.update(effective_holding=holding, control_effective_holding=control_holding)
+    return result

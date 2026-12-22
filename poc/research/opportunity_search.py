@@ -11,12 +11,20 @@ from datetime import datetime
 from hashlib import sha256
 
 from poc.model_gateway.research_roles_v2 import RoleRequestV2, messages_for, role_reservation
+from poc.research import opportunity_usage
 from poc.research.hypothesis_contract import rank_opportunities, score_opportunity
-from poc.research.opportunity_probe import compare_training, logic_key
-from poc.research.strategy_spec_v2 import DEFAULT_REGISTRY
+from poc.research.opportunity_probe import (
+    compare_training,
+    logic_key,
+    structure_key,
+    training_holding,
+)
+from poc.research.strategy_spec_v2 import DEFAULT_REGISTRY, MAX_HELD_SESSIONS, MAX_INT, MAX_WINDOW
 from poc.scheduler.agent_roster import AgentId
 
-SCHEMA = "AutonomousRoundArchive.v5"
+LEGACY_SCHEMA = "AutonomousRoundArchive.v5"
+SCHEMA = "AutonomousRoundArchive.v6"
+SCHEMAS = (LEGACY_SCHEMA, SCHEMA)
 STOP = frozenset({"DUPLICATE_LOGIC", "INSUFFICIENT_HISTORY", "FACTOR_FAILED"})
 _TRAINING = """CREATE TABLE IF NOT EXISTS aqs_training_trials(
     scope TEXT NOT NULL, symbol TEXT NOT NULL, cutoff TEXT NOT NULL,
@@ -30,8 +38,11 @@ def digest(value):
     ).hexdigest()
 
 
-def scope_key(pool, execution, evaluation):
-    return digest(["STOCK", "1d", pool, execution, evaluation, "LAB_OFFLINE", "training-v1"])
+def scope_key(pool, execution, evaluation, *, legacy=False):
+    # v1 receipts do not prove which hypothesis bound was enforced. Do not
+    # infer a holding horizon from coincidental fills in a historical trace.
+    version = "training-v1" if legacy else "training-v2"
+    return digest(["STOCK", "1d", pool, execution, evaluation, "LAB_OFFLINE", version])
 
 
 def _receipt(row):
@@ -148,6 +159,11 @@ def _grade(comparison, peers, same_structure):
 def _training_receipt(scope_id, symbol, cutoff, evidence, execution, pattern, comparison):
     return {
         "scope": scope_id,
+        **(
+            {"effective_holding": comparison["effective_holding"]}
+            if comparison["schema"] == "TrainingComparison.v2"
+            else {}
+        ),
         "symbol": symbol,
         "cutoff": cutoff,
         "logic_key": comparison["logic_key"],
@@ -162,9 +178,20 @@ def _training_receipt(scope_id, symbol, cutoff, evidence, execution, pattern, co
     }
 
 
-def run_comparison(db, *, scope_id, pool, candidate, execution, spec, hypothesis, bars, scope):
+def _check_identity(record, logic, shape, holding):
+    if record["logic_key"] == logic and (
+        record["structure_key"] != shape or record["effective_holding"] != holding
+    ):
+        raise ValueError("inconsistent training identity")
+
+
+def run_comparison(
+    db, *, scope_id, pool, candidate, execution, spec, hypothesis, bars, scope, progress
+):
     """Serialize the scientific check and both training runs before any OOS access."""
-    key = logic_key(spec)
+    key = logic_key(spec, hypothesis=hypothesis, scope=scope)
+    shape = structure_key(spec)
+    holding = training_holding(spec, hypothesis, scope)
     evidence = candidate.data_digest
     with closing(sqlite3.connect(db)) as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -176,13 +203,13 @@ def run_comparison(db, *, scope_id, pool, candidate, execution, spec, hypothesis
         if row:
             existing = _receipt(row)
             validate_prior(existing, scope_id, candidate.symbol, candidate.as_of)
+            _check_identity(existing, key, shape, holding)
             return {
                 "duplicate": True,
                 "logic_key": key,
                 "evidence_digest": evidence,
                 "source": existing,
             }
-        comparison = compare_training(spec, ablation(spec), hypothesis, bars, scope)
         cutoff = candidate.as_of.isoformat()
         peers = []
         prior = None
@@ -196,13 +223,18 @@ def run_comparison(db, *, scope_id, pool, candidate, execution, spec, hypothesis
         ):
             trial = _receipt(row)
             validate_prior(trial, scope_id, trial["symbol"], candidate.as_of)
+            _check_identity(trial, key, shape, holding)
             if trial["symbol"] == candidate.symbol and trial["evidence_digest"] == evidence:
                 peers.append(trial)
-            if trial["structure_key"] == comparison["structure_key"] and (
+            if trial["structure_key"] == shape and (
                 prior is None or (prior["logic_key"] != key and trial["logic_key"] == key)
             ):
                 prior = trial
+        comparison = compare_training(spec, ablation(spec), hypothesis, bars, scope)
         _grade(comparison, peers, prior)
+        # Preserve completed work outside the SQLite transaction. Only rows
+        # visible after commit are eligible for future scientific comparisons.
+        progress["comparison"] = comparison
         receipt = _training_receipt(
             scope_id,
             candidate.symbol,
@@ -212,7 +244,9 @@ def run_comparison(db, *, scope_id, pool, candidate, execution, spec, hypothesis
             observations(bars)["pattern"],
             comparison,
         )
-        conn.execute(
+        checksum = digest(receipt)
+        progress["training_receipt"] = {"state": "WRITE_FAILED", "digest": checksum}
+        written = conn.execute(
             "INSERT INTO aqs_training_trials VALUES(?,?,?,?,?,?,?)",
             (
                 scope_id,
@@ -221,10 +255,25 @@ def run_comparison(db, *, scope_id, pool, candidate, execution, spec, hypothesis
                 key,
                 evidence,
                 json.dumps(receipt),
-                digest(receipt),
+                checksum,
             ),
         )
-        return comparison
+        stored = conn.execute(
+            "SELECT * FROM aqs_training_trials WHERE scope=? AND logic=? AND evidence=?",
+            (scope_id, key, evidence),
+        ).fetchone()
+        if written.rowcount != 1 or stored != (
+            scope_id,
+            candidate.symbol,
+            cutoff,
+            key,
+            evidence,
+            json.dumps(receipt),
+            checksum,
+        ):
+            raise sqlite3.IntegrityError("missing or inconsistent training receipt")
+    progress["training_receipt"]["state"] = "COMMITTED"
+    return comparison
 
 
 def observations(bars):
@@ -316,7 +365,44 @@ def claim_context(ranking, symbol):
     return {k: row[k] for k in ("action", "pattern", "matches", "counterexamples")}
 
 
-def capability(call, hypothesis, cutoff):
+def _dependencies(nodes):
+    return sorted(
+        {n[1] for n in nodes if n[0] == "field" and len(n) == 2 and isinstance(n[1], str)}
+    )
+
+
+def _examples(formula):
+    """Describe primitive contracts as data only. Never evaluate a proposed expression."""
+    match formula:
+        case ["median", ["field", str(field)], int(size)] if (
+            type(size) is int and 1 <= size <= MAX_WINDOW
+        ):
+            # Each additional symmetric pair leaves the hand-calculated median unchanged.
+            sample = [9, 13] * (size // 2) + [11] * (size % 2)
+            return (
+                {"inputs": {field: sample}, "expected": 11},
+                {"inputs": {field: sample[:-1]}, "reject_reason": "INSUFFICIENT_HISTORY"},
+            )
+        case ["abs", ["sub", ["field", str(field)], ["int", int(offset)]]] if (
+            type(offset) is int and -MAX_INT <= offset <= MAX_INT
+        ):
+            return (
+                {
+                    "inputs": {field: offset - 2 if offset > 2 else 4},
+                    "expected": 2 if offset > 2 else 4 - offset,
+                },
+                {"inputs": {field: None}, "reject_reason": "MISSING_INPUT"},
+            )
+        case ["abs", ["field", str(field)]]:
+            return (
+                {"inputs": {field: 7}, "expected": 7},
+                {"inputs": {field: None}, "reject_reason": "MISSING_INPUT"},
+            )
+        case _:
+            return None, None
+
+
+def capability(call, hypothesis, cutoff, *, legacy=False):
     """Capture only a declarative request. No dynamic registration or evaluation."""
     if not call or call["error_code"] != "UNKNOWN_OPERATOR":
         return None
@@ -331,23 +417,36 @@ def capability(call, hypothesis, cutoff):
 
     nodes = [n for key in ("entry", "exit") for n in walk(tree.get(key))]
     unknown = next(n for n in nodes if n[0] not in DEFAULT_REGISTRY.names())
-    return {
+    application = {
         "operator": unknown[0],
         "status": "REQUEST_ONLY",
         "formula": unknown,
-        "inputs": sorted(
-            {n[1] for n in nodes if n[0] == "field" and len(n) == 2 and isinstance(n[1], str)}
-        ),
+        "inputs": _dependencies(nodes if legacy else walk(unknown)),
         "economic_explanation": hypothesis["mechanism"],
         "visible_at": cutoff,
         "limits": "Only typed, bounded past observations. No I/O or side effects.",
-        "positive_test": "Check a complete lagged window against a hand calculated value and unit.",
-        "negative_test": "Reject future offsets, missing sessions and insufficient history.",
         "failure_condition": hypothesis["falsifier"],
     }
+    if legacy:
+        return dict(
+            application,
+            positive_test="Check a complete lagged window against a hand calculated value and unit.",
+            negative_test="Reject future offsets, missing sessions and insufficient history.",
+        )
+    positive, negative = _examples(unknown)
+    return dict(
+        application,
+        strategy_inputs=_dependencies(nodes),
+        examples_status="DEFINED" if positive else "NEEDS_SPECIFICATION",
+        positive_test=positive,
+        negative_test=negative,
+    )
 
 
 def _usage(archive):
+    if archive["schema"] == SCHEMA:
+        return opportunity_usage.usage_stats(archive)
+    # Reproduce only the original v5 summary. Sender receipts are unavailable.
     calls = archive["role_calls"]
     settled = [c for c in calls if c["status"] == "SETTLED"]
     reservations = []
@@ -442,12 +541,18 @@ def stats(archive, exploration):
     }
 
 
-def validate_prior(item, scope, symbol, cutoff):
+def validate_prior(item, scope, symbol, cutoff, *, legacy=False):
     record = dict(item)
     checksum = record.pop("digest")
+    if not legacy and (
+        type(record.get("effective_holding")) is not int
+        or not 1 <= record["effective_holding"] <= MAX_HELD_SESSIONS
+    ):
+        raise ValueError("invalid training holding constraint")
     if (
         set(record)
         != {
+            *(() if legacy else ("effective_holding",)),
             "scope",
             "symbol",
             "cutoff",
@@ -534,13 +639,19 @@ def _known_receipts(archive, parent, scope_id):
     """A training identity can have only one conclusion in the frozen evidence graph."""
     x = archive["exploration"]
     comparison = x["comparison"] or {}
-    records = list(x["history"].values())
-    for key in ("source", "structure_source"):
-        if comparison.get(key):
-            records.append(comparison[key])
-    if comparison.get("peer"):
-        records.append(comparison["peer"]["source"])
+    records = []
+    searches = (x, parent["exploration"]) if parent else (x,)
+    for search in searches:
+        records.extend(search["history"].values())
+        trial = search["comparison"] or {}
+        for key in ("source", "structure_source"):
+            if trial.get(key):
+                records.append(trial[key])
+        if trial.get("peer"):
+            records.append(trial["peer"]["source"])
     if parent and parent["exploration"]["stats"]["paired_runs"]:
+        if parent["schema"] == SCHEMA:
+            _equal(parent["exploration"]["training_receipt"]["state"], "COMMITTED", "parent trial")
         previous = parent["exploration"]
         call = next(c for c in parent["role_calls"] if c["role"] == "A02")
         symbol = call["context"]["symbol"]
@@ -562,6 +673,25 @@ def _known_receipts(archive, parent, scope_id):
             ("trial", record["logic_key"], record["evidence_digest"]),
         ):
             _equal(record, seen.setdefault(key, record), "inconsistent training receipt")
+    if comparison and not comparison.get("duplicate"):
+        # A known parent or an authorized historical record is evidence even when
+        # that instrument fell below the current nomination ceiling.
+        shape = comparison["structure_key"]
+        if archive["schema"] == SCHEMA:
+            for row in records:
+                _check_identity(
+                    row, comparison["logic_key"], shape, comparison["effective_holding"]
+                )
+        matches = [r for r in records if r["structure_key"] == shape]
+        ref = comparison["structure_source"]
+        if matches and not ref:
+            raise ValueError("missing authorized structure")
+        if ref:
+            exact = [r for r in matches if r["logic_key"] == comparison["logic_key"]]
+            if exact and ref["logic_key"] != comparison["logic_key"]:
+                raise ValueError("omitted prior execution of identical logic")
+            if any(r["cutoff"] > ref["cutoff"] for r in (exact or matches)):
+                raise ValueError("stale structure source")
 
 
 def verify_exploration(archive, parent, scope):
@@ -571,7 +701,9 @@ def verify_exploration(archive, parent, scope):
     from poc.research.lab_stock_scan import verify_screening
 
     x = archive["exploration"]
+    legacy = archive["schema"] == LEGACY_SCHEMA
     if set(x) != {
+        *(() if legacy else ("training_receipt",)),
         "pool",
         "screening",
         "ranking",
@@ -592,6 +724,7 @@ def verify_exploration(archive, parent, scope):
         raise ValueError("invalid cumulative compute")
     if parent is not None:
         previous = parent["exploration"]
+        _equal(archive["schema"], parent["schema"], "parent schema")
         _equal(x["pool"], previous["pool"], "parent pool")
         _equal(spent, previous["stats"]["compute_runs"], "previous cost")
         if previous["capability_request"]:
@@ -604,7 +737,10 @@ def verify_exploration(archive, parent, scope):
         raise ValueError("invalid authorized pool")
     screen = x["screening"]
     scope_id = scope_key(
-        archive["pool_ref"], archive["execution_ref"], archive["evaluation_scope_ref"]
+        archive["pool_ref"],
+        archive["execution_ref"],
+        archive["evaluation_scope_ref"],
+        legacy=legacy,
     )
     candidates = []
     if nodes["pool"]["state"] == "SUCCEEDED":
@@ -655,7 +791,7 @@ def verify_exploration(archive, parent, scope):
     for symbol, prior in x["history"].items():
         if "TOPIC-" + symbol not in pool:
             raise ValueError("foreign training history")
-        validate_prior(prior, scope_id, symbol, days[-1])
+        validate_prior(prior, scope_id, symbol, days[-1], legacy=legacy)
         if prior["execution_id"] == (archive["lineage_binding"] or {}).get("execution_id"):
             raise ValueError("self-referential training history")
     ranking = []
@@ -716,31 +852,42 @@ def verify_exploration(archive, parent, scope):
         raise ValueError("invalid comparison budget")
     _equal(
         x["capability_request"],
-        capability(proposal, archive["hypothesis"], days[-1].isoformat()),
+        capability(proposal, archive["hypothesis"], days[-1].isoformat(), legacy=legacy),
         "capability",
     )
     attempted = nodes["strategy"]["state"] == "SUCCEEDED" or "failed_write" in nodes["strategy"]
     reason = archive["reason"]
-    if attempted and reason != "INEFFECTIVE_REVISION":
+    failure = nodes["strategy"].get("failed_write", {}).get("stage")
+    receipt = None
+    if attempted and reason != "INEFFECTIVE_REVISION" and failure != "TRAINING_PREPARE":
         spec = proposal["decision"]
         comparison = x["comparison"]
         if reason == "DUPLICATE_LOGIC":
             expected = {
                 "duplicate": True,
-                "logic_key": logic_key(spec),
+                "logic_key": logic_key(spec)
+                if legacy
+                else logic_key(spec, hypothesis=archive["hypothesis"], scope=scope),
                 "evidence_digest": pool["TOPIC-" + symbol],
             }
             source = comparison["source"]
-            validate_prior(source, scope_id, symbol, days[-1])
+            validate_prior(source, scope_id, symbol, days[-1], legacy=legacy)
             if source["execution_id"] == archive["lineage_binding"]["execution_id"]:
                 raise ValueError("self-referential duplicate")
+            if not legacy:
+                _equal(source["structure_key"], structure_key(spec), "duplicate structure")
+                _equal(
+                    source["effective_holding"],
+                    training_holding(spec, archive["hypothesis"], scope),
+                    "duplicate cap",
+                )
             for k in ("logic_key", "evidence_digest"):
                 _equal(source[k], expected[k], "duplicate source")
             expected["source"] = source
             _equal(comparison, expected, "duplicate")
         else:
             expected = compare_training(
-                spec, ablation(spec), archive["hypothesis"], bars[symbol], scope
+                spec, ablation(spec), archive["hypothesis"], bars[symbol], scope, legacy=legacy
             )
             peer = comparison["peer"]
             structure = comparison["structure_source"]
@@ -748,7 +895,7 @@ def verify_exploration(archive, parent, scope):
             for source in peers + ([structure] if structure else []):
                 if source["symbol"] not in x["pool"]:
                     raise ValueError("unapproved training predecessor")
-                validate_prior(source, scope_id, source["symbol"], days[-1])
+                validate_prior(source, scope_id, source["symbol"], days[-1], legacy=legacy)
                 if source["execution_id"] == archive["lineage_binding"]["execution_id"]:
                     raise ValueError("circular comparison")
             if peer:
@@ -758,14 +905,6 @@ def verify_exploration(archive, parent, scope):
                     raise ValueError("duplicate trial as peer")
             if structure:
                 _equal(structure["structure_key"], expected["structure_key"], "structure")
-            if (
-                any(
-                    record["structure_key"] == expected["structure_key"]
-                    for record in x["history"].values()
-                )
-                and not structure
-            ):
-                raise ValueError("missing authorized structure")
             if prior and prior["evidence_digest"] == pool["TOPIC-" + symbol]:
                 if prior["logic_key"] == expected["logic_key"]:
                     raise ValueError("unblocked duplicate")
@@ -778,10 +917,30 @@ def verify_exploration(archive, parent, scope):
                     raise ValueError("ignored closer peer")
             _grade(expected, peers, structure)
             _equal(comparison, expected, "training comparison")
-            if (reason in STOP or expected["reason"] in STOP) and reason != expected["reason"]:
+            if not legacy:
+                record = _training_receipt(
+                    scope_id,
+                    symbol,
+                    days[-1].isoformat(),
+                    pool["TOPIC-" + symbol],
+                    archive["lineage_binding"]["execution_id"],
+                    observations(bars[symbol])["pattern"],
+                    expected,
+                )
+                receipt = {
+                    "state": "WRITE_FAILED" if failure == "TRAINING_RECEIPT" else "COMMITTED",
+                    "digest": digest(record),
+                }
+            if (
+                failure != "TRAINING_RECEIPT"
+                and (reason in STOP or expected["reason"] in STOP)
+                and reason != expected["reason"]
+            ):
                 raise ValueError("invalid comparison disposition")
     else:
         _equal(x["comparison"], None, "unexpected comparison")
+    if not legacy:
+        _equal(x["training_receipt"], receipt, "training receipt")
     _known_receipts(archive, parent, scope_id)
     _equal(x["stats"], stats(archive, x), "accounting")
     if spent + x["stats"]["compute_runs"] > cap:

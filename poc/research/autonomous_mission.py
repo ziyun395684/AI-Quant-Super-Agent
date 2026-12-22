@@ -36,7 +36,7 @@ from poc.model_gateway.research_roles_v2 import (
     validate_decision,
 )
 from poc.research import opportunity_search as discovery
-from poc.research import strategy_runtime
+from poc.research import opportunity_usage, strategy_runtime
 from poc.research.feature_ops import MARKET_FIELDS
 from poc.research.frozen_round_checks import (
     check_envelope,
@@ -182,7 +182,7 @@ def _execution_id(mission_id: str, round_no: int) -> str:
 
 def _verify_lineage_owner(archive, parent):
     """Check scientific evidence separately from the owner of this execution."""
-    if archive.get("schema") not in (ARCHIVE_SCHEMA, discovery.SCHEMA) and "lineage_binding" not in archive:
+    if archive.get("schema") not in (ARCHIVE_SCHEMA, *discovery.SCHEMAS) and "lineage_binding" not in archive:
         return
     owner = archive["lineage_binding"]
     if archive["hypothesis_key"] is None:
@@ -511,13 +511,19 @@ def _replay_frozen_round(archive, parent):
     if not isinstance(stored, Mapping) or stored.get("digest") != digest:
         raise ValueError("frozen replay digest mismatch")
     legacy = "schema" not in archive
-    enhanced = archive.get("schema") == discovery.SCHEMA
+    enhanced = archive.get("schema") in discovery.SCHEMAS
     if not enhanced and ("exploration" in archive or any(
         "search" in c["context"] or "explore" in c["context"] for c in archive["role_calls"]
     )):
-        raise ValueError("exploration requires v5 archive")
-    historical = archive.get("schema") not in (ARCHIVE_SCHEMA, discovery.SCHEMA, "AutonomousRoundArchive.v3")
+        raise ValueError("exploration requires a versioned search archive")
+    historical = archive.get("schema") not in (ARCHIVE_SCHEMA, *discovery.SCHEMAS, "AutonomousRoundArchive.v3")
     limitations = []
+    if archive.get("schema") != discovery.SCHEMA and any(
+        "usage" in call for call in archive["role_calls"]
+    ):
+        raise ValueError("transport evidence requires a versioned usage archive")
+    if archive.get("schema") == discovery.LEGACY_SCHEMA:
+        limitations.append("LEGACY_USAGE_UNKNOWN")
     if archive.get("schema") != ARCHIVE_SCHEMA and not enhanced:
         limitations.append("EXECUTION_OWNERSHIP_NOT_ATTESTED")
     if historical:
@@ -533,7 +539,7 @@ def _replay_frozen_round(archive, parent):
     elif round_no == 2:
         limitations.append("PARENT_NOT_SUPPLIED")
     if not legacy:
-        if archive.get("schema") not in (ARCHIVE_SCHEMA, discovery.SCHEMA, "AutonomousRoundArchive.v3", "AutonomousRoundArchive.v2"):
+        if archive.get("schema") not in (ARCHIVE_SCHEMA, *discovery.SCHEMAS, "AutonomousRoundArchive.v3", "AutonomousRoundArchive.v2"):
             raise ValueError(f"unsupported frozen archive schema: {archive.get('schema')!r}")
         if "feedback" not in archive:
             raise ValueError("frozen archive missing feedback")
@@ -1080,6 +1086,7 @@ class AutonomousMission:
                 "pool": sorted(self._symbols), "screening": None, "history": {},
                 "ranking": [], "prior": None, "comparison": None, "capability_request": None,
                 "spent_before": parent["spent"] if parent else 0,
+                "training_receipt": None,
             }
         aborted: tuple[str, str, tuple[str, ...], str | None] | None = None
         lineage_db = Path(self._memory_database or self._db)
@@ -1875,15 +1882,29 @@ class AutonomousMission:
         if self._explore:
             train = stage["train_sessions"]
             candidate = stage["candidate"]
-            comparison = discovery.run_comparison(
-                lineage_db, scope_id=self._research_scope, pool=self._symbols, candidate=candidate,
-                execution=stage["registered_execution"], spec=spec, hypothesis=context["hypothesis"],
-                bars=self._bars(candidate.snapshot_refs, train[-1], train), scope=stage["search_scope"],
-            )
+            bars = self._bars(candidate.snapshot_refs, train[-1], train)
+            try:
+                comparison = discovery.run_comparison(
+                    lineage_db, scope_id=self._research_scope, pool=self._symbols, candidate=candidate,
+                    execution=stage["registered_execution"], spec=spec, hypothesis=context["hypothesis"],
+                    bars=bars, scope=stage["search_scope"], progress=search,
+                )
+            except sqlite3.Error as exc:
+                receipt = search["training_receipt"]
+                code = "TRAINING_STORAGE_ERROR" if receipt else "TRAINING_PREPARE_ERROR"
+                detail = {"stage": "TRAINING_RECEIPT" if receipt else "TRAINING_PREPARE", "code": code}
+                if receipt:
+                    detail["receipt_digest"] = receipt["digest"]
+                summary = f"UNKNOWN_FAULT:{code}"
+                raise _NodeAbort(
+                    status="FAILED", reason="UNKNOWN_FAULT", codes=(code,), ok=False,
+                    summary=summary, digest=failure_result(f"{summary}:{_hex(_canon(detail))}").digest,
+                    failed_write=detail, top_task=task_id,
+                ) from exc
             search["comparison"] = comparison
-            stage["parent_artifact_digest"] = parent_artifact_digest
             reason = "DUPLICATE_LOGIC" if comparison.get("duplicate") else comparison["reason"]
             if reason in discovery.STOP:
+                stage["parent_artifact_digest"] = parent_artifact_digest
                 raise _NodeAbort(
                     status="NO_OP", reason=reason, codes=(reason,), ok=True, digest=digest,
                     summary=discovery.strategy_summary(reason, comparison), role_output=spec,
@@ -2092,6 +2113,8 @@ class AutonomousMission:
         ledger = {row["call_id"]: row for row in read_role_calls(self._control, self._mission_id)}
         for call in calls:
             row = ledger.get(str(call["call_id"]))
+            if self._explore:
+                call["usage"] = opportunity_usage.freeze_usage(call, row)
             if row is not None:
                 call["cost_minor"] = int(row.get("cost_minor") or 0)
                 call["call_ref"] = row.get("call_ref")

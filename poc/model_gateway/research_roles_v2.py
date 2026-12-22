@@ -21,7 +21,7 @@ from sqlalchemy import text
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import IntegrityError
 
-from poc.model_gateway.call_gate import CallGate, CallRequest
+from poc.model_gateway.call_gate import CallGate, CallRequest, TransportReceipt
 from poc.model_gateway.lab_roles import _identifier
 from poc.model_gateway.offline import Fixture, Outcome, Usage
 from poc.model_gateway.research_roles import (
@@ -459,10 +459,16 @@ class V2CallLedger:
                     model_source TEXT NOT NULL, request_digest TEXT NOT NULL,
                     prompt_digest TEXT NOT NULL, reserved_units INTEGER NOT NULL,
                     status TEXT NOT NULL, response_digest TEXT, input_tokens INTEGER,
-                    output_tokens INTEGER, cost_minor INTEGER, call_ref TEXT,
+                    output_tokens INTEGER, cost_minor INTEGER, call_ref TEXT, transport TEXT,
                     PRIMARY KEY(mission, call_id))
             """)
             )
+            # Older rows stay NULL. A rejected role alone says nothing about dispatch.
+            if not any(
+                c.name == "transport"
+                for c in conn.exec_driver_sql("PRAGMA table_info(aqs_v33_role_calls)")
+            ):
+                conn.exec_driver_sql("ALTER TABLE aqs_v33_role_calls ADD COLUMN transport TEXT")
             yield conn
 
     def reserve(
@@ -505,9 +511,12 @@ class V2CallLedger:
             try:
                 written = conn.execute(
                     text("""
-                    INSERT INTO aqs_v33_role_calls VALUES
+                    INSERT INTO aqs_v33_role_calls (
+                        mission, round_no, call_id, task_id, role, model, model_source,
+                        request_digest, prompt_digest, reserved_units, status
+                    ) VALUES
                         (:mission, :round, :call_id, :task_id, :role, :model, :source,
-                         :request_digest, :prompt_digest, :units, 'RESERVED', NULL, NULL, NULL, NULL, NULL)
+                         :request_digest, :prompt_digest, :units, 'RESERVED')
                 """),
                     {
                         "mission": self._mission,
@@ -532,6 +541,7 @@ class V2CallLedger:
         *,
         call_id: str,
         status: str,
+        transport: dict[str, object],
         response_digest: str | None = None,
         input_tokens: int | None = None,
         output_tokens: int | None = None,
@@ -560,7 +570,7 @@ class V2CallLedger:
                 text("""
                 UPDATE aqs_v33_role_calls SET status = :status, response_digest = :digest,
                     input_tokens = :input, output_tokens = :output, cost_minor = :cost,
-                    call_ref = :call_ref
+                    call_ref = :call_ref, transport = :transport
                 WHERE mission = :mission AND call_id = :call_id AND status = 'RESERVED'
             """),
                 {
@@ -572,6 +582,7 @@ class V2CallLedger:
                     "output": output_tokens,
                     "cost": cost_minor,
                     "call_ref": call_ref,
+                    "transport": _encode(transport).decode(),
                 },
             )
             if updated.rowcount != 1:
@@ -586,17 +597,15 @@ def read_role_calls(control: SafetyControl, mission_id: str) -> list[dict[str, o
         ).scalar_one_or_none()
         if exists is None:
             return []
-        rows = conn.execute(
-            text("""
-            SELECT mission, round_no, call_id, task_id, role, model, model_source,
-                   request_digest, prompt_digest, reserved_units, status, response_digest,
-                   input_tokens, output_tokens, cost_minor, call_ref
-            FROM aqs_v33_role_calls WHERE mission = :mission
+        query = text("""
+            SELECT * FROM aqs_v33_role_calls WHERE mission = :mission
             ORDER BY round_no, call_id
-        """),
-            {"mission": mission_id},
-        ).mappings().all()
-    return [dict(row) for row in rows]
+        """)
+        rows = conn.execute(query, {"mission": mission_id}).mappings().all()
+    return [
+        {**row, "transport": json.loads(row["transport"]) if row.get("transport") else None}
+        for row in rows
+    ]
 
 
 V2MockFixture = Callable[[RoleRequestV2, tuple[RoleMessage, ...]], Fixture]
@@ -666,6 +675,7 @@ class MockResearchRolesV2:
         )
         started = monotonic()
         raw: str | None = None
+        transport = {"state": "FIXTURE_ERROR", "intent_key": None, "receipt": None}
         try:
             fixture = self._mock(request, messages)
             if type(fixture) is not Fixture or fixture.outcome is not Outcome.RESPONSE:
@@ -686,19 +696,14 @@ class MockResearchRolesV2:
                 rejected.rejected_usage = asdict(usage) if isinstance(usage, Usage) else {}
                 raise rejected
             raw_bytes = raw.encode("utf-8", errors="surrogatepass")
-            decision = _parse(request, raw_bytes)
             digest = _digest(raw_bytes)
+            receipt = TransportReceipt(0, usage.input_tokens, usage.output_tokens, digest)
+            transport.update(state="SETTLED", receipt=asdict(receipt))
+            decision = _parse(request, raw_bytes)
         except Exception as exc:
             if isinstance(exc, RoleBudgetExhausted):
                 raise
-            with self._ledger._authority() as conn:
-                conn.execute(
-                    text("""
-                    UPDATE aqs_v33_role_calls SET status = 'REJECTED'
-                    WHERE mission = :mission AND call_id = :call_id
-                """),
-                    {"mission": self._mission, "call_id": request.call_id},
-                )
+            self._ledger.finish(call_id=request.call_id, status="REJECTED", transport=transport)
             if isinstance(exc, ResearchRoleV2Rejected):
                 if exc.raw is None and isinstance(raw, str):
                     exc.raw = raw
@@ -712,6 +717,7 @@ class MockResearchRolesV2:
         self._ledger.finish(
             call_id=request.call_id,
             status="SETTLED",
+            transport=transport,
             response_digest=digest,
             input_tokens=usage.input_tokens,
             output_tokens=usage.output_tokens,
@@ -792,6 +798,7 @@ class ControlledResearchRolesV2:
             reserved_units=reserved,
         )
         raw: bytes | None = None
+        transport = {"state": "NOT_SENT", "intent_key": None, "receipt": None}
         try:
             authorization = permit(request, 1, digest)
             if (
@@ -813,24 +820,39 @@ class ControlledResearchRolesV2:
                 raise ResearchRoleV2Rejected(
                     "permit or model configuration differs from exact request", "INVALID_PERMIT"
                 )
-            result = self._gate.invoke(authorization, payload)
+            lost_return = False
+            try:
+                result = self._gate.invoke(authorization, payload)
+            except Exception:
+                result = self._gate.recorded_result(authorization)
+                if result is None:
+                    raise
+                lost_return = True
+            # The gate may already have settled the transport even if the role
+            # subsequently rejects the bytes. Never promote those bytes to a decision.
+            transport.update(
+                state=result.state,
+                reason=result.reason,
+                intent_key=result.intent_key,
+                message_digest=digest,
+                input_limit=authorization.max_input_tokens,
+                output_limit=authorization.max_output_tokens,
+                receipt=asdict(result.receipt)
+                if result.state == "SETTLED" and result.receipt is not None
+                else None,
+            )
             if result.state != "SETTLED" or result.receipt is None:
                 raise ResearchRoleV2Rejected("model call did not settle", "CALL_UNSETTLED")
+            if lost_return:
+                raise ResearchRoleV2Rejected("controlled call did not return", "CALL_REJECTED")
             receipt = result.receipt
             raw = self._transport.read(result.intent_key, receipt.response_digest)
             artifact = f"v2-role:{result.intent_key}:{receipt.response_digest}"
             decision = _parse(request, raw)
         except Exception as exc:
+            self._ledger.finish(call_id=request.call_id, status="REJECTED", transport=transport)
             if isinstance(exc, RoleBudgetExhausted):
                 raise
-            with self._ledger._authority() as conn:
-                conn.execute(
-                    text("""
-                    UPDATE aqs_v33_role_calls SET status = 'REJECTED'
-                    WHERE mission = :mission AND call_id = :call_id
-                """),
-                    {"mission": self._mission, "call_id": request.call_id},
-                )
             message = str(exc)
             if isinstance(exc, ResearchRoleV2Rejected):
                 if exc.raw is None and raw is not None:
@@ -853,6 +875,7 @@ class ControlledResearchRolesV2:
         self._ledger.finish(
             call_id=request.call_id,
             status="SETTLED",
+            transport=transport,
             response_digest=receipt.response_digest,
             input_tokens=receipt.input_tokens,
             output_tokens=receipt.output_tokens,

@@ -22,6 +22,7 @@ from sqlalchemy.engine import Connection
 from poc.backtest.lab_stock_evaluation import build_fold_plan, freeze_evaluation_policy
 from poc.data.synthetic_ohlcv import FrozenOHLCVStore
 from poc.model_gateway.lab_roles import MockFixture
+from poc.research import opportunity_search, opportunity_usage
 from poc.research.autonomous_mission import AutonomousMission
 from poc.research.lab_mission import LabMission
 from poc.research.mission_spec import MissionSpec, parse_mission_spec
@@ -29,6 +30,37 @@ from poc.scheduler.task_journal import SyntheticTaskJournal
 from poc.security.application import SafetyControlApplication
 from poc.security.authz import Action, ServerAuthorizer
 from poc.security.control import OperationBlocked, SafetyControl, operation_mode
+
+
+def _archive_usage(result, interrupted):
+    archives = [a["archive"] for a in result["archives"]]
+    usage = result["usage"]
+    if interrupted or any(a.get("schema") == opportunity_search.LEGACY_SCHEMA for a in archives):
+        # The role ledger counts local reservations. Without complete transport
+        # evidence those rows cannot attest sends or settled token totals.
+        usage.update(
+            transport_evidence="PARTIAL" if interrupted else "LEGACY_USAGE_UNKNOWN",
+            reservations=usage.get("model_calls", 0),
+            model_calls=None,
+            input_tokens=None,
+            output_tokens=None,
+        )
+        return
+    if not archives or any(a.get("schema") != opportunity_search.SCHEMA for a in archives):
+        return
+    totals = {}
+    for archive in archives:
+        stats = opportunity_usage.usage_stats(archive)
+        for key, value in stats.items():
+            if archive["exploration"]["stats"][key] != value:
+                raise ValueError("archive usage differs from transport evidence")
+            if key != "source":
+                totals[key] = totals.get(key, 0) + value
+    if (totals["reservations"], totals["reserved_units"]) != (
+        usage.get("model_calls", 0), usage.get("reserved_units", 0)
+    ):
+        raise ValueError("archive usage differs from reservation ledger")
+    usage.update(totals, model_calls=totals["calls"])
 
 
 class MissionServiceError(ValueError):
@@ -627,6 +659,11 @@ class MissionService:
                     except (ValueError, KeyError, TypeError):
                         result.update(state="BLOCKED", reason="ARCHIVE_EVIDENCE_MISMATCH")
                         break
+        if self._pipeline == "AUTONOMOUS_V2" and scope.search_enabled(spec.limits):
+            try:
+                _archive_usage(result, row.busy or row.reason == "TICK_INTERRUPTED")
+            except (ValueError, KeyError, TypeError):
+                result.update(state="BLOCKED", reason="ARCHIVE_EVIDENCE_MISMATCH", archives=[])
         result["round_refs"] = [a["digest"] for a in result["archives"]]
         result["evidence_index"] = result["round_refs"]
         if (

@@ -610,6 +610,16 @@ class CallGate:
         self.reserve(request, payload)
         return self.dispatch(request, payload)
 
+    def recorded_result(self, request: CallRequest) -> CallResult | None:
+        """Read this exact request after a lost return, without dispatch or settlement."""
+        query = select(calls).where(
+            calls.c.intent_key == request.intent_key,
+            calls.c.request_hash == _digest(request.metadata()),
+        )
+        with self.engine.connect() as conn:
+            row = conn.execute(query).mappings().first()
+        return self._result(row) if row is not None else None
+
     def _record_unknown(self, key: str) -> CallResult:
         with self._transaction() as conn:
             row = self._row(conn, key)

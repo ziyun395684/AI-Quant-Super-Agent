@@ -907,6 +907,23 @@ def _validate_bars(bars: object, price_field: str) -> list[dict]:
     return validated
 
 
+def effective_holding_sessions(
+    spec: dict,
+    config: ReplayConfig,
+    hypothesis: Hypothesis | None,
+    scope: SearchScope | None,
+) -> int:
+    """Resolve the host exit limit for a validated strategy and its execution context."""
+    limits = [spec.get("max_holding_sessions", ss.MAX_HELD_SESSIONS)]
+    if config.max_holding_sessions is not None:
+        limits.append(config.max_holding_sessions)
+    if hypothesis is not None:
+        limits.append(hypothesis.holding)
+    if scope is not None:
+        limits.append(scope.max_holding_sessions)
+    return min(limits)
+
+
 def replay_strategy(
     compiled: object,
     bars: object,
@@ -935,18 +952,7 @@ def replay_strategy(
             raise _reject("INVALID_SPEC", f"{exc.code}: {exc.message}") from exc
     validated = _validate_bars(bars, config.price_field)
     spec = strategy.spec
-    declared_holding = spec.get("max_holding_sessions")
-    spec_holding = (
-        declared_holding if declared_holding is not None else ss.MAX_HELD_SESSIONS
-    )
-    holding_limits = [spec_holding]
-    if config.max_holding_sessions is not None:
-        holding_limits.append(config.max_holding_sessions)
-    if hypothesis is not None:
-        holding_limits.append(hypothesis.holding)
-    if scope is not None:
-        holding_limits.append(scope.max_holding_sessions)
-    host_holding = min(holding_limits)
+    host_holding = effective_holding_sessions(spec, config, hypothesis, scope)
     unit_cap = min(config.max_portfolio_units, config.max_single_units)
     overrides = dict(config.sellable_overrides)
     price_field = config.price_field
