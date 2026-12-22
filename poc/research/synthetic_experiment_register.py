@@ -75,6 +75,70 @@ class FrozenProtocol:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class CandidateManifest:
+    candidate_id: str
+    protocol_id: str
+    strategy_id: str
+    artifact_version: int
+    hypothesis_ref: str
+    search_scope_digest: str
+    artifact_digest: str
+    parameters_digest: str
+    costs_ref: str
+    costs_digest: str
+    train_data_digest: str
+    benchmark_ref: str
+    engine_ref: str
+    compiler_version: str
+    tests_digest: str
+    sealed_at: datetime
+
+    def __post_init__(self) -> None:
+        if re.fullmatch(r"CAND-[A-Z0-9-]{1,48}", self.candidate_id) is None:
+            raise ValueError("candidate ID required")
+        _identifier(self.protocol_id)
+        if not isinstance(self.strategy_id, str) or not self.strategy_id.strip():
+            raise ValueError("strategy ID required")
+        if type(self.artifact_version) is not int or self.artifact_version <= 0:
+            raise ValueError("positive artifact version required")
+        for ref in (
+            self.hypothesis_ref,
+            self.search_scope_digest,
+            self.artifact_digest,
+            self.parameters_digest,
+            self.costs_digest,
+            self.train_data_digest,
+            self.tests_digest,
+        ):
+            _digest(ref)
+        for ref in (self.costs_ref, self.benchmark_ref, self.engine_ref, self.compiler_version):
+            if not isinstance(ref, str) or not ref.strip() or len(ref) > 256:
+                raise ValueError("candidate reference required")
+        object.__setattr__(self, "sealed_at", _timestamp(self.sealed_at))
+
+    def _manifest(self) -> str:
+        return json.dumps(
+            [
+                self.strategy_id,
+                self.artifact_version,
+                self.hypothesis_ref,
+                self.search_scope_digest,
+                self.artifact_digest,
+                self.parameters_digest,
+                self.costs_ref,
+                self.costs_digest,
+                self.train_data_digest,
+                self.benchmark_ref,
+                self.engine_ref,
+                self.compiler_version,
+                self.tests_digest,
+            ],
+            separators=(",", ":"),
+            ensure_ascii=True,
+        )
+
+
 class OutcomeKind(StrEnum):
     COMPLETED = "COMPLETED"
     FAILED = "FAILED"
@@ -148,6 +212,12 @@ class SyntheticExperimentRegister:
                     digest TEXT PRIMARY KEY NOT NULL,
                     payload BLOB NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS synthetic_candidates (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    protocol_id TEXT NOT NULL REFERENCES synthetic_protocols(id),
+                    sealed_at TEXT NOT NULL,
+                    manifest TEXT NOT NULL
+                );
                 """
             )
 
@@ -211,6 +281,74 @@ class SyntheticExperimentRegister:
                 protocol.protocol_id,
                 row,
             )
+
+    def seal_candidate(self, candidate: CandidateManifest) -> bool:
+        """Append an immutable candidate binding; identical re-seal is idempotent."""
+        with self._transaction(None) as conn:
+            protocol = self._protocol(conn, candidate.protocol_id)
+            if candidate.sealed_at < protocol.frozen_at:
+                raise ValueError("candidate precedes frozen protocol")
+            return self._append(
+                conn,
+                "INSERT INTO synthetic_candidates (id, protocol_id, sealed_at, manifest) "
+                "VALUES (?, ?, ?, ?) ON CONFLICT (id) DO NOTHING",
+                "SELECT protocol_id, sealed_at, manifest FROM synthetic_candidates WHERE id = ?",
+                candidate.candidate_id,
+                (
+                    candidate.protocol_id,
+                    candidate.sealed_at.isoformat(timespec="microseconds"),
+                    candidate._manifest(),
+                ),
+            )
+
+    def load_candidate(self, candidate_id: str) -> CandidateManifest:
+        if re.fullmatch(r"CAND-[A-Z0-9-]{1,48}", candidate_id) is None:
+            raise ValueError("candidate ID required")
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT protocol_id, sealed_at, manifest FROM synthetic_candidates WHERE id = ?",
+                (candidate_id,),
+            ).fetchone()
+        if row is None:
+            raise KeyError(candidate_id)
+        (
+            strategy_id,
+            artifact_version,
+            hypothesis_ref,
+            search_scope_digest,
+            artifact_digest,
+            parameters_digest,
+            costs_ref,
+            costs_digest,
+            train_data_digest,
+            benchmark_ref,
+            engine_ref,
+            compiler_version,
+            tests_digest,
+        ) = json.loads(row[2])
+        return CandidateManifest(
+            candidate_id,
+            row[0],
+            strategy_id,
+            artifact_version,
+            hypothesis_ref,
+            search_scope_digest,
+            artifact_digest,
+            parameters_digest,
+            costs_ref,
+            costs_digest,
+            train_data_digest,
+            benchmark_ref,
+            engine_ref,
+            compiler_version,
+            tests_digest,
+            datetime.fromisoformat(row[1]),
+        )
+
+    def verify_candidate(self, candidate: CandidateManifest) -> None:
+        stored = self.load_candidate(candidate.candidate_id)
+        if stored != candidate:
+            raise RegistrationConflict("existing candidate differs")
 
     def start(self, attempt_id: str, protocol_id: str, *, started_at: datetime) -> None:
         self.claim_start(attempt_id, protocol_id, started_at=started_at)

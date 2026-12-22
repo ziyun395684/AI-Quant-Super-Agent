@@ -378,3 +378,61 @@ def evaluate_backtest(
             "hypothesis_outcome": hypothesis_outcome(oos, evaluation),
         }
     )
+
+def evaluate_sealed_candidate_oos(
+    *,
+    register,
+    registry,
+    candidate_id,
+    hypothesis,
+    scope,
+    artifact,
+    parameters,
+    costs_ref,
+    costs,
+    train_data,
+    benchmark_ref,
+    engine_ref,
+    bars,
+    replay_config,
+    attempt_id,
+    started_at,
+    finished_at,
+) -> bytes:
+    """Run one sealed candidate's outer OOS attempt through the T15 runtime."""
+    from poc.research.strategy_runtime import evaluate_candidate_oos
+
+    result = evaluate_candidate_oos(
+        register=register,
+        registry=registry,
+        candidate_id=candidate_id,
+        hypothesis=hypothesis,
+        scope=scope,
+        artifact=artifact,
+        parameters=parameters,
+        costs_ref=costs_ref,
+        costs=costs,
+        train_data=train_data,
+        benchmark_ref=benchmark_ref,
+        engine_ref=engine_ref,
+        bars=bars,
+        replay_config=replay_config,
+        attempt_id=attempt_id,
+        started_at=started_at,
+        finished_at=finished_at,
+    )
+    candidate = register.load_candidate(candidate_id)
+    return encode(
+        {
+            "engine": ENGINE,
+            "scope": "LAB_OFFLINE",
+            "admission": "INELIGIBLE",
+            "runtime_engine_ref": engine_ref,
+            "protocol_id": candidate.protocol_id,
+            "candidate_id": candidate_id,
+            "attempt_id": attempt_id,
+            "evidence_digest": result["evidence_digest"],
+            "ledger_digest": result["ledger_digest"],
+            "summary": result["summary"],
+        }
+    )
