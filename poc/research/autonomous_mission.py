@@ -44,6 +44,7 @@ from poc.research.frozen_round_checks import (
     check_parent,
     check_snapshots,
     check_window,
+    lineage_stop_summary,
     needs_revision_probe,
     snapshot_bar,
 )
@@ -657,6 +658,10 @@ def _replay_frozen_round(archive, parent):
         if protocol.get("strategy_ref") != _hex(f"v33-strategy:{expected_protocol_id}"):
             raise ValueError("frozen protocol strategy ref mismatch")
     _verify_lineage_owner(archive, parent)
+    if archive["reason"] == "NO_NEW_EVIDENCE":
+        prior = (parent or {}).get("lineage_binding")
+        if not prior or prior["execution_id"] != archive["lineage_binding"]["parent_execution_id"]:
+            limitations.append("DUPLICATE_SOURCE_NOT_SUPPLIED")
     check_lineage(archive, parent, historical=historical)
     recomputed: dict[str, object] | None = None
     if isinstance(evaluation, Mapping):
@@ -1711,7 +1716,8 @@ class AutonomousMission:
             )
             raise _NodeAbort(
                 status="NO_OP", reason=exc.code, codes=(exc.code,), ok=True,
-                digest=digest, summary=exc.code, role_output=body,
+                digest=digest, role_output=body,
+                summary=lineage_stop_summary(key_value, stage["lineage_binding"]),
             ) from exc
         stage.update(
             hypothesis_raw=dict(body), hypothesis=h, hypothesis_key=key_value,

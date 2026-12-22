@@ -399,6 +399,11 @@ def _check_failed_task(archive, node):
     )
 
 
+def lineage_stop_summary(hypothesis_key, binding):
+    """No chain exists on deduplication. Bind its decision to the A02 journal receipt."""
+    return f"{binding['change_reason']}:{_digest([hypothesis_key, binding])}"
+
+
 def _check_terminal(archive):
     nodes = archive["nodes"]
     status = archive["terminal_status"]
@@ -462,8 +467,13 @@ def _check_terminal(archive):
     _require(last["state"] == "SUCCEEDED", "terminal state")
     key = last["key"]
     if key in ("decision", "pool", "hypothesis", "strategy"):
+        summary = (
+            lineage_stop_summary(archive["hypothesis_key"], archive["lineage_binding"])
+            if key == "hypothesis"
+            else reason
+        )
         _require(
-            last["refs"] == [] and last["context"] is None and last["summary"] == reason,
+            last["refs"] == [] and last["context"] is None and last["summary"] == summary,
             "stopped task evidence",
         )
         if key == "pool":

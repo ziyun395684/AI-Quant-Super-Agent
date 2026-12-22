@@ -250,3 +250,25 @@ def test_v33_t17_new_journal_cannot_resume_a_finished_execution():
     assert [call["role"] for call in stopped["role_calls"]] == ["A01", "A00", "A02"]
     assert load_lineage(memory, first["hypothesis_key"]) == before
     assert _run(original["service"], original["spec"]) == first
+
+
+def test_v33_t17_stopped_proposal_binds_its_actual_duplicate_reference():
+    host = e2e._env("dup_source", mission_id="observed-window")
+    original = _run(host["service"], host["spec"])
+    later = _run(host["service"], replace(host["spec"], mission_id="different-window"))
+    assert later["hypothesis_key"] == original["hypothesis_key"]
+    assert (
+        later["lineage_binding"]["evidence_digest"]
+        != original["lineage_binding"]["evidence_digest"]
+    )
+    fresh = e2e._env("dup_shared", mission_id="same-window")
+    stopped = _run(_host_with_memory(fresh, host["work"] / "memory.db"), fresh["spec"])
+    assert stopped["reason"] == "NO_NEW_EVIDENCE"
+    assert (
+        stopped["lineage_binding"]["parent_execution_id"]
+        == original["lineage_binding"]["execution_id"]
+    )
+    swapped = deepcopy(stopped)
+    swapped["lineage_binding"]["parent_execution_id"] = later["lineage_binding"]["execution_id"]
+    _reject(swapped)
+    assert "DUPLICATE_SOURCE_NOT_SUPPLIED" in mission.replay_frozen_round(stopped)["limitations"]
