@@ -172,6 +172,8 @@ def _role_body(variant: str, role: str, refs, context: dict) -> dict:
             or context.get("require_material_change")
             or context.get("round_no", 1) > 1
         ) else 2
+        if variant == "above_scope":
+            holding = search_scope().max_holding_sessions + 1
         return {
             "mechanism": "Volume expansion predicts next-close strength.",
             "alternative": "Volume spikes may be noise.",

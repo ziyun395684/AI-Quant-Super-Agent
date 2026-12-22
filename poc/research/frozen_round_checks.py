@@ -1,0 +1,391 @@
+"""Offline consistency checks for frozen autonomous Mission evidence.
+
+A self-contained archive can demonstrate internal consistency, not authorship.
+Externally retained digests must be checked by the caller at the trust boundary.
+"""
+
+import json
+import re
+from datetime import UTC, datetime
+from hashlib import sha256
+from itertools import pairwise
+
+from poc.data.synthetic_ohlcv import FrozenOHLCV
+from poc.model_gateway.research_roles_v2 import RoleRequestV2
+from poc.scheduler.agent_roster import AgentId
+
+
+def _digest(value):
+    raw = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return sha256(raw.encode()).hexdigest()
+
+
+def _require(condition, label):
+    if not condition:
+        raise ValueError(f"frozen {label} mismatch")
+
+
+def _dates(values):
+    _require(isinstance(values, list) and 3 <= len(values) <= 24, "window length")
+    result = []
+    for value in values:
+        moment = datetime.fromisoformat(value)
+        _require(
+            moment.tzinfo is not None and moment.astimezone(UTC).isoformat() == value, "session"
+        )
+        result.append(moment)
+    _require(all(a < b for a, b in pairwise(result)), "session order")
+    return result
+
+
+def check_window(archive, parent):
+    window = archive["window"]
+    train = _dates(window["train"])
+    oos = _dates(window["oos"])
+    _require(window["cutoff"] == window["train"][-1] and train[-1] < oos[0], "train/OOS split")
+    if parent is not None:
+        _require(archive["round_no"] == 2 and parent["round_no"] == 1, "parent round")
+        _require(archive["previous_archive_digest"] == _digest(parent), "parent digest")
+        for key in (
+            "mission_id",
+            "pool_ref",
+            "execution_ref",
+            "evaluation_scope_ref",
+            "model_source",
+            "limits",
+        ):
+            _require(parent[key] == archive[key], f"parent {key}")
+        _require(_dates(parent["window"]["oos"])[-1] < train[0], "consumed parent window")
+
+
+def snapshot_bar(frozen: FrozenOHLCV, index: int, day: datetime):
+    """Project a verified snapshot with exactly the same price scale on both paths."""
+    bar = frozen.bar
+    _require(bar.event_time == day, "snapshot session")
+    return {
+        "session": index,
+        "session_date": day.astimezone(UTC).isoformat(),
+        **{
+            field: int(getattr(bar, field) / frozen.tick_size)
+            for field in ("open", "high", "low", "close")
+        },
+        "volume_lots": bar.volume_lots,
+    }
+
+
+def _project(manifests, symbol, refs, dates):
+    _require(isinstance(manifests, list) and len(manifests) == len(refs), "manifest count")
+    bars = []
+    for i, (manifest, ref, day) in enumerate(zip(manifests, refs, dates, strict=True)):
+        frozen = FrozenOHLCV.decode(manifest.encode("utf-8"))
+        _require(frozen.snapshot_id == ref and frozen.as_of == dates[-1], "snapshot identity")
+        _require(frozen.bar.instrument == f"SYN_{symbol}", "snapshot symbol")
+        bars.append(snapshot_bar(frozen, i, day))
+    return bars
+
+
+def check_snapshots(archive, *, historical):
+    protocol = archive["protocol"]
+    train = archive["train_data"]
+    evaluation = archive["evaluation"]
+    window = archive["window"]
+    refs = train["snapshot_refs"]
+    oos_refs = evaluation["oos_refs"]
+    _require(train["sessions"] == window["train"], "training dates")
+    _require(protocol["snapshot_ids"] == sorted(refs), "protocol snapshots")
+    _require(protocol["frozen_at"] == window["cutoff"], "protocol cutoff")
+    _require(evaluation["oos_dates"] == window["oos"], "OOS dates")
+    _require(
+        len(refs) == len(window["train"]) and len(oos_refs) == len(window["oos"]),
+        "snapshot lengths",
+    )
+    all_refs = refs + oos_refs
+    _require(
+        len(set(all_refs)) == len(all_refs)
+        and all(re.fullmatch("[0-9a-f]{64}", ref) for ref in all_refs),
+        "snapshot references",
+    )
+    symbol = train["symbol"]
+    _require(re.fullmatch("[0-9]{6}", symbol), "selected symbol")
+    selected = archive["decision"]["selected_ref"]
+    if selected.startswith("TOPIC-"):
+        _require(selected == f"TOPIC-{symbol}", "selected topic")
+    calls = {call["role"]: call for call in archive["role_calls"]}
+    for role in ("A02", "A04"):
+        _require(calls[role]["context"].get("symbol", symbol) == symbol, f"{role} symbol")
+    _require(archive["pool_ref"] == calls["A01"]["context"]["pool_ref"], "pool")
+    opportunity = archive["opportunity"]
+    if "opportunities" in opportunity:
+        topic = f"TOPIC-{symbol}"
+        candidates = calls["A01"]["context"]["candidates"]
+        (item,) = [c for c in candidates if c["topic_ref"] == topic]
+        _require(item["symbol"] == symbol and set(item["snapshot_refs"]) <= set(refs), "nominee")
+        (nomination,) = [c for c in opportunity["opportunities"] if c["topic_ref"] == topic]
+        _require(nomination["evidence_ref"] in refs, "nomination evidence")
+    else:
+        _require(set(opportunity["candidate_refs"]) <= set(refs), "opportunity snapshots")
+    if historical and "snapshot_manifests" not in archive:
+        return None
+    manifests = archive["snapshot_manifests"]
+    bars = _project(manifests["oos"], symbol, oos_refs, _dates(window["oos"]))
+    _require(_digest(bars) == _digest(evaluation["bars"]), "snapshot prices")
+    return _project(manifests["train"], symbol, refs, _dates(window["train"]))
+
+
+def check_envelope(archive, node_specs):
+    _require(
+        archive["scope"] == "LAB_OFFLINE" and archive["pipeline"] == "AUTONOMOUS_V2",
+        "mission scope",
+    )
+    _require(archive["model_source"] in ("MOCK", "TEST_TRANSPORT"), "model source")
+    _require(
+        archive["admitted_count"] == 0
+        and archive["gates"] == {"G6": "NOT_RUN", "G7": "NOT_RUN"}
+        and archive["audit"]
+        == {
+            "independent_audit": "NOT_RUN",
+            "blind_test": "NOT_RUN",
+            "replay": "NOT_RUN",
+            "research_grade": "INELIGIBLE",
+        },
+        "gates",
+    )
+    mission = archive["mission_id"]
+    tag = sha256(mission.encode()).hexdigest()[:10]
+    number = archive["round_no"]
+    nodes = archive["nodes"]
+    _require(len(nodes) == len(node_specs), "node count")
+    for i, (node, (key, owner, work)) in enumerate(zip(nodes, node_specs, strict=True), 1):
+        _require(
+            node["key"] == key
+            and node["owner"] == owner.value
+            and node["seq"] == i
+            and node["work_type"] == work.value
+            and node["task_id"] == f"v33-{tag}-r{number}-{i}-{key}",
+            "task identity",
+        )
+    for call in archive["role_calls"]:
+        (node,) = [n for n in nodes if n["task_id"] == call["task_id"]]
+        role = call["role"]
+        _require(
+            call["model_source"] == archive["model_source"]
+            and call["round_no"] == number
+            and role == node["owner"]
+            and call["call_id"] == f"v2-r{number}-{node['seq']}-{role}",
+            "role binding",
+        )
+        request = RoleRequestV2(
+            mission,
+            number,
+            node["task_id"],
+            call["call_id"],
+            AgentId(role),
+            tuple(call["refs"]),
+            call["context"],
+        )
+        _require(request.digest == call["request_digest"], "role request")
+        if call["status"] == "SETTLED":
+            _require(call["call_ref"].endswith(":" + call["response_digest"]), "role receipt")
+            if node.get("role_output") is not None:
+                _require(call["decision"] == node["role_output"], "node decision")
+            if node.get("context") is not None:
+                _require(
+                    node["context"] == call["context"] and node["refs"] == call["refs"],
+                    "node request",
+                )
+    if archive["terminal_status"] == "BACKTESTED":
+        _require(
+            archive["evaluation"] is not None
+            and archive["task_id"] == nodes[-1]["task_id"]
+            and all(n["state"] == "SUCCEEDED" for n in nodes),
+            "completed round",
+        )
+    elif archive["terminal_status"] not in ("FAILED", "NO_OP", "CANCELLED"):
+        raise ValueError("invalid frozen terminal status")
+
+
+def check_parent(archive, parent):
+    number = archive["round_no"]
+    calls = {call["role"]: call for call in archive["role_calls"]}
+    previous = archive["previous_archive_digest"]
+    decision = calls.get("A00", {}).get("context", {})
+    if number == 1:
+        _require(
+            "parent_ref" not in decision and "parent_feedback" not in decision, "first decision"
+        )
+        return
+    _require(re.fullmatch("[a-f0-9]{64}", previous), "parent reference")
+    if "A00" in calls:
+        _require(
+            decision["parent_ref"] == previous and previous in calls["A00"]["refs"], "A00 parent"
+        )
+        if archive["decision"] and archive["decision"]["action"] in ("REVISE", "CHANGE_METHOD"):
+            _require(previous in archive["decision"]["memory_refs"], "decision memory")
+    if "A02" in calls:
+        _require(previous in calls["A02"]["refs"], "A02 parent")
+    if parent is None:
+        return
+    reason = parent["reason"]
+    eligible = (parent["terminal_status"] == "BACKTESTED" and reason in ("", "BACKTEST_LOSS")) or (
+        parent["terminal_status"] == "FAILED" and reason == "STRATEGY_REJECTED"
+    )
+    _require(eligible, "parent continuation")
+    if "A00" in calls:
+        _require(
+            decision["parent_reason"] == reason
+            and decision.get("parent_feedback") == (parent.get("feedback") if reason else None),
+            "parent feedback",
+        )
+        if decision.get("parent_topic") is not None:
+            _require(decision["parent_topic"] == parent["decision"]["selected_ref"], "parent topic")
+    if reason and "A02" in calls:
+        _require(
+            calls["A02"]["context"]["parent_hypothesis"] == parent["hypothesis"],
+            "parent hypothesis",
+        )
+    strategy = archive["strategy"]
+    prior = parent["strategy"]
+    if strategy:
+        _require(
+            strategy["parent_version"] == (prior["version"] if prior else None), "parent version"
+        )
+    context = calls.get("A04", {}).get("context", {})
+    if context.get("parent_spec") is not None:
+        _require(
+            prior
+            and prior["spec"] == context["parent_spec"]
+            and parent["hypothesis"] == context["parent_hypothesis"]
+            and prior["version"] == context["parent_version"],
+            "revision parent",
+        )
+
+
+def check_execution(archive, parent, *, historical):
+    """Cross-check redundant claims against execution and the five registered stages."""
+    evaluation = archive["evaluation"]
+    protocol = archive["protocol"]
+    strategy = archive["strategy"]
+    number = archive["round_no"]
+    tag = sha256(archive["mission_id"].encode()).hexdigest()[:10].upper()
+    candidate = f"CAND-V33-{tag}-{number}"
+    _require(
+        archive["candidate_id"] == candidate
+        and strategy["strategy_id"] == f"V33-{tag}"
+        and evaluation["attempt_id"] == f"SYNTH-V33-{tag}-{number}",
+        "execution identity",
+    )
+    calls = {call["role"]: call for call in archive["role_calls"]}
+    _require(calls["A04"]["call_ref"] == strategy["model_call_ref"], "A04 receipt")
+    nodes = {n["key"]: n for n in archive["nodes"]}
+    _require(nodes["split"]["result_digest"] == _digest(protocol), "protocol node")
+    _require(nodes["strategy"]["result_digest"] == strategy["spec_digest"], "strategy node")
+    fill_count = evaluation["summary"]["fills"]
+    backtest = nodes["backtest"]
+    _require(
+        backtest["result_digest"] == evaluation["evidence_digest"]
+        and backtest["role_output"]
+        == {
+            "ref": candidate,
+            "status": "COMPLETED",
+            "candidate_id": candidate,
+            "fill_count": fill_count,
+            "reason_codes": [],
+        },
+        "backtest node",
+    )
+    if "A09" in calls:
+        context = calls["A09"]["context"]
+        _require(
+            context["ledger_digest"] == evaluation["ledger_digest"]
+            and context["candidate_id"] == candidate
+            and context["fills"] == fill_count,
+            "archive role evidence",
+        )
+    risk = archive["risk"]
+    if risk is not None:
+        _require(
+            risk["ref"] == candidate and nodes["risk"]["result_digest"] == _digest(risk),
+            "risk node",
+        )
+    if archive["terminal_status"] == "BACKTESTED":
+        _require(
+            risk
+            and risk["status"] == "PASS"
+            and archive["disposition"]["disposition"] == "KEEP"
+            and archive["disposition"]["ref"] == candidate,
+            "completed disposition",
+        )
+    if archive["reason"] == "A09_REJECTED":
+        _require(archive["disposition"]["disposition"] == "REJECT", "rejection")
+    hkey = archive["hypothesis_key"]
+    decision = archive["decision"]
+    opportunity_id = archive["opportunity"].get("opportunity_id") or archive.get(
+        "selected_opportunity_id"
+    )
+    subject = {
+        "decision_id": decision["decision_id"],
+        "selected_ref": decision["selected_ref"],
+        "opportunity_id": opportunity_id,
+        "decision": decision,
+    }
+    parent_digest = archive.get("parent_artifact_digest")
+    if parent is not None:
+        actual = (parent.get("strategy") or {}).get("artifact_digest")
+        _require(historical or parent_digest == actual, "parent artifact")
+        parent_digest = actual
+    if strategy["parent_version"] is None:
+        _require(parent_digest is None and strategy["version"] == 1, "root strategy")
+    elif not historical:
+        _require(
+            number == 2
+            and strategy["version"] == 2
+            and strategy["parent_version"] == 1
+            and re.fullmatch("[0-9a-f]{64}", parent_digest),
+            "revision version",
+        )
+    payloads = {
+        "TOPIC_SELECTION": subject,
+        "HYPOTHESIS": {
+            "hypothesis_id": hkey,
+            "hypothesis_key": hkey,
+            "hypothesis": archive["hypothesis"],
+        },
+        "PROTOCOL": {
+            **protocol,
+            "hypothesis_id": hkey,
+            "trial_cap": 1,
+            "cost_ref": archive["costs_ref"],
+        },
+        "STRATEGY_PARAMS": {
+            "strategy_id": strategy["strategy_id"],
+            "protocol_id": protocol["protocol_id"],
+            "parameter_space": archive["hypothesis"]["parameter_space"],
+            "hypothesis_ref": hkey,
+            "spec": strategy["spec"],
+            "spec_digest": strategy["spec_digest"],
+            "parent_version": strategy["parent_version"] or 0,
+            "parent_artifact_digest": parent_digest or "",
+        },
+        "RESULT": {
+            "candidate_id": candidate,
+            "attempt_id": evaluation["attempt_id"],
+            "strategy_id": strategy["strategy_id"],
+            "terminal_reason": "BACKTESTED",
+            "ledger_ref": evaluation["ledger_digest"],
+            "ledger_digest": evaluation["ledger_digest"],
+            "evidence_digest": evaluation["evidence_digest"],
+            "summary": evaluation["summary"],
+            "parent_archive_digest": archive["previous_archive_digest"] or "",
+        },
+    }
+    _require([r["stage"] for r in archive["lineage"]] == list(payloads), "lineage order")
+    for record in archive["lineage"]:
+        stage = record["stage"]
+        if (
+            historical
+            and stage == "STRATEGY_PARAMS"
+            and strategy["parent_version"]
+            and not parent_digest
+        ):
+            continue  # The parent artifact was never copied into this historical single-round file.
+        _require(record["payload_digest"] == _digest(payloads[stage]), f"{stage} lineage")

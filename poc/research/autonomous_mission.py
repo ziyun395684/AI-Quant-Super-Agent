@@ -33,6 +33,14 @@ from poc.model_gateway.research_roles_v2 import (
     validate_decision,
 )
 from poc.research.feature_ops import MARKET_FIELDS
+from poc.research.frozen_round_checks import (
+    check_envelope,
+    check_execution,
+    check_parent,
+    check_snapshots,
+    check_window,
+    snapshot_bar,
+)
 from poc.research.hypothesis_contract import (
     HypothesisContractRejected,
     LineageStage,
@@ -56,6 +64,7 @@ from poc.research.strategy_runtime import (
     StrategyRuntimeRejected,
     compile_strategy_artifact,
     evaluate_candidate_oos,
+    legacy_replay_result,
     replay_strategy,
     seal_candidate,
 )
@@ -131,7 +140,7 @@ _ROUNDS_DDL = """CREATE TABLE IF NOT EXISTS aqs_v33_rounds (
  PRIMARY KEY(mission, round_no))"""
 _ARCHIVES_DDL = """CREATE TABLE IF NOT EXISTS aqs_lab_archives (
  mission TEXT PRIMARY KEY, digest TEXT NOT NULL, payload BLOB NOT NULL)"""
-ARCHIVE_SCHEMA = "AutonomousRoundArchive.v2"
+ARCHIVE_SCHEMA = "AutonomousRoundArchive.v3"
 
 
 def _canon(value: object) -> str:
@@ -314,24 +323,22 @@ def _evidence_document(
     }
 
 
-def replay_frozen_round(archive: Mapping[str, object]) -> dict[str, object]:
-    """Replay a stored round from frozen responses only; no transport is touched.
+def replay_frozen_round(
+    archive: Mapping[str, object], *, parent: Mapping[str, object] | None = None
+) -> dict[str, object]:
+    """Recompute a frozen LAB round without calling any role or live service.
 
-    Current archives carry ``schema == ARCHIVE_SCHEMA`` and must contain
-    ``feedback``, recomputed here from the replayed summary.  A legacy archive
-    with no ``schema`` key is read-only compatible with both the 59d2ce1 shape
-    (``feedback`` present) and earlier pre-feedback packages (``feedback``
-    absent).  When legacy feedback is present it is recomputed and compared;
-    when absent it is skipped.  The legacy digest is the old canonical digest
-    of every field except ``replay``; compatibility is limited because the
-    original legacy run never attested the feedback diagnostic.  Pre-48b23a8
-    T15 archives may also use older holding semantics and are not guaranteed to
-    replay consistently.  Failed-round archives without an evaluation (for
-    example ``hypothesis is None``) have no strategy replay; only their frozen
-    envelope and digest are checked (an evaluation-bearing archive with no
-    hypothesis is rejected).  Unknown schemas are rejected rather than guessed
-    at.
+    With a parent, also verify its contents, lineage and unconsumed window.
+    A single second round attests only to internal references. Old archives
+    cannot prove the original snapshot bytes or any missing feedback.
     """
+    try:
+        return _replay_frozen_round(archive, parent)
+    except (KeyError, IndexError, AttributeError, TypeError, DecimalException, OverflowError) as exc:
+        raise ValueError("invalid frozen evidence structure") from exc
+
+
+def _replay_frozen_round(archive, parent):
     if not isinstance(archive, Mapping):
         raise ValueError("frozen round archive must be a mapping")  # noqa: TRY004
     round_no = archive.get("round_no")
@@ -344,12 +351,33 @@ def replay_frozen_round(archive: Mapping[str, object]) -> dict[str, object]:
             raise ValueError("round 1 archive cannot carry a parent digest")
     elif type(previous) is not str or len(previous) != 64:
         raise ValueError("round 2 archive lacks a parent digest")
+    digest = _frozen_replay_digest(archive)
+    stored = archive.get("replay")
+    if not isinstance(stored, Mapping) or stored.get("digest") != digest:
+        raise ValueError("frozen replay digest mismatch")
     legacy = "schema" not in archive
+    historical = archive.get("schema") != ARCHIVE_SCHEMA
+    limitations = []
+    if historical:
+        limitations.append("HISTORICAL_SCHEMA")
+        if "snapshot_manifests" not in archive:
+            limitations.append("SNAPSHOT_CONTENT_NOT_ATTESTED")
+        if "feedback" not in archive:
+            limitations.append("FEEDBACK_NOT_ATTESTED")
+    if parent is not None:
+        if round_no != 2 or parent.get("round_no") != 1:
+            raise ValueError("invalid frozen parent round")
+        replay_frozen_round(parent)
+    elif round_no == 2:
+        limitations.append("PARENT_NOT_SUPPLIED")
     if not legacy:
-        if archive.get("schema") != ARCHIVE_SCHEMA:
+        if archive.get("schema") not in (ARCHIVE_SCHEMA, "AutonomousRoundArchive.v2"):
             raise ValueError(f"unsupported frozen archive schema: {archive.get('schema')!r}")
         if "feedback" not in archive:
             raise ValueError("frozen archive missing feedback")
+    check_window(archive, parent)
+    check_envelope(archive, _NODES)
+    check_parent(archive, parent)
     calls = archive.get("role_calls") or []
     if not isinstance(calls, list):
         raise ValueError("frozen role calls must be a list")  # noqa: TRY004
@@ -383,6 +411,8 @@ def replay_frozen_round(archive: Mapping[str, object]) -> dict[str, object]:
                 raise ValueError(f"frozen role output rejected: {exc}") from None
             if role.value in validated:
                 raise ValueError("duplicate frozen role call")
+            if _canon(outcome) != _canon(call.get("decision")):
+                raise ValueError("frozen role decision mismatch")
             validated[role.value] = outcome
         elif status != "REJECTED":
             raise ValueError("unknown frozen role call status")
@@ -394,7 +424,20 @@ def replay_frozen_round(archive: Mapping[str, object]) -> dict[str, object]:
         stored = archive.get(key)
         if stored is None:
             if role in validated:
-                raise ValueError(f"frozen {role} call has no archived output")
+                # A settled model reply can still be rejected by the host. Never
+                # promote the rejected proposal into a frozen hypothesis.
+                if not (
+                    role == "A02" and archive["evaluation"] is None
+                    and archive["terminal_status"] == "FAILED"
+                    and archive["reason"] == "ROLE_REJECTED"
+                    and archive["failure_codes"] == ["HYPOTHESIS_NOT_ALLOWED"]
+                    and archive["nodes"][3]["state"] == "FAILED"
+                    and archive["protocol"] is None and archive["hypothesis_key"] is None
+                    and (validated[role]["direction"] == "SHORT"
+                         or set(validated[role]["permitted_features"]) - set(AUTHORIZED_FEATURES))
+                ):
+                    raise ValueError(f"frozen {role} call has no archived output")
+                limitations.append("HOST_REJECTED_PROPOSAL_ONLY")
         elif role not in validated or validated[role] != stored:
             raise ValueError(f"frozen {role} output mismatch")
     hkey = archive.get("hypothesis_key")
@@ -503,6 +546,8 @@ def replay_frozen_round(archive: Mapping[str, object]) -> dict[str, object]:
         if candidate.get("compiler_version") != artifact.compiler_version or candidate.get("tests_digest") != artifact.tests_digest:
             raise ValueError("frozen candidate compiler binding mismatch")
         parameters = archive.get("parameters")
+        if _canon(parameters) != _canon(_final_parameters(spec, hypothesis)):
+            raise ValueError("frozen strategy parameters mismatch")
         parameters_digest = _hex(_canon(parameters))
         if parameters_digest != archive.get("parameters_digest") or parameters_digest != candidate.get("parameters_digest"):
             raise ValueError("frozen parameters digest mismatch")
@@ -531,6 +576,8 @@ def replay_frozen_round(archive: Mapping[str, object]) -> dict[str, object]:
         bars_digest = _hex(_canon(bars))
         if bars_digest != evaluation.get("bars_digest"):
             raise ValueError("frozen bars digest mismatch")
+        check_snapshots(archive, historical=historical)
+        check_execution(archive, parent, historical=historical)
         result = replay_strategy(
             compiled,
             bars,
@@ -539,6 +586,11 @@ def replay_frozen_round(archive: Mapping[str, object]) -> dict[str, object]:
             hypothesis=hypothesis,
             scope=scope,
         )
+        if historical and "snapshot_manifests" not in archive:
+            result = legacy_replay_result(result)
+            limitations.append("LEGACY_LEDGER_PROJECTION")
+        if _canon(result.rows) != _canon(evaluation.get("rows")):
+            raise ValueError("frozen daily ledger mismatch")
         if (
             result.ledger_digest != evaluation.get("ledger_digest")
             or result.summary != evaluation.get("summary")
@@ -549,8 +601,15 @@ def replay_frozen_round(archive: Mapping[str, object]) -> dict[str, object]:
                 result.summary,
                 benchmark_ref=str(archive.get("benchmark_ref", BENCHMARK_REF)),
             )
-            if archive.get("feedback") != expected_feedback:
+            if (historical and archive["terminal_status"] == "FAILED"
+                    and archive.get("feedback") is None):
+                limitations.append("FEEDBACK_NOT_ATTESTED")
+            elif _canon(archive.get("feedback")) != _canon(expected_feedback):
                 raise ValueError("frozen round feedback mismatch")
+            if archive["terminal_status"] == "BACKTESTED":
+                reason = expected_feedback["reason"]
+                if archive["reason"] != reason or archive["failure_codes"] != ([reason] if reason else []):
+                    raise ValueError("frozen terminal feedback mismatch")
         expected_doc = _evidence_document(
             candidate,
             attempt_id=str(evaluation.get("attempt_id")),
@@ -590,14 +649,9 @@ def replay_frozen_round(archive: Mapping[str, object]) -> dict[str, object]:
             raise ValueError("frozen strategy without an evaluation")
         if archive.get("feedback") is not None:
             raise ValueError("frozen archive without an evaluation cannot carry feedback")
-    # New and legacy archives use the same canonical digest of every field
-    # except replay.  Legacy archives never attested the feedback diagnostic;
-    # present legacy feedback is checked during replay, absent feedback cannot.
-    digest = _frozen_replay_digest(archive)
-    stored = archive.get("replay")
-    if not isinstance(stored, Mapping) or stored.get("digest") != digest:
-        raise ValueError("frozen replay digest mismatch")
     return {
+        "parent_check": "VERIFIED" if parent is not None else "NOT_RUN",
+        "limitations": limitations,
         "digest": digest,
         "role_calls": verified,
         "evaluation": recomputed,
@@ -1594,14 +1648,13 @@ class AutonomousMission:
             price_field="close",
         )
         started_at = datetime.now(UTC)
-        finished_at = datetime.now(UTC)
         outcome = evaluate_candidate_oos(
             register=register, registry=registry, candidate_id=candidate_id,
             hypothesis=h, scope=scope, artifact=artifact, parameters=parameters,
             costs_ref=COSTS_REF, costs=costs, train_data=train_data,
             benchmark_ref=BENCHMARK_REF, engine_ref=ENGINE_REF, bars=bars,
             replay_config=replay_config, attempt_id=attempt_id,
-            started_at=started_at, finished_at=finished_at,
+            started_at=started_at,
         )
         evidence_document = json.loads(
             register.evidence(str(outcome["evidence_digest"])).decode("utf-8")
@@ -1634,7 +1687,8 @@ class AutonomousMission:
             train_data=train_data, outcome=outcome, oos_refs=oos_refs, bars=bars,
             parameters=parameters, parameters_digest=_hex(_canon(parameters)),
             created_at=created_at, sealed_at=sealed_at,
-            attempt_started_at=started_at, attempt_finished_at=finished_at,
+            attempt_started_at=_parse_time(evidence_document["started_at"], "attempt start"),
+            attempt_finished_at=_parse_time(evidence_document["finished_at"], "attempt completion"),
             replay_config=replay_config.document,
             replay_config_digest=replay_config.digest,
             bars_digest=_hex(_canon(bars)),
@@ -1655,18 +1709,7 @@ class AutonomousMission:
         bars: list[dict[str, object]] = []
         for index, ref in enumerate(refs):
             frozen = self._store.get(ref, decision_time=decision_time)
-            bar = frozen.bar
-            tick = frozen.tick_size
-            row: dict[str, object] = {
-                "session": index,
-                "session_date": _iso(sessions[index]),
-                "open": int((bar.open / tick).to_integral_value()),
-                "high": int((bar.high / tick).to_integral_value()),
-                "low": int((bar.low / tick).to_integral_value()),
-                "close": int((bar.close / tick).to_integral_value()),
-                "volume_lots": int(bar.volume_lots),
-            }
-            bars.append(row)
+            bars.append(snapshot_bar(frozen, index, sessions[index]))
         return bars
 
     def _node_risk(self, task_id, stage):
@@ -1772,7 +1815,22 @@ class AutonomousMission:
             "terminal_status": status,
             "reason": reason,
             "failure_codes": list(codes),
-            "feedback": stage.get("round_feedback"),
+            "feedback": round_feedback(outcome["summary"]) if evaluation is not None else None,
+            "selected_opportunity_id": (
+                stage["opportunity_obj"].opportunity_id if stage.get("opportunity_obj") else None
+            ),
+            "parent_artifact_digest": stage.get("parent_artifact_digest"),
+            "revision_probe": stage.get("revision_probe"),
+            "snapshot_manifests": None if evaluation is None else {
+                part: [
+                    self._store.get(ref, decision_time=sessions[-1]).manifest().decode("utf-8")
+                    for ref in refs
+                ]
+                for part, sessions, refs in (
+                    ("train", train, stage["train_data"]["snapshot_refs"]),
+                    ("oos", oos, stage["oos_refs"]),
+                )
+            },
             "task_id": top_task,
             "previous_archive_digest": parent["archive_digest"] if parent else None,
             "limits": {
