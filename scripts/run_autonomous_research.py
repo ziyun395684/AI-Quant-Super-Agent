@@ -9,7 +9,7 @@ from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from sqlalchemy import URL, create_engine
+from sqlalchemy import URL, create_engine, inspect
 from sqlalchemy.exc import SQLAlchemyError
 
 from poc.data.synthetic_ohlcv import FrozenOHLCVStore
@@ -19,6 +19,177 @@ from poc.research.lab_mission import VALUE_DIMENSIONS, LabMission
 from poc.scheduler.agent_roster import AgentId
 from poc.scheduler.task_journal import SyntheticTaskJournal
 from poc.security.control import OperationBlocked, SafetyControl
+
+
+_V2_SYMBOLS = ("000001", "000002", "000003")
+_V2_FIRST = datetime(2026, 10, 1, 7, tzinfo=UTC)
+_V2_CALENDAR = tuple(_V2_FIRST + timedelta(days=i) for i in range(72))
+_V2_REFS = {
+    "pool_ref": "fixture-stock-v33",
+    "calendar_ref": "fixture-calendar-v33",
+    "clock_policy_ref": "rolling-split-v2",
+    "execution_ref": "next-close-fixture-v2",
+    "evaluation_ref": "provisional-v33",
+}
+_V2_EVALUATION = Path(__file__).resolve().parents[1] / "config/evaluation_defaults.json"
+
+
+def _v2_mock(request, messages):
+    """Explicit V2 fixture: answers only from the request context, never pre-filled trades."""
+    role = request.role.value
+    refs = tuple(request.refs)
+    context = dict(request.context)
+    if role == "A01":
+        ref = next(
+            item
+            for item in refs
+            if len(item) == 64 and all(char in "0123456789abcdef" for char in item)
+        )
+        body = {
+            "opportunity_id": "OPP-000001",
+            "market": "STOCK",
+            "pool_ref": context["pool_ref"],
+            "candidate_refs": [ref],
+            "as_of": context["decision_time"],
+            "period": "1d",
+            "feature_refs": ["volume_lots"],
+            "observed_facts": [{"text": "Volume and close trend", "evidence_refs": [ref]}],
+            "regime": "SYNTH",
+            "quality_flags": [],
+        }
+    elif role == "A00":
+        required = list(context.get("required_actions") or [])
+        parent = context.get("parent_ref")
+        body = {
+            "decision_id": "DEC-V33-R2" if parent else "DEC-V33-R1",
+            "action": "CHANGE_METHOD" if required else "NEW_TOPIC",
+            "selected_ref": "METHOD-VOLUME-FILTER" if required else "TOPIC-000001",
+            "alternatives": (
+                ["METHOD-VOLUME-FILTER", "TOPIC-000001"] if required else ["TOPIC-000001"]
+            ),
+            "rejected_reasons": (
+                {"TOPIC-000001": {"code": "LOWER_NOVELTY", "detail": "Keep the diagnosed path"}}
+                if required
+                else {}
+            ),
+            "memory_refs": [parent] if parent else [],
+            "expected_information": 0.5,
+            "cost_ceiling": 0.0,
+            "change_from_parent": (
+                "Rebuild with the single diagnosed method change" if required else None
+            ),
+        }
+    elif role == "A02":
+        holding = (
+            3
+            if context.get("require_material_change") or context.get("round_no", 1) > 1
+            else 2
+        )
+        body = {
+            "mechanism": "Volume expansion predicts next-close strength.",
+            "alternative": "Volume spikes may be noise.",
+            "domain": "STOCK",
+            "signal_time": "next-close",
+            "direction": "LONG",
+            "holding": holding,
+            "benchmark": "V33-BENCH",
+            "prediction": "High volume closes higher next bar.",
+            "falsifier": "No entries or negative return.",
+            "permitted_features": ["close", "volume_lots"],
+            "parameter_space": {"min_volume_lots": 50},
+            "negative_control": "Shuffled volume series.",
+        }
+    elif role == "A04":
+        body = {
+            "schema": "StrategySpec.v2",
+            "market": "STOCK",
+            "period": "1d",
+            "entry": ["gt", ["field", "volume_lots"], ["int", 50]],
+            "exit": [
+                "or",
+                ["ge", ["held_sessions"], ["int", 1]],
+                ["lt", ["field", "close"], ["int", 1]],
+            ],
+            "sizing": {"kind": "target_weight_bps", "value": 5000},
+            "execution_ref": "next-close-v2",
+            "risk_ref": "host-policy-fixture-v2",
+        }
+    elif role == "A09":
+        body = {"ref": refs[0], "disposition": "KEEP", "reason": "Frozen candidate archived"}
+    else:
+        raise ValueError(f"unexpected V2 mock role {role}")
+    return Fixture(Outcome.RESPONSE, "v33-review", json.dumps(body), Usage(8, 8))
+
+
+def _workspace_prepare(workspace: Path, *, write: bool, initialize: bool) -> dict:
+    """Create only missing temporary synthetic workspace files; never clear existing data."""
+    if write:
+        if workspace.exists() and not workspace.is_dir():
+            raise ValueError("WORKSPACE_NOT_A_DIRECTORY")
+        if workspace.is_dir() and any(workspace.iterdir()):
+            known = ("tasks.db", "bars.db", "data", "memory.db")
+            if not any((workspace / name).exists() for name in known):
+                raise ValueError("WORKSPACE_NOT_EMPTY")
+        workspace.mkdir(parents=True, exist_ok=True)
+    elif not workspace.is_dir():
+        raise ValueError("WORKSPACE_NOT_INITIALIZED")
+    root = workspace / "data"
+    database = workspace / "tasks.db"
+    snapshots = workspace / "bars.db"
+    memory = workspace / "memory.db"
+    if not write:
+        if not database.is_file() or not snapshots.is_file():
+            raise ValueError("WORKSPACE_NOT_INITIALIZED")
+        return {"root": root, "database": database, "snapshots": snapshots, "memory": memory}
+    engine = create_engine(URL.create("sqlite", database=str(database)))
+    try:
+        had_control = inspect(engine).has_table("safety_control_state")
+        journal = SyntheticTaskJournal(engine)
+        journal.initialize()
+        control = SafetyControl(engine, services=("scheduler",), local_fixture=True)
+        control.initialize()
+        if initialize and not had_control:
+            snapshot = control.snapshot()
+            control.acknowledge_stopped(
+                service_id="scheduler", fencing_token=snapshot.fencing_token
+            )
+            control.recover(
+                actor="v33-cli-fixture",
+                reason="temporary offline synthetic workspace",
+                human_confirmed=True,
+            )
+            control.set_operation_mode(
+                "AUTONOMOUS",
+                actor="v33-cli-fixture",
+                reason="temporary offline synthetic workspace",
+                human_confirmed=True,
+            )
+        root.mkdir(exist_ok=True)
+        for index, symbol in enumerate(_V2_SYMBOLS):
+            csv_path = root / f"{symbol}.csv"
+            if csv_path.exists():
+                continue
+            rows = "".join(
+                f"{day.date()},{symbol},{10 + i + index},{10 + i + index},"
+                f"{10 + i + index},{10 + i + index},100\n"
+                for i, day in enumerate(_V2_CALENDAR)
+            )
+            csv_path.write_text(
+                "日期,股票代码,开盘,收盘,最高,最低,成交量\n" + rows, encoding="utf-8"
+            )
+        store = FrozenOHLCVStore(snapshots)
+        return {
+            "root": root,
+            "database": database,
+            "snapshots": snapshots,
+            "memory": memory,
+            "journal": journal,
+            "control": control,
+            "store": store,
+        }
+    except Exception:
+        engine.dispose()
+        raise
 
 
 def _mock(request, messages):
@@ -110,6 +281,8 @@ def _spec_main(argv: list[str]) -> int:
     parser.add_argument("--mission")
     parser.add_argument("--mock", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--pipeline", choices=("LAB_V1", "AUTONOMOUS_V2"), default="LAB_V1")
+    parser.add_argument("--workspace", type=Path)
     args = None
     spec = None
     engine = None
@@ -127,26 +300,85 @@ def _spec_main(argv: list[str]) -> int:
             raise ValueError("EXPLICIT_MOCK_REQUIRED")
         if args.mission and spec and args.mission != spec.mission_id:
             raise ValueError("MISSION_ID_MISMATCH")
-        refs = {
-            "pool_ref": "fixture-stock-v33",
-            "calendar_ref": "fixture-calendar-v33",
-            "clock_policy_ref": "rolling-split-v2",
-            "execution_ref": "next-close-fixture-v2",
-            "evaluation_ref": "provisional-v33",
-        }
+        if args.workspace and args.pipeline != "AUTONOMOUS_V2":
+            raise ValueError("WORKSPACE_REQUIRES_AUTONOMOUS_V2")
+        refs = dict(_V2_REFS)
         # The built-in registry has metadata only: plan does not provision a single file.
-        first = datetime(2026, 10, 1, 7, tzinfo=UTC)
+        first = _V2_FIRST
         scope = LabHostScope(
             **refs,
-            symbols=("000001", "000002", "000003"),
-            calendar=tuple(first + timedelta(days=i) for i in range(72)),
-            evaluation_config=Path(__file__).resolve().parents[1]
-            / "config/evaluation_defaults.json",
+            symbols=_V2_SYMBOLS,
+            calendar=_V2_CALENDAR,
+            evaluation_config=_V2_EVALUATION,
         )
         authorizer = None
         credential = None
         host_path = os.environ.get("AQS_V33_LAB_HOST")
-        if host_path:
+        if args.workspace:
+            workspace = args.workspace.resolve()
+            options = dict(
+                refs,
+                symbols=_V2_SYMBOLS,
+                calendar=_V2_CALENDAR,
+                evaluation_config=_V2_EVALUATION,
+                root=(workspace / "data").resolve(),
+                snapshot_path=(workspace / "bars.db").resolve(),
+                memory_database=(workspace / "memory.db").resolve(),
+                v2_mock=_v2_mock,
+            )
+            database = (workspace / "tasks.db").resolve()
+            if args.action == "plan":
+                if database.is_file():
+                    engine = create_engine(
+                        URL.create("sqlite", database=str(database)),
+                        creator=lambda p=database: sqlite3.connect(
+                            p.as_uri() + "?mode=ro", uri=True
+                        ),
+                    )
+                    options["journal"] = SyntheticTaskJournal(engine)
+            elif args.action == "stop":
+                where = dict(
+                    symbols=(),
+                    calendar=(),
+                    root=(workspace / "data").resolve(),
+                    snapshot_path=(workspace / "bars.db").resolve(),
+                    memory_database=(workspace / "memory.db").resolve(),
+                    evaluation_config=_V2_EVALUATION,
+                )
+                if database.is_file():
+                    engine = create_engine(URL.create("sqlite", database=str(database)))
+                    where.update(
+                        journal=SyntheticTaskJournal(engine),
+                        control=SafetyControl(engine, services=("scheduler",)),
+                    )
+                options = dict(refs, **where)
+            elif args.action in {"run", "start"}:
+                layout = _workspace_prepare(workspace, write=True, initialize=True)
+                engine = layout["journal"].engine
+                options.update(
+                    root=layout["root"].resolve(),
+                    store=layout["store"],
+                    journal=layout["journal"],
+                    control=layout["control"],
+                    memory_database=layout["memory"].resolve(),
+                )
+            else:
+                layout = _workspace_prepare(workspace, write=False, initialize=False)
+                engine = create_engine(URL.create("sqlite", database=str(layout["database"])))
+                options.update(
+                    root=layout["root"].resolve(),
+                    store=FrozenOHLCVStore(layout["snapshots"]),
+                    journal=SyntheticTaskJournal(engine),
+                    control=SafetyControl(engine, services=("scheduler",)),
+                    memory_database=layout["memory"].resolve(),
+                )
+            scope = LabHostScope(**options)
+            credential = "local-fixture-operator"
+            principal = Principal("V33_LOCAL_FIXTURE", Role.HUMAN_ADMIN, "LOCAL_FIXTURE_ONLY")
+            authorizer = ServerAuthorizer(
+                lambda token: principal if token == credential else None
+            )
+        elif host_path:
             host_file = Path(host_path).resolve(strict=True)
             host = json.loads(host_file.read_text(encoding="utf-8"))
             if (
@@ -180,11 +412,12 @@ def _spec_main(argv: list[str]) -> int:
                 if database.is_file():
                     engine = create_engine(
                         URL.create("sqlite", database=str(database)),
-                        creator=lambda: sqlite3.connect(database.as_uri() + "?mode=ro", uri=True),
+                        creator=lambda p=database: sqlite3.connect(
+                            p.as_uri() + "?mode=ro", uri=True
+                        ),
                     )
                     options["journal"] = SyntheticTaskJournal(engine)
             else:
-
                 def existing(key: str) -> Path:
                     return (host_file.parent / host[key]).resolve(strict=True)
 
@@ -207,6 +440,8 @@ def _spec_main(argv: list[str]) -> int:
                         mock=_mock,
                         evaluation_config=evaluation,
                     )
+                    if args.pipeline == "AUTONOMOUS_V2":
+                        options["v2_mock"] = _v2_mock
                 # Explicit local fixture registration by the trusted CLI operator, not a
                 # request-supplied role or production identity. No external transport exists.
                 credential = "local-fixture-operator"
@@ -215,7 +450,9 @@ def _spec_main(argv: list[str]) -> int:
                     lambda token: principal if token == credential else None
                 )
             scope = LabHostScope(**options)
-        service = MissionService((scope,), authorizer=authorizer, credential=credential)
+        service = MissionService(
+            (scope,), authorizer=authorizer, credential=credential, pipeline=args.pipeline
+        )
         result = service.execute(
             args.action, spec=spec, mission_id=args.mission, dry_run=args.dry_run, mock=args.mock
         )
@@ -289,6 +526,10 @@ def main(argv=None) -> int | None:
     if (
         "--spec" in argv
         or any(arg.startswith("--spec=") for arg in argv)
+        or "--pipeline" in argv
+        or any(arg.startswith("--pipeline=") for arg in argv)
+        or "--workspace" in argv
+        or any(arg.startswith("--workspace=") for arg in argv)
         or (argv and argv[0] in {"plan", "pause", "resume", "stop"})
         or (
             ("--mission" in argv or any(arg.startswith("--mission=") for arg in argv))

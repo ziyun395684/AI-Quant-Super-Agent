@@ -15,6 +15,7 @@ import json
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from decimal import DecimalException
+from fractions import Fraction
 from hashlib import sha256
 from pathlib import Path
 from time import time
@@ -93,7 +94,7 @@ from poc.security.sandbox_artifacts import ArtifactRejected
 PIPELINE = "AUTONOMOUS_V2"
 BENCHMARK_REF = "V33-BENCH-SYNTH"
 COSTS_REF = "V33-COSTS-ZERO"
-RECOVERABLE_ROUND_REASONS = frozenset({"STRATEGY_REJECTED"})
+RECOVERABLE_ROUND_REASONS = frozenset({"STRATEGY_REJECTED", "BACKTEST_LOSS"})
 _STRATEGY_REJECTION_CODES = frozenset(
     {
         "INVALID_SPEC",
@@ -157,8 +158,26 @@ def _payload(stage: LineageStage, value: object) -> dict[str, object]:
     return dict(value)
 
 
+def round_feedback(
+    summary: Mapping[str, object], *, benchmark_ref: str = BENCHMARK_REF
+) -> dict[str, object]:
+    """Pure host diagnosis of one completed real backtest, from its summary only."""
+    if not isinstance(summary, Mapping):
+        raise TypeError("backtest summary must be a mapping")
+    net_return = Fraction(str(summary.get("net_return", "0")))
+    fills = int(summary.get("fills", 0))
+    if fills < 0:
+        raise ValueError("backtest fill count must not be negative")
+    return {
+        "reason": "BACKTEST_LOSS" if net_return < 0 else "",
+        "net_return": str(net_return),
+        "fills": fills,
+        "benchmark_ref": benchmark_ref,
+    }
+
+
 def next_round_policy(reason: str) -> dict[str, object]:
-    """Pure round-2 policy: only a diagnosed strategy rejection is repairable."""
+    """Pure round-2 policy: a diagnosed strategy rejection or real loss is repairable."""
     repairable = reason in RECOVERABLE_ROUND_REASONS
     return {
         "continue": repairable,
@@ -495,6 +514,12 @@ def replay_frozen_round(archive: Mapping[str, object]) -> dict[str, object]:
             or result.summary != evaluation.get("summary")
         ):
             raise ValueError("frozen replay evaluation mismatch")
+        expected_feedback = round_feedback(
+            result.summary,
+            benchmark_ref=str(archive.get("benchmark_ref", BENCHMARK_REF)),
+        )
+        if archive.get("feedback") != expected_feedback:
+            raise ValueError("frozen round feedback mismatch")
         expected_doc = _evidence_document(
             candidate,
             attempt_id=str(evaluation.get("attempt_id")),
@@ -663,6 +688,8 @@ class AutonomousMission:
         if status == "BACKTESTED":
             if int(last["round_no"]) >= self._limits.rounds:
                 return MissionState("COMPLETED", "", task_id)
+            if reason and not next_round_policy(reason)["continue"]:
+                return MissionState("FAILED", reason, task_id)
             return MissionState("RUNNING", "", task_id)
         if status == "NO_OP":
             return MissionState("WAITING", reason, None)
@@ -702,16 +729,35 @@ class AutonomousMission:
             if int(last["round_no"]) >= self._limits.rounds:
                 return self.status()
             if last["status"] == "BACKTESTED":
-                round_no = int(last["round_no"]) + 1
                 stored = self._archive(int(last["round_no"]))
+                archive = stored["archive"]
+                summary = (archive.get("evaluation") or {}).get("summary") or {
+                    "net_return": "0",
+                    "fills": 0,
+                }
+                feedback = round_feedback(
+                    summary,
+                    benchmark_ref=str(archive.get("benchmark_ref", BENCHMARK_REF)),
+                )
+                reason = str(feedback["reason"])
+                policy = next_round_policy(reason)
+                if reason and not policy["continue"]:
+                    return self.status()
+                round_no = int(last["round_no"]) + 1
                 parent = {
                     "archive_digest": last["archive_digest"],
-                    "reason": "",
-                    "required_actions": (),
-                    "require_change_from_parent": False,
-                    "require_material_change": False,
-                    "parent_hypothesis": None,
-                    "parent_strategy": stored["archive"].get("strategy"),
+                    "reason": reason,
+                    "required_actions": policy["required_actions"] if reason else (),
+                    "require_change_from_parent": (
+                        policy["require_material_change"] if reason else False
+                    ),
+                    "require_material_change": (
+                        policy["require_material_change"] if reason else False
+                    ),
+                    "parent_hypothesis": archive.get("hypothesis") if reason else None,
+                    "parent_decision": archive.get("decision") if reason else None,
+                    "parent_strategy": archive.get("strategy"),
+                    "feedback": feedback if reason else None,
                 }
             elif last["status"] == "FAILED" and next_round_policy(str(last["reason"]))["continue"]:
                 policy = next_round_policy(str(last["reason"]))
@@ -974,7 +1020,14 @@ class AutonomousMission:
                 nodes.append(node_record)
                 prev_id, prev_digest = task_id, digest
         if aborted is None:
-            terminal_status, reason, codes, top_task = "BACKTESTED", "", (), tasks[-1][0]
+            feedback = round_feedback(
+                stage["outcome"]["summary"], benchmark_ref=BENCHMARK_REF
+            )
+            reason = str(feedback["reason"])
+            terminal_status = "BACKTESTED"
+            codes = (reason,) if reason else ()
+            top_task = tasks[-1][0]
+            stage["round_feedback"] = feedback
         else:
             terminal_status, reason, codes, top_task = aborted
         try:
@@ -1235,6 +1288,8 @@ class AutonomousMission:
             context["required_actions"] = list(parent["required_actions"] or ())
             context["require_change_from_parent"] = bool(parent["require_change_from_parent"])
             context["parent_reason"] = str(parent["reason"])
+            if parent.get("feedback"):
+                context["parent_feedback"] = dict(parent["feedback"])
         reply = self._model(
             round_no, seq, task_id, AgentId.A00, refs, context, calls
         )
@@ -1396,11 +1451,12 @@ class AutonomousMission:
             parent_version = int(parent_strategy["version"])
             parent_artifact_digest = str(parent_strategy["artifact_digest"])
         if parent_version is not None:
-            message = (
-                "Round 2 repair of diagnosed strategy rejection"
-                if parent and parent.get("reason") == "STRATEGY_REJECTED"
-                else "Round 2 fixed-version rerun on unconsumed window"
-            )
+            if parent and parent.get("reason") == "BACKTEST_LOSS":
+                message = "Round 2 revision after diagnosed backtest loss"
+            elif parent and parent.get("reason") == "STRATEGY_REJECTED":
+                message = "Round 2 repair of diagnosed strategy rejection"
+            else:
+                message = "Round 2 fixed-version rerun on unconsumed window"
         else:
             message = "Fixed-version V2 round 1"
         refs = (hkey,)
@@ -1679,6 +1735,7 @@ class AutonomousMission:
             "terminal_status": status,
             "reason": reason,
             "failure_codes": list(codes),
+            "feedback": stage.get("round_feedback"),
             "task_id": top_task,
             "previous_archive_digest": parent["archive_digest"] if parent else None,
             "limits": {

@@ -12,12 +12,14 @@ import json
 import shutil
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from fractions import Fraction
 from hashlib import sha256
 from pathlib import Path
 
 import pytest
 from sqlalchemy import create_engine
 
+import poc.research.autonomous_mission as autonomous_mission
 from poc.data.local_daily import SHANGHAI
 from poc.data.synthetic_ohlcv import FrozenOHLCVStore
 from poc.model_gateway.offline import Fixture, Outcome, Usage
@@ -30,7 +32,7 @@ from poc.research.autonomous_mission import (
     scope_parameters,
     search_scope,
 )
-from poc.research.mission_service import LabHostScope, MissionService
+from poc.research.mission_service import LabHostScope, MissionService, MissionServiceError
 from poc.research.mission_spec import parse_mission_spec
 from poc.research.strategy_runtime import ENGINE_REF
 from poc.scheduler.task_journal import SyntheticTaskJournal
@@ -40,9 +42,14 @@ from poc.security.control import SafetyControl
 from poc.security.model_secret_store import LocalModelSecretStore
 
 _ROOT = Path(__file__).resolve().parents[2]
-_TMP = _ROOT / "artifacts" / "v33" / "W02" / "T17" / "_pytest_tmp"
+_TMP = _ROOT / "artifacts" / "v33" / "W02FIX" / "T17" / "_e2e_tmp"
 _SECRET = "sk-fixture-t17-aaaa-1111"
 _ROLES = ("A00", "A01", "A02", "A04", "A09")
+# Round 1 OOS falls (20 -> 10 -> 5) after a rising train window, so the real
+# next-close backtest buys and then closes at a loss.
+_LOSS_PRICES = (10, 11, 12, 13, 20, 10, 5, 14, 18, 19, 20, 21, 22, 20, 18, 16) + tuple(
+    range(10, 34)
+)
 
 
 def _raw(body: dict) -> str:
@@ -217,6 +224,7 @@ def _env(
     tokens: int = 9000,
     cost_minor: int = 0,
     volume: int = 100,
+    prices: tuple[int, ...] | None = None,
     monkeypatch=None,
     mission_id: str = "v33-t17",
 ) -> dict:
@@ -252,7 +260,9 @@ def _env(
     calendar = tuple(datetime(2025, 1, 1, 15, tzinfo=SHANGHAI) + timedelta(days=i) for i in range(40))
     root = work / "data"
     root.mkdir()
-    rows = [f"{d.date()},000001,{p},{p},{p},{p},{volume}\n" for d, p in zip(calendar, range(10, 50))]
+    series = tuple(range(10, 50)) if prices is None else tuple(prices)
+    assert len(series) == len(calendar)
+    rows = [f"{d.date()},000001,{p},{p},{p},{p},{volume}\n" for d, p in zip(calendar, series)]
     (root / "000001.csv").write_text(
         "日期,股票代码,开盘,收盘,最高,最低,成交量\n" + "".join(rows), encoding="utf-8"
     )
@@ -360,6 +370,7 @@ def _env(
         store=store,
         memory_database=work / "memory.db",
         v2_mock=mock,
+        mock=lambda request, messages: pytest.fail("legacy mock must not be called for V2"),
         **extra,
     )
     authorizer = ServerAuthorizer(
@@ -586,6 +597,114 @@ def test_v33_t17_only_replaced_reason_changes_decision_or_stop():
     assert len(stopped["archives"]) == 1
     assert stopped["archives"][0]["archive"]["terminal_status"] == "FAILED"
     assert not any(call["round_no"] == 2 for call in stopped["archives"][0]["archive"]["role_calls"])
+
+
+def test_v33_t17_real_backtest_loss_triggers_round_two():
+    env = _env("loss_round_two", variant="normal", rounds=2, prices=_LOSS_PRICES)
+    result = env["service"].run(env["spec"])
+    assert result["state"] == "COMPLETED"
+    assert len(result["archives"]) == 2
+    first = result["archives"][0]["archive"]
+    assert first["terminal_status"] == "BACKTESTED"
+    assert all(node["state"] == "SUCCEEDED" for node in first["nodes"])
+    assert first["strategy"] is not None and first["evaluation"] is not None
+    assert first["evaluation"]["summary"]["fills"] > 0
+    assert Fraction(first["evaluation"]["summary"]["net_return"]) < 0
+    assert first["reason"] == "BACKTEST_LOSS"
+    assert first["failure_codes"] == ["BACKTEST_LOSS"]
+    assert first["feedback"]["reason"] == "BACKTEST_LOSS"
+    assert Fraction(first["feedback"]["net_return"]) == Fraction(
+        first["evaluation"]["summary"]["net_return"]
+    )
+
+    second = result["archives"][1]["archive"]
+    assert second["previous_archive_digest"] == result["archives"][0]["digest"]
+    a00 = next(call for call in second["role_calls"] if call["role"] == "A00")
+    assert a00["context"]["parent_reason"] == "BACKTEST_LOSS"
+    assert a00["context"]["required_actions"] == ["REVISE", "CHANGE_METHOD"]
+    assert a00["context"]["parent_ref"] == result["archives"][0]["digest"]
+    assert a00["context"]["parent_feedback"] == first["feedback"]
+    assert second["decision"]["action"] == "CHANGE_METHOD"
+    assert result["archives"][0]["digest"] in second["decision"]["memory_refs"]
+    assert second["strategy"]["version"] == 2
+    assert second["strategy"]["parent_version"] == first["strategy"]["version"] == 1
+    assert "loss" in second["strategy"]["message"].lower()
+    assert second["evaluation"] is not None
+    first_sessions = set(first["window"]["train"]) | set(first["window"]["oos"])
+    second_sessions = set(second["window"]["train"]) | set(second["window"]["oos"])
+    assert first_sessions.isdisjoint(second_sessions)
+    for entry in result["archives"]:
+        replay_frozen_round(entry["archive"])
+
+
+def test_v33_t17_only_replaced_feedback_reason_changes_round_two(monkeypatch):
+    baseline_env = _env("counterfactual_baseline", variant="normal", rounds=2, prices=_LOSS_PRICES)
+    baseline = baseline_env["service"].run(baseline_env["spec"])
+    assert baseline["state"] == "COMPLETED"
+    assert len(baseline["archives"]) == 2
+
+    alternate_env = _env("counterfactual_alternate", variant="normal", rounds=2, prices=_LOSS_PRICES)
+    original = autonomous_mission.round_feedback
+
+    def replaced_feedback(summary, *, benchmark_ref=autonomous_mission.BENCHMARK_REF):
+        feedback = original(summary, benchmark_ref=benchmark_ref)
+        return {**feedback, "reason": "BACKTEST_REPORT_INVALID"}
+
+    monkeypatch.setattr(autonomous_mission, "round_feedback", replaced_feedback)
+    alternate = alternate_env["service"].run(alternate_env["spec"])
+
+    first_a = baseline["archives"][0]["archive"]
+    first_b = alternate["archives"][0]["archive"]
+    # Same market data, roles, strategy and budget; only the feedback reason differs.
+    assert first_a["evaluation"]["summary"] == first_b["evaluation"]["summary"]
+    assert first_a["evaluation"]["bars"] == first_b["evaluation"]["bars"]
+    assert first_a["decision"] == first_b["decision"]
+    assert first_a["hypothesis"] == first_b["hypothesis"]
+    assert first_a["hypothesis_key"] == first_b["hypothesis_key"]
+    assert first_a["strategy"]["spec"] == first_b["strategy"]["spec"]
+    assert first_a["window"] == first_b["window"]
+    assert first_a["feedback"]["reason"] == "BACKTEST_LOSS"
+    assert first_b["feedback"]["reason"] == "BACKTEST_REPORT_INVALID"
+    for key in ("net_return", "fills", "benchmark_ref"):
+        assert first_a["feedback"][key] == first_b["feedback"][key]
+
+    assert alternate["state"] == "FAILED"
+    assert alternate["reason"] == "BACKTEST_REPORT_INVALID"
+    assert len(alternate["archives"]) == 1
+    assert alternate["archives"][0]["archive"]["reason"] == "BACKTEST_REPORT_INVALID"
+    assert not any(
+        call["round_no"] == 2 for call in alternate["archives"][0]["archive"]["role_calls"]
+    )
+    baseline_round2 = baseline["archives"][1]["archive"]
+    assert baseline_round2["previous_archive_digest"] == baseline["archives"][0]["digest"]
+    a00 = next(call for call in baseline_round2["role_calls"] if call["role"] == "A00")
+    assert a00["round_no"] == 2
+    assert baseline_round2["decision"]["action"] == "CHANGE_METHOD"
+    replay_frozen_round(alternate["archives"][0]["archive"])
+
+
+def test_v33_t17_pipeline_binding_same_pipeline_continues_and_other_rejects():
+    env = _env("pipeline_binding", variant="normal", rounds=1, mission_id="v33-pipe")
+    result = env["service"].run(env["spec"])
+    assert result["state"] == "COMPLETED"
+    seen_before = list(env["seen"])
+    again = env["service"].run(env["spec"])
+    assert again["state"] == "COMPLETED"
+    assert len(again["archives"]) == 1
+    assert again["round_refs"] == result["round_refs"]
+    assert env["seen"] == seen_before
+
+    legacy = MissionService((env["host"],), env["authorizer"], "local-fixture")
+    for call in (
+        lambda: legacy.plan(env["spec"]),
+        lambda: legacy.start(env["spec"]),
+        lambda: legacy.status("v33-pipe"),
+        lambda: legacy.tick("v33-pipe"),
+        lambda: legacy.archive("v33-pipe"),
+    ):
+        with pytest.raises(MissionServiceError, match="pipeline"):
+            call()
+    assert env["seen"] == seen_before
 
 
 def test_v33_t17_two_artifacts_produce_different_signals():

@@ -120,7 +120,8 @@ _DDL = """CREATE TABLE IF NOT EXISTS aqs_v33_mission_binding (
  mission TEXT PRIMARY KEY, spec TEXT NOT NULL, digest TEXT NOT NULL, scope TEXT NOT NULL,
  pool TEXT NOT NULL, end_session TEXT NOT NULL, offset INTEGER NOT NULL, fence INTEGER NOT NULL,
  mode_revision INTEGER NOT NULL, started REAL NOT NULL, ticks INTEGER NOT NULL DEFAULT 0,
- busy INTEGER NOT NULL DEFAULT 0, paused INTEGER NOT NULL DEFAULT 0, reason TEXT NOT NULL DEFAULT ''
+ busy INTEGER NOT NULL DEFAULT 0, paused INTEGER NOT NULL DEFAULT 0, reason TEXT NOT NULL DEFAULT '',
+ pipeline TEXT NOT NULL DEFAULT 'LAB_V1'
 )"""
 _TERMINAL = ("BACKTESTED", "FAILED", "NO_OP", "CANCELLED")
 
@@ -287,11 +288,26 @@ class MissionService:
         ) + (1 if last else 0)
 
     @staticmethod
-    def _match(row, spec, scope):
+    def _row_pipeline(row):
+        mapping = row._mapping if hasattr(row, "_mapping") else row
+        value = mapping.get("pipeline", "LAB_V1") if hasattr(mapping, "get") else None
+        return value or "LAB_V1"
+
+    @staticmethod
+    def _ensure_pipeline_column(conn):
+        columns = {column["name"] for column in inspect(conn).get_columns(_TABLE)}
+        if "pipeline" not in columns:
+            conn.exec_driver_sql(
+                f"ALTER TABLE {_TABLE} ADD COLUMN pipeline TEXT NOT NULL DEFAULT 'LAB_V1'"
+            )
+
+    def _match(self, row, spec, scope):
         if row.digest != spec.digest or row.scope != scope.identity:
             raise MissionServiceError(
                 "mission ID already binds another configuration or host scope"
             )
+        if self._row_pipeline(row) != self._pipeline:
+            raise MissionServiceError("mission ID already binds another pipeline")
 
     def _provision(self, scope, spec=None):
         autonomous = self._pipeline == "AUTONOMOUS_V2"
@@ -400,7 +416,9 @@ class MissionService:
             conn.exec_driver_sql("BEGIN IMMEDIATE")
             _ModeBoundControl(control, mode.revision).assert_allowed(conn, snapshot.fencing_token)
             conn.exec_driver_sql(_DDL)
+            self._ensure_pipeline_column(conn)
             row = self._row(conn, spec.mission_id)
+            already_bound = row is not None
             if row is not None:
                 self._match(row, spec, scope)
             else:
@@ -418,8 +436,8 @@ class MissionService:
                     raise MissionServiceError(plan["reason"])
                 end = self._windows(spec, scope, offset)[-1][1][-1].astimezone(UTC).isoformat()
                 conn.execute(
-                    text(f"""INSERT INTO {_TABLE}(mission,spec,digest,scope,pool,end_session,offset,fence,mode_revision,started)
-                    VALUES(:id,:spec,:digest,:scope,:pool,:end,:offset,:fence,:revision,:started)"""),
+                    text(f"""INSERT INTO {_TABLE}(mission,spec,digest,scope,pool,end_session,offset,fence,mode_revision,started,pipeline)
+                    VALUES(:id,:spec,:digest,:scope,:pool,:end,:offset,:fence,:revision,:started,:pipeline)"""),
                     {
                         "id": spec.mission_id,
                         "spec": json.dumps(spec.to_dict()),
@@ -431,10 +449,17 @@ class MissionService:
                         "fence": snapshot.fencing_token,
                         "revision": mode.revision,
                         "started": time(),
+                        "pipeline": self._pipeline,
                     },
                 )
                 row = self._row(conn, spec.mission_id)
         if row.paused or row.busy or row.reason:
+            return self.status(spec.mission_id)
+        if (
+            already_bound
+            and self._pipeline == "AUTONOMOUS_V2"
+            and inspect(scope.journal.engine).has_table("aqs_v33_rounds")
+        ):
             return self.status(spec.mission_id)
         self._runner(spec, scope, row).start()
         return self.status(spec.mission_id)
@@ -574,6 +599,7 @@ class MissionService:
                             or archive["round_no"] != index + 1
                             or archive["scope"] != "LAB_OFFLINE"
                             or archive["terminal_status"] not in _TERMINAL
+                            or (archive.get("pipeline") or "LAB_V1") != self._pipeline
                             or "task_id" not in archive
                             or archive["previous_archive_digest"]
                             != (result["archives"][-1]["digest"] if index else None)

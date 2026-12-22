@@ -374,6 +374,150 @@ def test_review_t07_second_round_cancelled_archived(provisioned):
     assert seen == calls
 
 
+def _insert_binding(host, mission_id, *, pipeline=None):
+    import time
+
+    from sqlalchemy import inspect, text
+
+    config = spec(mission_id=mission_id)
+    data = {
+        "mission": mission_id,
+        "spec": json.dumps(config.to_dict()),
+        "digest": config.digest,
+        "scope": host.identity,
+        "pool": host.pool_ref,
+        "end_session": host.calendar[6].astimezone(UTC).isoformat(),
+        "offset": 0,
+        "fence": host.control.snapshot().fencing_token,
+        "mode_revision": host.control.operation_mode().revision,
+        "started": time.time(),
+        "ticks": 0,
+        "busy": 0,
+        "paused": 0,
+        "reason": "",
+    }
+    with host.journal.engine.begin() as conn:
+        if not inspect(conn).has_table("aqs_v33_mission_binding"):
+            suffix = (
+                ", pipeline TEXT NOT NULL DEFAULT 'LAB_V1'"
+                if pipeline is not None
+                else ""
+            )
+            conn.exec_driver_sql(
+                "CREATE TABLE aqs_v33_mission_binding ("
+                "mission TEXT PRIMARY KEY, spec TEXT NOT NULL, digest TEXT NOT NULL, "
+                "scope TEXT NOT NULL, pool TEXT NOT NULL, end_session TEXT NOT NULL, "
+                "offset INTEGER NOT NULL, fence INTEGER NOT NULL, "
+                "mode_revision INTEGER NOT NULL, started REAL NOT NULL, "
+                "ticks INTEGER NOT NULL DEFAULT 0, busy INTEGER NOT NULL DEFAULT 0, "
+                "paused INTEGER NOT NULL DEFAULT 0, reason TEXT NOT NULL DEFAULT ''"
+                f"{suffix})"
+            )
+        else:
+            names = {
+                column["name"]
+                for column in inspect(conn).get_columns("aqs_v33_mission_binding")
+            }
+            if pipeline is not None and "pipeline" not in names:
+                conn.exec_driver_sql(
+                    "ALTER TABLE aqs_v33_mission_binding ADD COLUMN pipeline "
+                    "TEXT NOT NULL DEFAULT 'LAB_V1'"
+                )
+        names = {
+            column["name"]
+            for column in inspect(conn).get_columns("aqs_v33_mission_binding")
+        }
+        if "pipeline" in names:
+            data["pipeline"] = pipeline or "LAB_V1"
+        columns = ", ".join(data)
+        values = ", ".join(f":{key}" for key in data)
+        conn.execute(
+            text(f"INSERT INTO aqs_v33_mission_binding({columns}) VALUES({values})"), data
+        )
+    return config
+
+
+def test_v33_t17_pipeline_binding_rejects_cross_pipeline(provisioned):
+    host, auth, seen = provisioned
+    service = MissionService((host,), auth, "local-fixture")
+    assert service.start(spec())["state"] == "READY"
+    v2 = MissionService(
+        (
+            replace(
+                host,
+                v2_mock=lambda *_: pytest.fail("cross-pipeline V2 fixture must not run"),
+            ),
+        ),
+        auth,
+        "local-fixture",
+        pipeline="AUTONOMOUS_V2",
+    )
+    for call in (
+        lambda: v2.plan(spec()),
+        lambda: v2.start(spec()),
+        lambda: v2.status("v33-test"),
+        lambda: v2.tick("v33-test"),
+        lambda: v2.archive("v33-test"),
+    ):
+        with pytest.raises(MissionServiceError, match="pipeline"):
+            call()
+    assert not seen
+
+    v2_id = "v33-v2-row"
+    _insert_binding(host, v2_id, pipeline="AUTONOMOUS_V2")
+    for call in (
+        lambda: service.plan(spec(mission_id=v2_id)),
+        lambda: service.start(spec(mission_id=v2_id)),
+        lambda: service.status(v2_id),
+        lambda: service.tick(v2_id),
+        lambda: service.archive(v2_id),
+    ):
+        with pytest.raises(MissionServiceError, match="pipeline"):
+            call()
+    # Same pipeline continues; emergency stop never depends on the pipeline column.
+    assert service.plan(spec())["state"] == "PLANNED"
+    assert service.status("v33-test")["state"] == "READY"
+    assert v2.stop("v33-test")["state"] == "BLOCKED"
+    assert host.control.snapshot().status == "STOPPING"
+
+
+def test_v33_t17_legacy_binding_without_pipeline_migrates_as_lab_v1(provisioned):
+    from sqlalchemy import inspect, text
+
+    host, auth, seen = provisioned
+    _insert_binding(host, "v33-legacy", pipeline=None)
+    legacy = MissionService((host,), auth, "local-fixture")
+    assert legacy.status("v33-legacy")["state"] == "BLOCKED"
+    assert legacy.status("v33-legacy")["reason"] == "MISSION_NOT_STARTED"
+    assert legacy.plan(spec(mission_id="v33-legacy"))["state"] == "PLANNED"
+    v2 = MissionService(
+        (
+            replace(
+                host,
+                v2_mock=lambda *_: pytest.fail("cross-pipeline V2 fixture must not run"),
+            ),
+        ),
+        auth,
+        "local-fixture",
+        pipeline="AUTONOMOUS_V2",
+    )
+    with pytest.raises(MissionServiceError, match="pipeline"):
+        v2.plan(spec(mission_id="v33-legacy"))
+    assert legacy.start(spec(mission_id="v33-legacy"))["state"] == "READY"
+    with host.journal.engine.connect() as conn:
+        names = {
+            column["name"]
+            for column in inspect(conn).get_columns("aqs_v33_mission_binding")
+        }
+        row = conn.execute(
+            text("SELECT pipeline FROM aqs_v33_mission_binding WHERE mission=:id"),
+            {"id": "v33-legacy"},
+        ).one()
+    assert "pipeline" in names
+    assert row.pipeline == "LAB_V1"
+    assert not seen
+
+
 def test_review_t07_stop_rejects_ambiguous_domains(provisioned, tmp_path):
     from sqlalchemy import create_engine
 
