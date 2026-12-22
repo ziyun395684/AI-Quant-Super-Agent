@@ -56,6 +56,10 @@ class LabHostScope:
     v2_role_configs: object | None = None
     v2_call_gate: object | None = None
     v2_permit: object | None = None
+    explore: bool = False
+
+    def search_enabled(self, limits) -> bool:
+        return self.explore or len(self.symbols) > min(3, limits.candidate_count)
 
     @property
     def refs(self) -> tuple[str, ...]:
@@ -81,6 +85,8 @@ class LabHostScope:
             str(self.memory_database.resolve()) if self.memory_database else None,
             freeze_evaluation_policy(self.evaluation_config) if self.evaluation_config else None,
         ]
+        if self.explore:
+            value.append("StockScreening.v1")
         return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
@@ -212,7 +218,8 @@ class MissionService:
             reason = "UNSUPPORTED_TRANSPORT_OR_DATA"
         elif (
             limits.rounds > 2
-            or len(scope.symbols) > min(3, limits.candidate_count)
+            or len(scope.symbols) > (16 if autonomous else min(3, limits.candidate_count))
+            or (scope.explore and not autonomous)
             or limits.concurrency != 1
         ):
             reason = "UNSUPPORTED_LAB_CAPACITY"
@@ -236,12 +243,13 @@ class MissionService:
                 }
                 for a, b in windows
             ],
-            "candidate_ceiling": len(scope.symbols),
+            "scan_ceiling": len(scope.symbols),
+            "candidate_ceiling": min(len(scope.symbols), 3, limits.candidate_count),
             "strategy_trials_per_round": 1,
             "folds_per_round": folds,
             "stress_per_round": 2 if scope.evaluation_config else 0,
             "compute_runs_upper": limits.max_compute_runs if autonomous else compute,
-            "model_calls_per_round_upper": 5 if autonomous else 12,
+            "model_calls_per_round_upper": min(5, limits.model_calls_per_round) if autonomous else 12,
             "tokens_per_round_upper": limits.tokens_per_round if autonomous else 9000,
             "cost_minor_upper": limits.cost_minor if autonomous else 0,
             "wall_deadline": "dispatch boundary, trusted fixture only",
@@ -249,6 +257,8 @@ class MissionService:
         }
         if autonomous:
             result["plan"]["pipeline"] = self._pipeline
+            if scope.search_enabled(limits):
+                result["plan"].update(explore=True, comparison_runs_per_round=2)
         return result
 
     def plan(self, spec: MissionSpec) -> dict:
@@ -401,7 +411,7 @@ class MissionService:
             windows=tuple(windows), limits=spec.limits, model_source=spec.model_source,
             call_role=call_role, memory_database=scope.memory_database,
             pool_ref=scope.pool_ref, execution_ref=scope.execution_ref,
-            evaluation_ref=scope.evaluation_ref,
+            evaluation_ref=scope.evaluation_ref, explore=scope.search_enabled(spec.limits),
         )
 
     def start(self, spec: MissionSpec) -> dict:

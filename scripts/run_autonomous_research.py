@@ -70,6 +70,16 @@ def _v2_mock(request, messages):
         )
         selected = context["parent_topic"] if required else preferred["topic_ref"]
         act = "CHANGE_METHOD" if required else "NEW_TOPIC"
+        search = context.get("search")
+        if search:
+            choice = next((row for row in search if row[1] != "ABANDON"
+                           and (not required or row[0] == selected)), None)
+            if choice is None:
+                selected, act = None, "NO_OP"
+            else:
+                selected = choice[0]
+                if not required and choice[1] == "RETEST":
+                    act = "REPLICATE"
         body = {
             "decision_id": f"DEC-V33-R{request.round_no}", "action": act,
             "selected_ref": selected, "alternatives": topics,
@@ -81,6 +91,15 @@ def _v2_mock(request, messages):
             "expected_information": 0.5, "cost_ceiling": 0.0,
             "change_from_parent": "Use full holding horizon" if required else None,
         }
+        if search:
+            if selected is None:
+                body["change_from_parent"] = None
+            for topic, _, reason, _, _ in search:
+                if topic != selected:
+                    body["rejected_reasons"][topic] = {
+                        "code": "LOWER_TESTABILITY" if reason else "LOWER_NOVELTY",
+                        "detail": reason.split("_")[0] if reason else "Rank",
+                    }
     elif role == "A02":
         holding = (
             3
@@ -101,14 +120,33 @@ def _v2_mock(request, messages):
             "parameter_space": {"min_volume_lots": 50},
             "negative_control": "Shuffled volume series.",
         }
+        if "search" in context:
+            price, volume = context["search"]["pattern"]
+            if not context.get("require_material_change"):
+                body["holding"] = 2
+            body.update(
+                mechanism=f"Conditional strength on price {price} and volume {volume} prior day.",
+                alternative="Price alone predicts the move.",
+                prediction="Higher next close after joint signal.",
+                parameter_space={"price": price, "volume": volume},
+                negative_control="Remove volume gate.",
+            )
     elif role == "A04":
         hypothesis = context["hypothesis"]
         exit_after = hypothesis["holding"] if context["action"] in ("CHANGE_METHOD", "REVISE") else 1
+        params = hypothesis["parameter_space"]
+        if context.get("explore"):
+            def move(op, name):
+                field = ["field", name]
+                return [op, field, ["lag", field, 1]]
+            entry = ["and", move(params["price"], "close"), move(params["volume"], "volume_lots")]
+        else:
+            entry = ["gt", ["field", "volume_lots"], ["int", params["min_volume_lots"]]]
         body = {
             "schema": "StrategySpec.v2",
             "market": "STOCK",
             "period": "1d",
-            "entry": ["gt", ["field", "volume_lots"], ["int", hypothesis["parameter_space"]["min_volume_lots"]]],
+            "entry": entry,
             "exit": [
                 "or",
                 ["ge", ["held_sessions"], ["int", exit_after]],
@@ -118,6 +156,8 @@ def _v2_mock(request, messages):
             "execution_ref": "next-close-v2",
             "risk_ref": "host-policy-fixture-v2",
         }
+        if context.get("explore"):
+            body["exit"] = ["ge", ["held_sessions"], ["int", hypothesis["holding"]]]
     elif role == "A09":
         body = {"ref": refs[0], "disposition": "KEEP", "reason": "Frozen candidate archived"}
     else:
@@ -284,6 +324,7 @@ def _spec_main(argv: list[str]) -> int:
     parser.add_argument("--spec", type=Path)
     parser.add_argument("--mission")
     parser.add_argument("--mock", action="store_true")
+    parser.add_argument("--explore", action="store_true", help="Stratified V2 training comparisons")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--pipeline", choices=("LAB_V1", "AUTONOMOUS_V2"), default="LAB_V1")
     parser.add_argument("--workspace", type=Path)
@@ -304,12 +345,14 @@ def _spec_main(argv: list[str]) -> int:
             raise ValueError("EXPLICIT_MOCK_REQUIRED")
         if args.mission and spec and args.mission != spec.mission_id:
             raise ValueError("MISSION_ID_MISMATCH")
+        if args.explore and args.pipeline != "AUTONOMOUS_V2":
+            raise ValueError("EXPLORATION_REQUIRES_AUTONOMOUS_V2")
         if args.workspace and args.pipeline != "AUTONOMOUS_V2":
             raise ValueError("WORKSPACE_REQUIRES_AUTONOMOUS_V2")
         refs = dict(_V2_REFS)
         # The built-in registry has metadata only: plan does not provision a single file.
         scope = LabHostScope(
-            **refs,
+            **refs, explore=args.explore,
             symbols=_V2_SYMBOLS,
             calendar=_V2_CALENDAR,
             evaluation_config=_V2_EVALUATION,
@@ -317,6 +360,7 @@ def _spec_main(argv: list[str]) -> int:
         authorizer = None
         credential = None
         host_path = os.environ.get("AQS_V33_LAB_HOST")
+        refs["explore"] = args.explore
         if args.workspace:
             workspace = args.workspace.resolve()
             options = dict(

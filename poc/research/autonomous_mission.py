@@ -35,6 +35,7 @@ from poc.model_gateway.research_roles_v2 import (
     read_role_calls,
     validate_decision,
 )
+from poc.research import opportunity_search as discovery
 from poc.research import strategy_runtime
 from poc.research.feature_ops import MARKET_FIELDS
 from poc.research.frozen_round_checks import (
@@ -67,14 +68,13 @@ from poc.research.hypothesis_contract import (
 from poc.research.lab_stock_scan import StockOpportunity, scan_lab_stocks
 from poc.research.local_strategy_registry import LocalStrategyRegistry, StrategyArtifactV2
 from poc.research.mission_spec import MissionLimits
+from poc.research.opportunity_probe import training_config, training_trace
 from poc.research.strategy_runtime import (
     ENGINE_REF,
     CostModel,
-    PositionLimits,
     ReplayConfig,
     SearchScope,
     StrategyRuntimeRejected,
-    apply_position_limits,
     compile_strategy_artifact,
     evaluate_candidate_oos,
     legacy_replay_result,
@@ -182,7 +182,7 @@ def _execution_id(mission_id: str, round_no: int) -> str:
 
 def _verify_lineage_owner(archive, parent):
     """Check scientific evidence separately from the owner of this execution."""
-    if archive.get("schema") != ARCHIVE_SCHEMA and "lineage_binding" not in archive:
+    if archive.get("schema") not in (ARCHIVE_SCHEMA, discovery.SCHEMA) and "lineage_binding" not in archive:
         return
     owner = archive["lineage_binding"]
     if archive["hypothesis_key"] is None:
@@ -341,10 +341,7 @@ def _training_data(stage):
 
 
 def _mission_config() -> ReplayConfig:
-    return ReplayConfig(
-        initial_cash=10_000_000, initial_units=0, lot_size=100,
-        max_portfolio_units=100_000, max_single_units=100_000, price_field="close",
-    )
+    return training_config()
 
 
 def revision_probe(parent_spec, parent_hypothesis, spec, hypothesis, bars, scope):
@@ -359,41 +356,11 @@ def revision_probe(parent_spec, parent_hypothesis, spec, hypothesis, bars, scope
         proposal = hypothesis_from_raw(raw, allowed_refs=AUTHORIZED_FEATURES)
         return strategy_runtime._compile_checked_spec(proposal, scope, expression), proposal
 
-    def effective_target(rows, index):
-        # For a consumed order the next position already reflects all actual
-        # fills. Mark the final intent at the last *training* close, keeping
-        # the OOS open, prices and volumes entirely out of this comparison.
-        if index + 1 < len(rows):
-            return rows[index + 1]["units"]
-        last = rows[index]
-        target = last["pending_target_units"]
-        if target is None:
-            return last["units"]
-        return apply_position_limits(
-            PositionLimits(
-                cash=last["cash"], sellable_units=last["units"], price_ticks=last["price"],
-                lot_size=config.lot_size, max_portfolio_units=config.max_portfolio_units,
-                max_single_units=config.max_single_units,
-            ),
-            current_units=last["units"], target_units=target,
-            risk_exit=last["pending_control"] == "RISK_EXIT",
-            exit_signal=last["pending_control"] == "EXIT_SIGNAL",
-        ).bounded_target_units
-
     def trace(compiled, proposal):
         result = replay_strategy(
             compiled, bars, config, costs=CostModel(0, 0), hypothesis=proposal, scope=scope,
         )
-        return [
-            {
-                "entry": row["evaluation"]["entry_hit"],
-                "exit": row["evaluation"]["exit_hit"],
-                "units": row["units"],
-                "target": row["pending_target_units"],
-                "effective_target": effective_target(result.rows, index),
-            }
-            for index, row in enumerate(result.rows)
-        ]
+        return training_trace(result.rows, config)
 
     prior = checked(parent_spec, parent_hypothesis)
     proposed = checked(spec, hypothesis)
@@ -544,9 +511,14 @@ def _replay_frozen_round(archive, parent):
     if not isinstance(stored, Mapping) or stored.get("digest") != digest:
         raise ValueError("frozen replay digest mismatch")
     legacy = "schema" not in archive
-    historical = archive.get("schema") not in (ARCHIVE_SCHEMA, "AutonomousRoundArchive.v3")
+    enhanced = archive.get("schema") == discovery.SCHEMA
+    if not enhanced and ("exploration" in archive or any(
+        "search" in c["context"] or "explore" in c["context"] for c in archive["role_calls"]
+    )):
+        raise ValueError("exploration requires v5 archive")
+    historical = archive.get("schema") not in (ARCHIVE_SCHEMA, discovery.SCHEMA, "AutonomousRoundArchive.v3")
     limitations = []
-    if archive.get("schema") != ARCHIVE_SCHEMA:
+    if archive.get("schema") != ARCHIVE_SCHEMA and not enhanced:
         limitations.append("EXECUTION_OWNERSHIP_NOT_ATTESTED")
     if historical:
         limitations.append("HISTORICAL_SCHEMA")
@@ -561,7 +533,7 @@ def _replay_frozen_round(archive, parent):
     elif round_no == 2:
         limitations.append("PARENT_NOT_SUPPLIED")
     if not legacy:
-        if archive.get("schema") not in (ARCHIVE_SCHEMA, "AutonomousRoundArchive.v3", "AutonomousRoundArchive.v2"):
+        if archive.get("schema") not in (ARCHIVE_SCHEMA, discovery.SCHEMA, "AutonomousRoundArchive.v3", "AutonomousRoundArchive.v2"):
             raise ValueError(f"unsupported frozen archive schema: {archive.get('schema')!r}")
         if "feedback" not in archive:
             raise ValueError("frozen archive missing feedback")
@@ -646,6 +618,8 @@ def _replay_frozen_round(archive, parent):
         if not prior or prior["execution_id"] != archive["lineage_binding"]["parent_execution_id"]:
             limitations.append("DUPLICATE_SOURCE_NOT_SUPPLIED")
     check_lineage(archive, parent, historical=historical)
+    if enhanced:
+        discovery.verify_exploration(archive, parent, scope)
     recomputed: dict[str, object] | None = None
     if isinstance(evaluation, Mapping):
         strategy = archive.get("strategy")
@@ -903,6 +877,7 @@ class AutonomousMission:
         pool_ref: str,
         execution_ref: str,
         evaluation_ref: str,
+        explore: bool = False,
     ) -> None:
         if model_source not in ("MOCK", "TEST_TRANSPORT") or not callable(call_role):
             raise ValueError("V2 requires an explicit controlled role adapter")
@@ -911,6 +886,8 @@ class AutonomousMission:
         self._symbols, self._windows, self._limits = symbols, windows, limits
         self._model_source, self._call_role = model_source, call_role
         self._memory_database = memory_database
+        self._explore = explore
+        self._research_scope = discovery.scope_key(pool_ref, execution_ref, evaluation_ref)
         self._pool_ref, self._execution_ref, self._evaluation_ref = (
             pool_ref, execution_ref, evaluation_ref,
         )
@@ -983,6 +960,10 @@ class AutonomousMission:
             if reason == "A00_PAUSE":
                 return MissionState("WAITING", reason, None)
             return MissionState("STOPPED", reason, None)
+        if self._explore and reason == "STRATEGY_REJECTED":
+            stored = self._archive(int(last["round_no"]), last["archive_digest"])
+            if stored["archive"]["exploration"]["capability_request"]:
+                return MissionState("FAILED", reason, task_id)
         policy = next_round_policy(reason)
         if int(last["round_no"]) < self._limits.rounds and policy["continue"]:
             return MissionState("RUNNING", "", task_id)
@@ -1062,6 +1043,11 @@ class AutonomousMission:
                 }
             else:
                 return self.status()
+        if parent and self._explore:
+            previous = archive["exploration"]
+            if previous["capability_request"]:
+                return self.status()
+            parent["spent"] = previous["stats"]["compute_runs"]
         self._run_round(round_no, parent)
         return self.status()
 
@@ -1089,6 +1075,12 @@ class AutonomousMission:
         nodes: list[dict[str, object]] = []
         calls: list[dict[str, object]] = []
         stage: dict[str, object] = {}
+        if self._explore:
+            stage["exploration"] = {
+                "pool": sorted(self._symbols), "screening": None, "history": {},
+                "ranking": [], "prior": None, "comparison": None, "capability_request": None,
+                "spent_before": parent["spent"] if parent else 0,
+            }
         aborted: tuple[str, str, tuple[str, ...], str | None] | None = None
         lineage_db = Path(self._memory_database or self._db)
         for task_id, seq, key, owner, work_type in tasks:
@@ -1495,6 +1487,7 @@ class AutonomousMission:
             scan = scan_lab_stocks(
                 self._root, self._symbols, sessions=train, as_of=train[-1],
                 store=self._store, max_sessions=max(3, len(train)),
+                stratified=self._explore, top_k=min(3, self._limits.candidate_count),
             )
         except (OSError, ValueError, ArtifactRejected, DecimalException, csv.Error) as exc:
             body = {
@@ -1507,6 +1500,11 @@ class AutonomousMission:
                 codes=("DATA_UNAVAILABLE",), ok=False, summary="DATA_UNAVAILABLE",
                 role_output=body, top_task=task_id,
             ) from exc
+        if self._explore:
+            stage["exploration"].update(
+                screening=scan.screening,
+                history=discovery.prior_trials(self._memory_database or self._db, self._research_scope, scan),
+            )
         if not scan.candidates:
             body = {
                 "ref": ref, "status": "REJECT", "quality_flags": [],
@@ -1516,6 +1514,8 @@ class AutonomousMission:
             raise _NodeAbort(
                 status="NO_OP", reason="NO_OPPORTUNITY", codes=("NO_OPPORTUNITY",),
                 ok=True, summary="NO_OPPORTUNITY", role_output=body,
+                digest=(discovery.pool_digest(self._pool_ref, None, stage["exploration"])
+                        if self._explore else None),
             )
         candidates = {f"TOPIC-{item.symbol}": item for item in scan.candidates}
         body = {
@@ -1529,9 +1529,9 @@ class AutonomousMission:
             train_sessions=train, oos_sessions=oos,
         )
         stage["pool_digests"] = {key: item.data_digest for key, item in candidates.items()}
-        digest = _hex(_canon({
-            "pool_ref": self._pool_ref, "data_digests": stage["pool_digests"],
-        }))
+        digest = discovery.pool_digest(
+            self._pool_ref, stage["pool_digests"], stage.get("exploration")
+        )
         return digest, f"POOL_AVAILABLE:{len(candidates)}", body, refs, context
 
     def _node_opportunity(self, round_no, seq, task_id, train, stage, calls):
@@ -1552,6 +1552,8 @@ class AutonomousMission:
             "decision_time": _iso(train[-1]), "market": "STOCK", "period": "1d",
             "pool_ref": self._pool_ref, "candidates": candidates,
         }
+        if self._explore:
+            context["search"] = discovery.scan_context(stage["scan"].screening)
         reply = self._model(round_no, seq, task_id, AgentId.A01, refs, context, calls)
         body = reply.decision
         nominations = nominated_opportunities(
@@ -1592,6 +1594,14 @@ class AutonomousMission:
                 "max_memory_refs": 4,
             },
         }
+        if self._explore:
+            search = stage["exploration"]
+            search["ranking"] = discovery.rank_topics(
+                nominations, search["screening"],
+                {c.symbol: self._bars(c.snapshot_refs, train[-1], train) for c in candidates.values()},
+                search["history"],
+            )
+            context["search"] = discovery.decision_context(search["ranking"])
         if parent and parent_ref:
             context["parent_ref"] = parent_ref
             context["required_actions"] = list(parent["required_actions"] or ())
@@ -1620,6 +1630,8 @@ class AutonomousMission:
             )
         topic = validate_topic_choice(decision, tuple(candidates), parent_topic=parent_topic)
         stage.update(candidate=candidates[topic], opportunity_obj=nominations[topic])
+        if self._explore:
+            search["prior"] = search["history"].get(candidates[topic].symbol)
         return digest, f"DECISION:{decision.action}:{decision.selected_ref}", body, refs, context
 
     def _node_hypothesis(
@@ -1656,6 +1668,10 @@ class AutonomousMission:
             "observed_fact": opportunity.observed_facts[0].text,
             "evidence_refs": list(opportunity.observed_facts[0].evidence_refs),
         }
+        if self._explore:
+            context["search"] = discovery.claim_context(
+                stage["exploration"]["ranking"], stage["candidate"].symbol
+            )
         if isinstance(parent_raw, Mapping):
             context["parent_hypothesis"] = dict(parent_raw)
         reply = self._model(
@@ -1811,6 +1827,12 @@ class AutonomousMission:
             "parent_version": parent_version,
         }
         revising = stage["decision_action"] in ("REVISE", "CHANGE_METHOD")
+        if self._explore:
+            context["explore"] = True
+            search = stage["exploration"]
+            needed = 3 + (2 if revising and parent_version is not None else 0)
+            if search["spent_before"] + needed > self._limits.max_compute_runs:
+                raise RoleBudgetExhausted("insufficient training probe allowance")
         if revising and parent_version is not None:
             context.update(
                 parent_spec=parent_strategy["spec"],
@@ -1823,6 +1845,10 @@ class AutonomousMission:
                 round_no, seq, task_id, AgentId.A04, refs, context, calls
             )
         except ResearchRoleV2Rejected as exc:
+            if self._explore and exc.code == "UNKNOWN_OPERATOR":
+                search["capability_request"] = discovery.capability(
+                    calls[-1], stage["hypothesis_raw"], _iso(stage["train_sessions"][-1])
+                )
             raise _NodeAbort(
                 status="FAILED", reason="STRATEGY_REJECTED", codes=(exc.code,),
                 ok=False, summary=f"STRATEGY_REJECTED:{exc.code}", top_task=task_id,
@@ -1846,6 +1872,22 @@ class AutonomousMission:
                     codes=("INEFFECTIVE_REVISION",), ok=True, digest=digest,
                     summary="INEFFECTIVE_REVISION", role_output=spec,
                 )
+        if self._explore:
+            train = stage["train_sessions"]
+            candidate = stage["candidate"]
+            comparison = discovery.run_comparison(
+                lineage_db, scope_id=self._research_scope, pool=self._symbols, candidate=candidate,
+                execution=stage["registered_execution"], spec=spec, hypothesis=context["hypothesis"],
+                bars=self._bars(candidate.snapshot_refs, train[-1], train), scope=stage["search_scope"],
+            )
+            search["comparison"] = comparison
+            stage["parent_artifact_digest"] = parent_artifact_digest
+            reason = "DUPLICATE_LOGIC" if comparison.get("duplicate") else comparison["reason"]
+            if reason in discovery.STOP:
+                raise _NodeAbort(
+                    status="NO_OP", reason=reason, codes=(reason,), ok=True, digest=digest,
+                    summary=discovery.strategy_summary(reason, comparison), role_output=spec,
+                )
         self._record_lineage(
             lineage_db, execution_id=stage["registered_execution"],
             hypothesis_id=hkey, decision_id=stage["decision_obj"].decision_id,
@@ -1868,7 +1910,10 @@ class AutonomousMission:
             strategy_id=strategy_id, parent_version=parent_version,
             parent_artifact_digest=parent_artifact_digest, strategy_message=message,
         )
-        return digest, f"STRATEGY_SPEC_V2:{digest[:12]}", reply.decision, refs, context
+        summary = discovery.strategy_summary(
+            f"STRATEGY_SPEC_V2:{digest[:12]}", stage.get("exploration", {}).get("comparison")
+        )
+        return digest, summary, reply.decision, refs, context
 
     def _node_backtest(self, round_no, task_id, oos, stage, lineage_db, parent):
         h = stage["hypothesis"]
@@ -2217,6 +2262,10 @@ class AutonomousMission:
                 "research_grade": "INELIGIBLE",
             },
         }
+        if self._explore:
+            search = stage["exploration"]
+            archive.update(schema=discovery.SCHEMA, exploration=search)
+            search["stats"] = discovery.stats(archive, search)
         archive = json.loads(_canon(archive))
         digest = _frozen_replay_digest(archive)
         archive["replay"] = {"digest": digest}

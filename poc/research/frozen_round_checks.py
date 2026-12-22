@@ -26,6 +26,7 @@ from poc.model_gateway.research_roles_v2 import (
     role_reservation,
 )
 from poc.model_gateway.role_router import messages_digest
+from poc.research import opportunity_search
 from poc.research.hypothesis_contract import nominated_opportunities
 from poc.research.mission_spec import MissionLimits
 from poc.scheduler.agent_roster import AgentId
@@ -357,7 +358,7 @@ def _check_write_failure(archive, node):
         _require(call["status"] == "SETTLED", "proposal before failed write")
     summary = f"UNKNOWN_FAULT:{code}"
     _require(
-        archive.get("schema") == "AutonomousRoundArchive.v4"
+        archive.get("schema") in ("AutonomousRoundArchive.v4", opportunity_search.SCHEMA)
         and archive["reason"] == "UNKNOWN_FAULT"
         and archive["failure_codes"] == [code]
         and code
@@ -504,14 +505,21 @@ def _check_terminal(archive):
             if key == "hypothesis"
             else reason
         )
+        if key == "strategy" and archive.get("schema") == opportunity_search.SCHEMA:
+            summary = opportunity_search.strategy_summary(
+                reason, archive["exploration"]["comparison"]
+            )
         _require(
             last["refs"] == [] and last["context"] is None and last["summary"] == summary,
             "stopped task evidence",
         )
         if key == "pool":
-            _require(
-                last["result_digest"] == failure_result(f"{reason}:{reason}").digest, "empty pool"
+            empty = (
+                opportunity_search.pool_digest(archive["pool_ref"], None, archive["exploration"])
+                if archive.get("schema") == opportunity_search.SCHEMA
+                else failure_result(f"{reason}:{reason}").digest
             )
+            _require(last["result_digest"] == empty, "empty pool")
     if key == "decision":
         action = archive["decision"]["action"]
         expected = {
@@ -526,7 +534,7 @@ def _check_terminal(archive):
         )
     elif key == "hypothesis":
         _require(
-            archive.get("schema") == "AutonomousRoundArchive.v4"
+            archive.get("schema") in ("AutonomousRoundArchive.v4", opportunity_search.SCHEMA)
             and status == "NO_OP"
             and reason in ("NO_NEW_EVIDENCE", "LEGACY_EVIDENCE_UNKNOWN")
             and codes == [reason]
@@ -551,6 +559,8 @@ def _check_terminal(archive):
             "strategy": ("NO_OP", "INEFFECTIVE_REVISION"),
             "archive": ("FAILED", "A09_REJECTED"),
         }
+        if archive.get("schema") == opportunity_search.SCHEMA and reason in opportunity_search.STOP:
+            expected["strategy"] = ("NO_OP", reason)
         _require(expected.get(key) == (status, reason) and codes == [reason], "terminal node")
 
 
@@ -635,13 +645,18 @@ def _check_failed_call(archive, node, calls):
     role = node["owner"]
     reason = node["terminal_reason"]
     call = calls.get(role)
-    # A04 checks the two extra training runs before making a model request.
-    if (
+    # Training arms and the OOS attempt share the mission's compute ceiling.
+    if role == "A04" and archive.get("schema") == opportunity_search.SCHEMA:
+        required = opportunity_search.required_compute(archive, calls)
+    elif (
         role == "A04"
         and archive["decision"]["action"] in ("REVISE", "CHANGE_METHOD")
         and calls["A00"]["context"]["parent_reason"] == "BACKTEST_LOSS"
-        and archive["limits"]["max_compute_runs"] < archive["round_no"] + 2
     ):
+        required = archive["round_no"] + 2
+    else:
+        required = 0
+    if required > archive["limits"]["max_compute_runs"]:
         _require(
             reason == "BUDGET_EXHAUSTED"
             and call is None
@@ -761,8 +776,15 @@ def _check_settled_call(archive, node, call, request, messages, input_cap):
         "STRATEGY_RUNTIME_ERROR",
     ):
         _require(
-            archive["decision"]["action"] in ("REVISE", "CHANGE_METHOD")
-            and call["context"].get("parent_version") is not None,
+            (
+                archive.get("schema") == opportunity_search.SCHEMA
+                and call["role"] == "A04"
+                and archive["reason"] == "STRATEGY_REJECTED"
+            )
+            or (
+                archive["decision"]["action"] in ("REVISE", "CHANGE_METHOD")
+                and call["context"].get("parent_version") is not None
+            ),
             "post-settlement strategy failure",
         )
     digest = call["response_digest"]
@@ -839,7 +861,9 @@ def check_envelope(archive, node_specs, *, historical):
             _require(
                 digests
                 and pool["result_digest"]
-                == _digest({"pool_ref": archive["pool_ref"], "data_digests": digests}),
+                == opportunity_search.pool_digest(
+                    archive["pool_ref"], digests, archive.get("exploration")
+                ),
                 "pool digest",
             )
             if archive["role_calls"]:
