@@ -32,6 +32,7 @@ from poc.research.strategy_runtime import (
     apply_position_limits,
     compile_strategy_artifact,
     evaluate_candidate_oos,
+    legacy_replay_result,
     replay_strategy,
     seal_candidate,
 )
@@ -697,9 +698,18 @@ def test_v33_t15_candidate_seal_before_oos_and_evidence_reuse(workdir) -> None:
     config = _config(sellable_overrides=((6, 100),))
     costs = CostModel(buy_fee_ticks_per_unit=0, sell_fee_ticks_per_unit=0)
     train_data = {"symbol": "SYNTH-T15", "bars": bars[:4]}
-    expected = replay_strategy(
+    unbound = replay_strategy(
         ss.compile_strategy_spec(json.loads(artifact.spec_json)), bars, config, costs=costs
     )
+    # Compare executions under the same frozen holding policy. A simultaneous
+    # ordinary and risk exit has the same accounting but a different cause.
+    expected = replay_strategy(
+        ss.compile_strategy_spec(json.loads(artifact.spec_json)), bars, config, costs=costs,
+        hypothesis=hypothesis,
+        scope=scope,
+    )
+    assert legacy_replay_result(expected) == legacy_replay_result(unbound)
+    assert "RISK_EXIT" in expected.rows[6]["fill"]["difference_reason"]
 
     kwargs = {
         "register": register,
@@ -903,12 +913,24 @@ def test_v33_t15_lab_backtest_adapter_uses_runtime(workdir) -> None:
         finished_at=END,
     )
     payload = json.loads(encoded)
-    expected = replay_strategy(
+    unbound = replay_strategy(
         ss.compile_strategy_spec(json.loads(artifact.spec_json)),
         bars,
         _config(sellable_overrides=((6, 100),)),
         costs=costs,
     )
+    # Compare executions under the same frozen holding policy. A simultaneous
+    # ordinary and risk exit has the same accounting but a different cause.
+    expected = replay_strategy(
+        ss.compile_strategy_spec(json.loads(artifact.spec_json)),
+        bars,
+        _config(sellable_overrides=((6, 100),)),
+        costs=costs,
+        hypothesis=hypothesis,
+        scope=scope,
+    )
+    assert legacy_replay_result(expected) == legacy_replay_result(unbound)
+    assert "RISK_EXIT" in expected.rows[6]["fill"]["difference_reason"]
     assert payload["engine"] == LAB_ENGINE
     assert payload["scope"] == "LAB_OFFLINE"
     assert payload["candidate_id"] == CANDIDATE
@@ -1767,3 +1789,279 @@ def test_v33_t15_oos_rejects_in_progress_attempt_without_replaying(
     assert len(attempts) == 1 and attempts[0].outcome is None
     with pytest.raises(KeyError):
         register.attempt_result(attempt_id)
+
+
+def _oos_input(db: Path) -> dict:
+    register, registry, hypothesis, scope, _protocol, artifact, _candidate = _seal(db)
+    return {
+        "register": register,
+        "registry": registry,
+        "candidate_id": CANDIDATE,
+        "hypothesis": hypothesis,
+        "scope": scope,
+        "artifact": artifact,
+        "parameters": {"threshold": 1000},
+        "costs_ref": "COSTS-T15",
+        "costs": CostModel(0, 0),
+        "train_data": {"symbol": "SYNTH-T15", "bars": _hand_bars()[:4]},
+        "benchmark_ref": "BENCH-T15",
+        "engine_ref": ENGINE_REF,
+        "bars": _hand_bars(),
+        "replay_config": _config(sellable_overrides=((6, 100),)),
+        "attempt_id": "SYNTH-T15-FROZEN",
+        "started_at": START,
+        "finished_at": END,
+    }
+
+
+@pytest.mark.parametrize("change", ["second_read", "list", "row"])
+def test_v33_t15_frozen_oos_is_the_executed_data(workdir, monkeypatch, change):
+    kwargs = _oos_input(workdir / "frozen.sqlite")
+    register = kwargs["register"]
+    claim = register.claim_start
+    changed = _hand_bars()
+    changed[2].update(close=201, high=201)
+
+    class ChangingBars(list):
+        reads = 0
+
+        def __iter__(self):
+            self.reads += 1
+            return super().__iter__() if self.reads == 1 else iter(changed)
+
+    bars = ChangingBars(kwargs["bars"]) if change == "second_read" else kwargs["bars"]
+
+    def mutate_after_claim(*args, **inner):
+        claimed = claim(*args, **inner)
+        if change == "list":
+            bars[2] = changed[2]
+        elif change == "row":
+            bars[2].update(changed[2])
+        return claimed
+
+    monkeypatch.setattr(register, "claim_start", mutate_after_claim)
+    result = evaluate_candidate_oos(**{**kwargs, "bars": bars})
+    frozen = json.loads(register.attempt_input(kwargs["attempt_id"]))
+    evidence = json.loads(register.evidence(result["evidence_digest"]))
+    assert frozen["bars_digest"] == evidence["bars_digest"] == _canonical_digest(_hand_bars())
+    assert list(result["rows"]) == list(replay_strategy(
+        ss.compile_strategy_spec(json.loads(kwargs["artifact"].spec_json)), _hand_bars(),
+        kwargs["replay_config"], hypothesis=kwargs["hypothesis"], scope=kwargs["scope"],
+    ).rows)
+    assert result["rows"][2]["price"] == 200
+    if change == "second_read":
+        assert bars.reads == 1
+    assert frozen["bars"] == _hand_bars()
+    compiled = ss.compile_strategy_spec(json.loads(kwargs["artifact"].spec_json))
+    recomputed = replay_strategy(
+        compiled, frozen["bars"], kwargs["replay_config"],
+        hypothesis=kwargs["hypothesis"], scope=kwargs["scope"],
+    )
+    assert recomputed.ledger_digest == result["ledger_digest"]
+    assert list(recomputed.rows) == list(result["rows"])
+    assert evaluate_candidate_oos(**{**kwargs, "bars": _hand_bars()}) == result
+    with pytest.raises(StrategyRuntimeRejected, match="ATTEMPT_CONFLICT"):
+        evaluate_candidate_oos(**{**kwargs, "bars": changed})
+
+
+@pytest.mark.parametrize(
+    ("overrides", "units"),
+    [
+        ((), [300, 300, 0, 0, 0, 0]),
+        (((2, 0), (3, 0), (4, 100)), [300, 300, 300, 300, 200, 0]),
+    ],
+)
+def test_v33_t15_host_liquidates_during_signal_warmup(overrides, units):
+    spec = _spec(
+        entry=["gt", ["mean", ["field", "volume_lots"], 6], ["int", 1000]],
+        exit=["gt", ["field", "close"], ["int", 0]],
+    )
+    config = _config(initial_units=300, max_holding_sessions=1, sellable_overrides=overrides)
+    result = replay_strategy(ss.compile_strategy_spec(spec), _hand_bars(), config)
+    rows = result.rows
+    assert rows[0]["pending_target_units"] is None
+    assert rows[1]["pending_target_units"] == 0
+    assert rows[1]["pending_control"] == "RISK_EXIT"
+    assert rows[1]["risk_unresolved"] and not rows[5]["risk_unresolved"]
+    assert [row["units"] for row in rows[:6]] == units
+    assert rows[5]["cash"] == 160_000
+    assert all(row["units"] == 0 for row in rows[5:])
+    if overrides:
+        assert rows[2]["fill"] is None
+        assert "SELLABLE_LIMIT" in rows[2]["order"]["difference_reason"]
+        assert rows[3]["pending_target_units"] == rows[4]["pending_target_units"] == 0
+        assert rows[4]["fill"]["fill_units"] == -100
+        assert rows[5]["fill"]["fill_units"] == -200
+
+
+def test_v33_t15_zero_fill_records_order_and_reason():
+    compiled = ss.compile_strategy_spec(_spec())
+    result = replay_strategy(compiled, _hand_bars(), _config(initial_cash=1000))
+    assert result.rows[0]["pending_target_units"] == 5
+    assert all(row["fill"] is None for row in result.rows)
+    order = result.rows[1]["order"]
+    assert order["target_units"] == 5
+    assert order["bounded_target_units"] == 0
+    assert order["strategy_target_units"] == 5
+    assert order["order_units"] == 5 and order["order_intent"] == "BUY"
+    assert order["fees"] == result.summary["fees"] == result.summary["fills"] == 0
+    assert order["fill_units"] == 0
+    assert "LOT_SIZE" in order["difference_reason"]
+    assert result.summary["final_cash"] == 1000
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_v33_t15_finish_is_sampled_after_execution(workdir, monkeypatch, fail):
+    import poc.research.strategy_runtime as runtime
+
+    kwargs = _oos_input(workdir / "completion.sqlite")
+    kwargs.pop("finished_at")
+    register = kwargs["register"]
+    original = runtime.replay_strategy
+    observed = []
+
+    def execute(*args, **inner):
+        observed.append(datetime.now(UTC))
+        if fail:
+            raise RuntimeError("broken replay")
+        return original(*args, **inner)
+
+    monkeypatch.setattr(runtime, "replay_strategy", execute)
+    if fail:
+        with pytest.raises(RuntimeError, match="broken replay"):
+            evaluate_candidate_oos(**kwargs)
+        with pytest.raises(StrategyRuntimeRejected):
+            evaluate_candidate_oos(**kwargs)
+    else:
+        result = evaluate_candidate_oos(**kwargs)
+        assert result == evaluate_candidate_oos(**kwargs)
+    assert len(observed) == 1
+    (attempt,) = register.attempts(PROTOCOL)
+    assert attempt.outcome is not None
+    assert observed[0] <= attempt.outcome.finished_at <= datetime.now(UTC)
+    if not fail:
+        evidence = json.loads(register.evidence(result["evidence_digest"]))
+        assert datetime.fromisoformat(evidence["finished_at"]) == attempt.outcome.finished_at
+
+
+def test_v33_t15_warmup_unit_caps_sellable_and_cash():
+    spec = _spec(entry=["gt", ["mean", ["field", "volume_lots"], 6], ["int", 1000]])
+    config = _config(initial_units=300, max_single_units=100, sellable_overrides=((1, 0),))
+    result = replay_strategy(spec, _hand_bars(), config, costs=CostModel(0, 2))
+    rows = result.rows
+    assert rows[0]["pending_control"] == "POSITION_CAP"
+    assert rows[1]["risk_unresolved"] and rows[1]["fill"] is None
+    order = rows[1]["order"]
+    assert order["order_intent"] == "SELL" and order["order_units"] == 200
+    assert order["difference_reason"] == ["SINGLE_NAME_CAP", "SELLABLE_LIMIT"]
+    assert rows[2]["units"] == 100 and rows[2]["cash"] == 139_600
+    assert rows[2]["order"]["fees"] == 400 and not rows[2]["risk_unresolved"]
+    assert rows[2]["equity"] == 159_600
+
+
+def test_v33_t15_cash_zero_fill_and_priority():
+    bars = _bars([100, 20_000, 100], [2000, 2000, 2000])
+    result = replay_strategy(_spec(), bars, _config(initial_cash=10_000))
+    assert result.rows[1]["fill"] is None
+    assert result.rows[1]["order"]["difference_reason"] == ["CASH_LIMIT"]
+    spec = _spec(exit=["ge", ["held_sessions"], ["int", 1]])
+    result = replay_strategy(spec, _hand_bars(), _config(initial_units=500, max_holding_sessions=1))
+    assert result.rows[1]["evaluation"]["exit_hit"]
+    assert result.rows[1]["pending_control"] == "RISK_EXIT"
+    assert result.rows[2]["fill"]["difference_reason"] == ["RISK_EXIT"]
+    assert result.rows[2]["units"] == 0
+
+
+def test_v33_t15_legacy_ledger_projection():
+    prior = replay_strategy(_spec(), _hand_bars(), _config())
+    old = legacy_replay_result(prior)
+    assert old.ledger_digest == _canonical_digest(old.rows) == old.summary["ledger_digest"]
+    assert old.ledger_digest != prior.ledger_digest
+    assert all("order" not in row and "pending_control" not in row for row in old.rows)
+    assert old.rows[6]["fill"]["difference_reason"] == ["EXIT_SIGNAL"]
+    assert old.rows[6]["cash"] == prior.rows[6]["cash"]
+
+def test_v33_t15_registered_inflight_excludes_another_worker(workdir, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    import poc.research.strategy_runtime as runtime
+
+    db = workdir / "concurrent.sqlite"
+    kwargs = _oos_input(db)
+    entered = Event()
+    release = Event()
+    replay = runtime.replay_strategy
+    calls = []
+
+    def pause(*args, **inner):
+        calls.append("replay")
+        entered.set()
+        assert release.wait(15)
+        return replay(*args, **inner)
+
+    monkeypatch.setattr(runtime, "replay_strategy", pause)
+    other = {**kwargs, "register": SyntheticExperimentRegister(db), "registry": LocalStrategyRegistry(db)}
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        worker = pool.submit(evaluate_candidate_oos, **kwargs)
+        try:
+            assert entered.wait(15)
+            with pytest.raises(StrategyRuntimeRejected, match="ATTEMPT_IN_PROGRESS"):
+                evaluate_candidate_oos(**other)
+        finally:
+            release.set()
+        first = worker.result(timeout=15)
+    assert evaluate_candidate_oos(**other) == first
+    assert calls == ["replay"]
+
+
+def test_v33_t15_nested_market_metadata_and_execution_settings(workdir, monkeypatch):
+    kwargs = _oos_input(workdir / "nested.sqlite")
+    register = kwargs["register"]
+    claim = register.claim_start
+    meta = {"quality": ["synthetic"]}
+    kwargs["bars"][0]["meta"] = meta
+    overrides = [[6, 100]]
+    kwargs["replay_config"] = _config(sellable_overrides=overrides)
+
+    def mutate(*args, **inner):
+        granted = claim(*args, **inner)
+        meta["quality"].clear()
+        overrides[0][1] = 0
+        return granted
+
+    monkeypatch.setattr(register, "claim_start", mutate)
+    result = evaluate_candidate_oos(**kwargs)
+    frozen = json.loads(register.attempt_input(kwargs["attempt_id"]))
+    assert frozen["bars"][0]["meta"]["quality"] == ["synthetic"]
+    assert frozen["bars_digest"] == _canonical_digest(frozen["bars"])
+    assert frozen["replay_config"]["sellable_overrides"] == [[6, 100]]
+    assert result["rows"][6]["fill"]["fill_units"] == -100
+
+
+def test_v33_t15_unavailable_ratio_cannot_delay_risk_exit():
+    spec = _spec(
+        entry=["gt", ["div_safe", ["field", "volume_lots"], ["field", "volume_lots"]], ["int", 0]],
+    )
+    bars = _bars([100] * 5, [0] * 5)
+    result = replay_strategy(spec, bars, _config(initial_units=100, max_holding_sessions=1))
+    assert "DIV_ZERO" in result.rows[1]["evaluation"]["reason_codes"]
+    assert result.rows[1]["pending_control"] == "RISK_EXIT"
+    assert result.rows[2]["fill"]["fill_units"] == -100
+    assert result.summary["fills"] == 1 and result.summary["final_units"] == 0
+
+
+def test_v33_t15_nested_json_key_normalization(workdir):
+    kwargs = _oos_input(workdir / "numeric-meta.sqlite")
+    kwargs["bars"][0]["meta"] = {2: "two", 10: "ten"}
+    evaluate_candidate_oos(**kwargs)
+    frozen = json.loads(kwargs["register"].attempt_input(kwargs["attempt_id"]))
+    assert frozen["bars_digest"] == _canonical_digest(frozen["bars"])
+
+
+def test_v33_t15_one_lot_exit_precedes_six_day_signal():
+    spec = _spec(entry=["gt", ["mean", ["field", "volume_lots"], 6], ["int", 1000]])
+    rows = replay_strategy(spec, _hand_bars(), _config(initial_units=100, max_holding_sessions=1)).rows
+    assert [row["units"] for row in rows[:3]] == [100, 100, 0]
+    assert rows[1]["pending_control"] == "RISK_EXIT" and rows[2]["fill"]["fill_units"] == -100
+    assert not any(row["evaluation"]["available"] for row in rows[:5])
