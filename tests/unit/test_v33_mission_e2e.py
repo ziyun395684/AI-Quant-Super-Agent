@@ -760,6 +760,144 @@ def test_v33_t17_hypothesis_outside_scope_is_rejected_before_freeze():
     assert [call["role"] for call in archive["role_calls"]] == ["A01", "A00", "A02"]
 
 
+def test_v33_t17_replay_digest_covers_all_archived_fields():
+    import copy
+
+    env = _env("digest_cover", variant="normal")
+    archive = env["service"].run(env["spec"])["archives"][0]["archive"]
+    seen_before = list(env["seen"])
+
+    def mutated(mutate):
+        case = copy.deepcopy(archive)
+        mutate(case)
+        assert case != archive
+        return case
+
+    cases = [
+        mutated(lambda a: a["window"]["train"].__setitem__(0, "1999-01-01T00:00:00+00:00")),
+        mutated(lambda a: a["nodes"][0].__setitem__("summary", "tampered")),
+        mutated(lambda a: a["lineage"][0].__setitem__("payload_digest", "0" * 64)),
+        mutated(lambda a: a["gates"].__setitem__("G6", "PASS")),
+        mutated(lambda a: a["audit"].__setitem__("blind_test", "PASS")),
+        mutated(lambda a: a.__setitem__("task_id", "tampered-task")),
+        mutated(lambda a: a["limits"].__setitem__("rounds", 2)),
+        mutated(lambda a: a.__setitem__("pipeline", "LAB_V1")),
+        mutated(lambda a: a.__setitem__("pool_ref", "tampered-pool")),
+        mutated(lambda a: a["role_calls"][0].__setitem__("request_digest", "0" * 64)),
+        mutated(lambda a: a["role_calls"][0].__setitem__("model_source", "TEST_TRANSPORT")),
+        mutated(lambda a: a["role_calls"][0]["refs"].append("tampered-ref")),
+    ]
+    for case in cases:
+        with pytest.raises(ValueError):
+            replay_frozen_round(case)
+    assert env["seen"] == seen_before
+    assert replay_frozen_round(archive)["digest"] == archive["replay"]["digest"]
+
+
+def test_v33_t17_unknown_fault_stops_with_terminal_archive(monkeypatch):
+    env = _env("unknown_scan", variant="normal", rounds=2)
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("unexpected scanner fault")
+
+    monkeypatch.setattr("poc.research.autonomous_mission.scan_lab_stocks", boom)
+    result = env["service"].run(env["spec"])
+    assert result["state"] == "FAILED"
+    assert result["reason"] == "UNKNOWN_FAULT"
+    assert len(result["archives"]) == 1
+    archive = result["archives"][0]["archive"]
+    assert archive["terminal_status"] == "FAILED"
+    assert archive["reason"] == "UNKNOWN_FAULT"
+    nodes = {node["key"]: node for node in archive["nodes"]}
+    assert nodes["pool"]["state"] == "FAILED"
+    assert nodes["pool"]["terminal_reason"] == "UNKNOWN_FAULT"
+    assert archive["task_id"] == nodes["pool"]["task_id"]
+    assert nodes["opportunity"]["state"] == "CANCELLED"
+    assert nodes["opportunity"]["terminal_reason"] == "UPSTREAM_NOT_EXECUTED"
+    assert all(node["state"] != "RUNNING" for node in archive["nodes"])
+    assert archive["role_calls"] == []
+    task = env["host"].journal.load(nodes["pool"]["task_id"])
+    assert task.state.value == "failed"
+    assert env["seen"] == []
+    assert replay_frozen_round(archive)["terminal_status"] == "FAILED"
+
+
+def test_v33_t17_unknown_compile_fault_is_terminal(monkeypatch):
+    env = _env("unknown_compile", variant="normal", rounds=2)
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("unexpected compiler fault")
+
+    monkeypatch.setattr("poc.research.autonomous_mission.compile_strategy_spec", boom)
+    result = env["service"].run(env["spec"])
+    assert result["state"] == "FAILED"
+    assert result["reason"] == "UNKNOWN_FAULT"
+    assert len(result["archives"]) == 1
+    archive = result["archives"][0]["archive"]
+    assert archive["terminal_status"] == "FAILED"
+    assert archive["reason"] == "UNKNOWN_FAULT"
+    nodes = {node["key"]: node for node in archive["nodes"]}
+    assert nodes["strategy"]["state"] == "FAILED"
+    assert nodes["strategy"]["terminal_reason"] == "UNKNOWN_FAULT"
+    assert archive["task_id"] == nodes["strategy"]["task_id"]
+    assert nodes["backtest"]["state"] == "CANCELLED"
+    assert nodes["backtest"]["terminal_reason"] == "UPSTREAM_NOT_EXECUTED"
+    assert [call["role"] for call in archive["role_calls"]] == ["A01", "A00", "A02", "A04"]
+    assert all(call["status"] == "SETTLED" for call in archive["role_calls"])
+    task = env["host"].journal.load(nodes["strategy"]["task_id"])
+    assert task.state.value == "failed"
+
+
+def test_v33_t17_data_unavailable_is_failed_with_task(monkeypatch):
+    env = _env("data_unavailable", variant="normal")
+
+    def boom(*args, **kwargs):
+        raise OSError("pool data missing")
+
+    monkeypatch.setattr("poc.research.autonomous_mission.scan_lab_stocks", boom)
+    result = env["service"].run(env["spec"])
+    assert result["state"] == "FAILED"
+    assert result["reason"] == "DATA_UNAVAILABLE"
+    archive = result["archives"][0]["archive"]
+    assert archive["terminal_status"] == "FAILED"
+    assert archive["reason"] == "DATA_UNAVAILABLE"
+    nodes = {node["key"]: node for node in archive["nodes"]}
+    assert nodes["pool"]["state"] == "FAILED"
+    assert nodes["pool"]["terminal_reason"] == "DATA_UNAVAILABLE"
+    assert archive["task_id"] == nodes["pool"]["task_id"]
+    assert nodes["opportunity"]["state"] == "CANCELLED"
+    assert nodes["opportunity"]["terminal_reason"] == "UPSTREAM_NOT_EXECUTED"
+    assert archive["role_calls"] == []
+    assert env["host"].journal.load(nodes["pool"]["task_id"]).state.value == "failed"
+    assert env["seen"] == []
+
+
+def test_v33_t17_publish_failure_does_not_leave_round_running(monkeypatch):
+    from sqlalchemy import text
+
+    from poc.research.autonomous_mission import AutonomousMission
+
+    env = _env("publish_fail", variant="normal")
+
+    def boom(self, **kwargs):
+        raise RuntimeError("publish channel failed")
+
+    monkeypatch.setattr(AutonomousMission, "_publish_round", boom)
+    with pytest.raises(RuntimeError):
+        env["service"].run(env["spec"])
+    with env["engine"].connect() as conn:
+        row = conn.execute(
+            text("SELECT status, reason FROM aqs_v33_rounds WHERE mission=:m AND round_no=1"),
+            {"m": "v33-t17"},
+        ).one()
+    assert row.status == "FAILED"
+    assert row.reason == "ARCHIVE_PUBLISH_FAILED"
+    status = env["service"].status("v33-t17")
+    assert status["state"] != "RUNNING"
+    assert status["state"] == "BLOCKED"
+    assert status["reason"] == "TICK_INTERRUPTED"
+
+
 def test_v33_t17_legacy_pipeline_still_rejects_test_transport():
     authorizer = ServerAuthorizer(
         lambda credential: (

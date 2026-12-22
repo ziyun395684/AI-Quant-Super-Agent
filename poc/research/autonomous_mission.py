@@ -250,37 +250,9 @@ def _parse_time(value: object, label: str) -> datetime:
     return moment.astimezone(UTC)
 
 
-def _frozen_replay_digest(
-    archive: Mapping[str, object],
-    verified: list[dict[str, object]],
-    evaluation: dict[str, object] | None,
-) -> str:
-    facts = {
-        "mission_id": archive["mission_id"],
-        "round_no": archive["round_no"],
-        "terminal_status": archive["terminal_status"],
-        "reason": archive["reason"],
-        "failure_codes": list(archive.get("failure_codes") or ()),
-        "previous_archive_digest": archive.get("previous_archive_digest"),
-        "role_calls": verified,
-        "protocol": archive.get("protocol"),
-        "search_scope": archive.get("search_scope"),
-        "strategy": archive.get("strategy"),
-        "candidate": archive.get("candidate"),
-        "parameters_digest": archive.get("parameters_digest"),
-        "costs": archive.get("costs"),
-        "costs_ref": archive.get("costs_ref"),
-        "train_data": archive.get("train_data"),
-        "benchmark_ref": archive.get("benchmark_ref"),
-        "engine_ref": archive.get("engine_ref"),
-        "evaluation": evaluation,
-        "decision": archive.get("decision"),
-        "hypothesis_key": archive.get("hypothesis_key"),
-        "candidate_id": archive.get("candidate_id"),
-        "risk": archive.get("risk"),
-        "disposition": archive.get("disposition"),
-    }
-    return _hex(_canon(facts))
+def _frozen_replay_digest(archive: Mapping[str, object]) -> str:
+    """Bind every frozen archive field except the replay envelope itself."""
+    return _hex(_canon({k: v for k, v in archive.items() if k != "replay"}))
 
 
 def _evidence_document(
@@ -353,13 +325,6 @@ def replay_frozen_round(archive: Mapping[str, object]) -> dict[str, object]:
         refs = tuple(call.get("refs") or ())
         context = dict(call.get("context") or {})
         status = call.get("status")
-        record: dict[str, object] = {
-            "call_id": call["call_id"],
-            "role": role.value,
-            "status": status,
-            "raw": call.get("raw"),
-            "error_code": call.get("error_code"),
-        }
         if status == "SETTLED":
             raw = call.get("raw")
             if type(raw) is not str or _hex(raw) != call.get("response_digest"):
@@ -381,7 +346,7 @@ def replay_frozen_round(archive: Mapping[str, object]) -> dict[str, object]:
             validated[role.value] = outcome
         elif status != "REJECTED":
             raise ValueError("unknown frozen role call status")
-        verified.append(record)
+        verified.append(dict(call))
     for key, role in (
         ("opportunity", "A01"), ("decision", "A00"),
         ("hypothesis", "A02"), ("disposition", "A09"),
@@ -569,7 +534,7 @@ def replay_frozen_round(archive: Mapping[str, object]) -> dict[str, object]:
     else:
         if archive.get("strategy") is not None:
             raise ValueError("frozen strategy without an evaluation")
-    digest = _frozen_replay_digest(archive, verified, recomputed)
+    digest = _frozen_replay_digest(archive)
     stored = archive.get("replay")
     if not isinstance(stored, Mapping) or stored.get("digest") != digest:
         raise ValueError("frozen replay digest mismatch")
@@ -992,15 +957,63 @@ class AutonomousMission:
                 aborted = ("FAILED", "UNKNOWN_FAULT", (exc.code,), task_id)
                 nodes.append(node_record)
                 prev_id, prev_digest = task_id, digest
+            except Exception as exc:  # noqa: BLE001 - unknown faults are terminal
+                digest = failure_result(f"UNKNOWN_FAULT:{type(exc).__name__}").digest
+                summary = f"UNKNOWN_FAULT:{type(exc).__name__}"
+                record_task_result(
+                    self._journal, task_id,
+                    TaskExecutionResult(
+                        ok=False, digest=digest, summary=summary,
+                        evidence_digest=_hex(f"{digest}:{key}"),
+                    ),
+                )
+                self._dispatcher.fail(dispatch, now=int(time()))
+                node_record.update(
+                    state="FAILED", terminal_reason="UNKNOWN_FAULT",
+                    result_digest=digest, summary=summary,
+                )
+                aborted = ("FAILED", "UNKNOWN_FAULT", ("UNKNOWN_FAULT",), task_id)
+                nodes.append(node_record)
+                prev_id, prev_digest = task_id, digest
         if aborted is None:
             terminal_status, reason, codes, top_task = "BACKTESTED", "", (), tasks[-1][0]
         else:
             terminal_status, reason, codes, top_task = aborted
-        self._publish_round(
-            round_no=round_no, status=terminal_status, reason=reason, codes=codes,
-            top_task=top_task, parent=parent, nodes=nodes, calls=calls, stage=stage,
-            train=train, oos=oos, lineage_db=lineage_db,
-        )
+        try:
+            self._publish_round(
+                round_no=round_no, status=terminal_status, reason=reason, codes=codes,
+                top_task=top_task, parent=parent, nodes=nodes, calls=calls, stage=stage,
+                train=train, oos=oos, lineage_db=lineage_db,
+            )
+        except Exception:
+            self._mark_publish_failed(round_no, top_task, nodes)
+            raise
+
+    def _mark_publish_failed(
+        self, round_no: int, top_task: str | None, nodes: list[dict[str, object]]
+    ) -> None:
+        task_id = top_task
+        if task_id is None and nodes:
+            task_id = nodes[-1].get("task_id")
+        try:
+            with self._control.engine.begin() as conn:
+                conn.exec_driver_sql("BEGIN IMMEDIATE")
+                self._control.assert_allowed(conn, self._fence)
+                conn.execute(
+                    text(
+                        "UPDATE aqs_v33_rounds SET status='FAILED', "
+                        "reason='ARCHIVE_PUBLISH_FAILED', failure_codes=:fc, "
+                        "task_id=:tid, finished_at=:fin "
+                        "WHERE mission=:m AND round_no=:r"
+                    ),
+                    {
+                        "m": self._mission_id, "r": round_no,
+                        "fc": _canon(["ARCHIVE_PUBLISH_FAILED"]), "tid": task_id,
+                        "fin": _iso(datetime.now(UTC)),
+                    },
+                )
+        except Exception:  # noqa: BLE001 - keep the original publish error
+            pass
 
     def _resource_limit(self) -> dict[str, int]:
         return {
@@ -1091,7 +1104,7 @@ class AutonomousMission:
         lineage_db: Path,
     ) -> tuple[str, str, Mapping[str, object] | None, tuple[str, ...], dict[str, object]]:
         if key == "pool":
-            return self._node_pool(round_no, train, oos, stage)
+            return self._node_pool(round_no, task_id, train, oos, stage)
         if key == "opportunity":
             return self._node_opportunity(round_no, seq, task_id, train, stage, calls)
         if key == "decision":
@@ -1123,7 +1136,7 @@ class AutonomousMission:
             "oos_end": _iso(oos[-1]),
         }
 
-    def _node_pool(self, round_no, train, oos, stage):
+    def _node_pool(self, round_no, task_id, train, oos, stage):
         window = self._window(train, oos)
         ref = f"WINDOW-R{round_no}"
         refs = (ref,)
@@ -1141,8 +1154,8 @@ class AutonomousMission:
             validate_decision(AgentId.A03, body, refs, context)
             raise _NodeAbort(
                 status="FAILED", reason="DATA_UNAVAILABLE",
-                codes=("DATA_UNAVAILABLE",), ok=True, summary="DATA_UNAVAILABLE",
-                role_output=body,
+                codes=("DATA_UNAVAILABLE",), ok=False, summary="DATA_UNAVAILABLE",
+                role_output=body, top_task=task_id,
             ) from exc
         if not scan.candidates:
             body = {
@@ -1790,15 +1803,7 @@ class AutonomousMission:
             },
         }
         archive = json.loads(_canon(archive))
-        verified = [
-            {
-                "call_id": call["call_id"], "role": call["role"],
-                "status": call["status"], "raw": call.get("raw"),
-                "error_code": call.get("error_code"),
-            }
-            for call in archive["role_calls"]
-        ]
-        digest = _frozen_replay_digest(archive, verified, recomputed)
+        digest = _frozen_replay_digest(archive)
         archive["replay"] = {"digest": digest}
         payload = _canon(archive).encode("utf-8")
         archive_digest = sha256(payload).hexdigest()
