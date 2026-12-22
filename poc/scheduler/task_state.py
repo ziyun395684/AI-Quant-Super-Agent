@@ -142,6 +142,22 @@ class Task:
             expires_at=now + self.lease_duration,
         )
 
+    def check_lease(self, ref: LeaseRef, *, now: int) -> None:
+        """Check a delivery against the current worker, generation and deadline."""
+        self._worker(ref, self.revision, now)
+
+    def reject(self, *, now: int) -> "Task":
+        """Host terminal rejection (including expired authority), never a technical retry."""
+        self._guard(self.revision, now)
+        if self.state not in (
+            TaskState.READY,
+            TaskState.RUNNING,
+            TaskState.PAUSED,
+            TaskState.RETRY_WAIT,
+        ):
+            raise TransitionDenied("terminal task cannot be rejected")
+        return self._next(now, state=TaskState.FAILED, lease=None, expires_at=None)
+
     def heartbeat(self, ref: LeaseRef, *, revision: int, now: int) -> "Task":
         self._worker(ref, revision, now)
         return self._next(now, expires_at=now + self.lease_duration)

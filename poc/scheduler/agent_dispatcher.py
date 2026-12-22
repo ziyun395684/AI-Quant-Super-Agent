@@ -10,8 +10,18 @@ from dataclasses import dataclass
 from sqlalchemy.engine import Connection
 
 from poc.scheduler.agent_roster import Assignment, WorkType, route_task
+from poc.scheduler.mission_graph import Node, mission_graph, validate_graph
 from poc.scheduler.task_journal import Action, Command, SyntheticTaskJournal
 from poc.scheduler.task_state import LeaseRef, Task, TaskState
+
+__all__ = [
+    "AgentDispatch",
+    "DispatchRejected",
+    "Node",
+    "SyntheticAgentDispatcher",
+    "mission_graph",
+    "validate_graph",
+]
 
 
 class DispatchRejected(ValueError):

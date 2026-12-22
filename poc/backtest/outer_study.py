@@ -273,7 +273,7 @@ def _stores(ledger_path: Path, execution_path: Path, *, existing=False):
         yield ledger, db, saved
 
 
-def execute_study(spec: OuterStudy, *, ledger_path: Path, execution_path: Path, score):
+def execute_study(spec: OuterStudy, *, ledger_path: Path, execution_path: Path, score, guard=None):
     windows, manifest = _plan(spec)
     if manifest is None:
         return {
@@ -285,6 +285,8 @@ def execute_study(spec: OuterStudy, *, ledger_path: Path, execution_path: Path, 
             "statistical_trials": 0,
         }
     with _stores(ledger_path, execution_path) as (ledger, db, saved):
+        if guard is not None:
+            guard()
         pid = ledger.freeze(mission=spec.mission, manifest=manifest)
         if pid in saved:
             raise ValueError("already registered; reconcile instead")
@@ -292,6 +294,8 @@ def execute_study(spec: OuterStudy, *, ledger_path: Path, execution_path: Path, 
 
         def record(i, role, version, threshold, parent, prices, case=None):
             bounds = manifest["folds"][i]["outer"]
+            if guard is not None:
+                guard()
             aid = ledger.begin(
                 pid,
                 stage=role,
@@ -317,9 +321,12 @@ def execute_study(spec: OuterStudy, *, ledger_path: Path, execution_path: Path, 
                     evidence["result"] = score(
                         prices, threshold=threshold, holding=spec.holding, cost_bps=spec.cost_bps
                     )
+                if guard is not None:
+                    guard()
                 state = "COMPLETED"
             except Exception as exc:
-                evidence["error"] = type(exc).__name__
+                # A revoked computation may account for its reservation, never publish a result.
+                evidence = {"threshold": threshold, "error": type(exc).__name__}
                 if spec.assessment:
                     evidence["feedback"] = normalize_feedback(
                         None,
@@ -394,3 +401,21 @@ def reconcile_study(protocol_id: str, *, ledger_path: Path, execution_path: Path
         if next(events, None) is not None:
             raise ValueError("unexpected attempts")
         return dict(status="EVALUATED", folds=folds, **book)
+
+
+def preflight_study(
+    spec: OuterStudy, *, ledger_path: Path, execution_path: Path
+) -> tuple[int, int]:
+    """Check feasibility before dispatch. Freeze and begin must still recheck atomically."""
+    windows, manifest = _plan(spec)
+    if manifest is None:
+        raise ValueError("INSUFFICIENT_OUTER_WINDOWS")
+    folds = len(windows)
+    trials = folds * len(spec.search_bps)
+    runs = trials + folds * (3 + len(manifest.get("assessment", {}).get("stress_cases", [])))
+    if trials > spec.trial_limit or runs > spec.compute_limit:
+        raise ValueError("FAMILY_LIMIT")
+    if ledger_path.exists() or execution_path.exists():
+        with _stores(ledger_path, execution_path, existing=True) as (ledger, _, _):
+            ledger.freeze(mission=spec.mission, manifest=manifest, check_only=True)
+    return trials, runs

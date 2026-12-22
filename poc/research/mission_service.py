@@ -15,6 +15,7 @@ from datetime import UTC, datetime
 from itertools import pairwise
 from pathlib import Path
 from time import time
+from typing import TYPE_CHECKING
 
 from sqlalchemy import inspect, select, text
 from sqlalchemy.engine import Connection
@@ -30,6 +31,9 @@ from poc.scheduler.task_journal import SyntheticTaskJournal
 from poc.security.application import SafetyControlApplication
 from poc.security.authz import Action, ServerAuthorizer
 from poc.security.control import OperationBlocked, SafetyControl, operation_mode
+
+if TYPE_CHECKING:
+    from poc.research.stock_graph import StockGraphHost
 
 
 def _archive_usage(result, interrupted, gate):
@@ -97,6 +101,7 @@ class LabHostScope:
     v2_permit: object | None = None
     explore: bool = False
     reviewed_memory: Path | None = None
+    graph: StockGraphHost | None = None
 
     def search_enabled(self, limits) -> bool:
         return self.explore or len(self.symbols) > min(3, limits.candidate_count)
@@ -129,6 +134,8 @@ class LabHostScope:
             value.append("StockScreening.v1")
         if self.reviewed_memory is not None:
             value.append(["ReviewedMemory.v1",str(self.reviewed_memory.resolve())])
+        if self.graph is not None:
+            value.append(self.graph.identity)
         return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
@@ -458,7 +465,20 @@ class MissionService:
             reviewed_memory=scope.reviewed_memory,
         )
 
-    def start(self, spec: MissionSpec) -> dict:
+    def open_graph(self, spec: MissionSpec):
+        """Only a host provisioned for the restricted graph can use this entry."""
+        from poc.research.stock_graph import StockGraph, StockGraphHost
+
+        self._require(Action.CREATE_RESEARCH_PROJECT)
+        self._require(Action.ASSIGN_RESEARCH_TASK)
+        scope = self._resolve(spec)
+        if self._pipeline != "AUTONOMOUS_V2" or type(scope.graph) is not StockGraphHost:
+            raise MissionServiceError("missing registered graph host")
+        scope.graph.validate(spec, scope)
+        scope, row, _ = self._bind(spec)
+        return StockGraph(self, spec, scope, row, self._runner(spec, scope, row))
+
+    def _bind(self, spec: MissionSpec):
         self._require(Action.CREATE_RESEARCH_PROJECT)
         scope = self._resolve(spec)
         self._provision(scope, spec)
@@ -507,6 +527,12 @@ class MissionService:
                     },
                 )
                 row = self._row(conn, spec.mission_id)
+        return scope,row,already_bound
+
+    def start(self, spec: MissionSpec) -> dict:
+        if self._resolve(spec).graph is not None:
+            raise MissionServiceError("restricted graph requires open_graph")
+        scope,row,already_bound=self._bind(spec)
         if row.paused or row.busy or row.reason:
             return self.status(spec.mission_id)
         if (
@@ -531,6 +557,8 @@ class MissionService:
                 spec = parse_mission_spec(row.spec)
                 if self._resolve(spec) is scope:
                     self._match(row, spec, scope)
+                    if scope.graph is not None:
+                        raise MissionServiceError("use the restricted graph controller")
                     matches.append((spec, scope, row))
         if len(matches) != 1:
             raise MissionServiceError("unknown or ambiguous mission")

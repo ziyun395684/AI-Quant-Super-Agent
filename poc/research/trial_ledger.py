@@ -171,7 +171,7 @@ class TrialLedger:
         with self._transaction() as conn:
             return set(self._protocols(conn))
 
-    def freeze(self, *, mission: str, manifest: dict) -> str:
+    def freeze(self, *, mission: str, manifest: dict, check_only: bool = False) -> str:
         if not isinstance(mission, str) or not mission.strip():
             raise ValueError("missing mission")
         manifest = json.loads(_encode(manifest))
@@ -180,6 +180,8 @@ class TrialLedger:
         with self._transaction() as conn:
             protocols = self._protocols(conn)
             if pid in protocols:
+                if check_only:
+                    raise ValueError("already registered")
                 return pid
             start = manifest["folds"][0]["train"][0]
             end = manifest["folds"][-1]["outer"][1]
@@ -225,6 +227,8 @@ class TrialLedger:
                     runs += row["compute_runs"]
             if trials > manifest["trial_limit"] or runs > manifest["compute_limit"]:
                 raise TrialLimit(previous)
+            if check_only:
+                return pid
             conn.execute(
                 "INSERT INTO trial_protocols VALUES(?,?,?)", (pid, mission, _encode(manifest))
             )

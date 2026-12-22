@@ -196,7 +196,7 @@ def read_stock_assessment(protocol_id, *, ledger_path, execution_path):
     )
 
 
-def run_assessment(study, *, ledger_path, execution_path, score):
+def run_assessment(study, *, ledger_path, execution_path, score, guard=None):
     previous = None
     try:
         book = execute_study(
@@ -204,6 +204,7 @@ def run_assessment(study, *, ledger_path, execution_path, score):
             ledger_path=ledger_path,
             execution_path=execution_path,
             score=score,
+            guard=guard,
         )
     except TrialLimit as exc:
         previous = exc.previous

@@ -21,8 +21,30 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.engine import Connection
 
+from poc.scheduler.mission_graph import Handoff, make_handoff, validate_handoff
 from poc.scheduler.task_journal import SyntheticTaskJournal
 from poc.scheduler.task_state import TransitionDenied
+
+__all__ = [
+    "LAB_TASK_PREFIX",
+    "MISSION_NODE_KIND",
+    "MISSION_NODE_SCHEMA",
+    "Handoff",
+    "TaskExecutionResult",
+    "TaskRequest",
+    "TaskRequestRejected",
+    "TaskResultRecord",
+    "failure_result",
+    "load_task_request",
+    "load_task_result",
+    "make_handoff",
+    "mission_node_payload",
+    "record_task_result",
+    "save_mission_node",
+    "save_task_request",
+    "validate_handoff",
+    "validate_mission_node",
+]
 
 _TASK_ID = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 _KIND = re.compile(r"[a-z][a-z0-9_]{0,31}")

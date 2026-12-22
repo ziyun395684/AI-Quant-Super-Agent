@@ -522,3 +522,38 @@ class SyntheticDiscussion:
                 created_at=datetime.fromisoformat(stamp),
             ),
         )
+
+
+def resolve_dissent(
+    *, action: str, evidence: tuple[str, ...], objections: tuple[dict, ...]
+) -> dict:
+    """At most one evidenced dissent per control role, with no authority to widen a grant."""
+    if (
+        type(action) is not str
+        or action not in ("REPLICATE", "WAIT_NEW_DATA", "STOP")
+        or type(evidence) is not tuple
+        or len(evidence) > MAX_EVIDENCE_REFS
+        or not all(type(ref) is str and re.fullmatch("[a-f0-9]{64}", ref) for ref in evidence)
+        or len(set(evidence)) != len(evidence)
+        or type(objections) is not tuple
+        or len(objections) > 2
+    ):
+        raise DiscussionRejected("invalid decision, evidence or objection bounds")
+    heard = set()
+    records = []
+    for obj in objections:
+        if (
+            type(obj) is not dict
+            or set(obj) != {"owner", "evidence", "reason"}
+            or type(obj["owner"]) is not str
+            or obj["owner"] not in ("A06", "A07")
+            or obj["owner"] in heard
+            or type(obj["evidence"]) is not str
+            or obj["evidence"] not in evidence
+        ):
+            raise DiscussionRejected("dissent requires a distinct reviewer and known evidence")
+        reason = _text(obj["reason"], "reason", minimum=1, maximum=200)
+        records.append({**obj, "reason": reason})
+        heard.add(obj["owner"])
+    changed = bool(heard) and action != "STOP"
+    return {"action": "STOP" if changed else action, "changed": changed, "objections": records}

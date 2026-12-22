@@ -911,10 +911,14 @@ def _summarize_v2(
     }
 
 
-def run_stock_assessment(study, *, ledger_path: Path, execution_path: Path) -> dict:
+def run_stock_assessment(study, *, ledger_path: Path, execution_path: Path, guard=None) -> dict:
     """Freeze the daily stock policy before training, then evaluate the reconciled book."""
     return run_assessment(
-        study, ledger_path=ledger_path, execution_path=execution_path, score=score_window
+        study,
+        ledger_path=ledger_path,
+        execution_path=execution_path,
+        score=score_window,
+        guard=guard,
     )
 
 

@@ -13,7 +13,10 @@ from sqlalchemy.engine import Connection, Engine
 
 from poc.events.store import Event, OutboxStore
 from poc.scheduler.agent_roster import AgentId, WorkType, route_task
+from poc.scheduler.graph_journal import GraphJournal, GraphStopped
 from poc.scheduler.task_state import LeaseRef, Priority, Task, TaskState, TransitionDenied
+
+__all__ = ["Action", "Command", "GraphJournal", "GraphStopped", "SyntheticTaskJournal"]
 
 metadata = MetaData()
 _DEDUPE_KEY = re.compile(r"[a-zA-Z0-9_.:-]{1,128}", re.ASCII)
