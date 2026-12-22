@@ -472,3 +472,32 @@ def test_v33_t20_prior_round_cutoff_must_belong_to_child(tmp_path):
             visible_at=HISTORY - 2 * DAY,
             parent_cutoff=HISTORY + DAY,
         )
+
+
+def test_v33_t20_local_dashboard_reads_only_verified_shared_at_cutoff(tmp_path):
+    store = SyntheticMemoryStore(tmp_path / "memory.sqlite")
+    actor = "HUMAN-LOCAL"
+    approved = NOW + timedelta(minutes=1)
+    revoked = approved + timedelta(minutes=1)
+    add(store)
+    assert store.list_visible(actor=actor, as_of=NOW) == ()
+    shared = store.verify(
+        "MEMORY_01", reviewer_agent="A06", verified_at=approved, accepted=True, event_id="VERIFY_01"
+    )
+    for visibility in (MemoryVisibility.PRIVATE, MemoryVisibility.RESTRICTED):
+        key = visibility.value
+        add(store, key, visibility, owner=actor)
+        store.verify(
+            key, reviewer_agent="A06", verified_at=approved, accepted=True, event_id=f"VERIFY_{key}"
+        )
+        with pytest.raises(MemoryRejected):
+            store.get(key, actor=actor, as_of=approved)
+    for other in ("HUMAN-OTHER", "HUMAN-LOCAL-1", "A99"):
+        assert store.list_visible(actor=other, as_of=approved) == ()
+    with pytest.raises(MemoryRejected, match="both clocks"):
+        store.get("KM" + "A" * 30, actor=actor, as_of=approved)
+    assert store.list_visible(actor=actor, as_of=NOW) == ()
+    assert store.list_visible(actor=actor, as_of=approved) == (shared,)
+    store.invalidate("MEMORY_01", reason_digest=SOURCE, at=revoked, event_id="INVALIDATE_01")
+    assert store.get("MEMORY_01", actor=actor, as_of=approved) == shared
+    assert store.list_visible(actor=actor, as_of=revoked) == ()

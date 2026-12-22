@@ -24,6 +24,7 @@ from poc.research.synthetic_knowledge_lineage import (
 )
 
 _ROLES = frozenset(f"A0{i}" for i in range(10))
+_DASHBOARD_READER = "HUMAN-LOCAL"
 
 
 def _single_clock(memory_id: str) -> None:
@@ -415,7 +416,7 @@ class SyntheticMemoryStore:
         _id(memory_id, "memory ID")
         _id(actor, "actor")
         _single_clock(memory_id)
-        if actor not in _ROLES:
+        if actor not in _ROLES and actor != _DASHBOARD_READER:
             raise MemoryRejected("unassigned role")
         timestamp = _utc(as_of, "as_of")
         with closing(self._connect()) as conn:
@@ -428,6 +429,8 @@ class SyntheticMemoryStore:
         if row is None:
             raise KeyError(memory_id)
         visibility = MemoryVisibility(row[3])
+        if actor == _DASHBOARD_READER and visibility is not MemoryVisibility.SHARED:
+            raise MemoryRejected("dashboard can only read shared memories")
         if visibility is MemoryVisibility.PRIVATE and actor != row[2]:
             raise MemoryRejected("private agent memory access denied")
         if visibility is MemoryVisibility.RESTRICTED and actor != "A06":
