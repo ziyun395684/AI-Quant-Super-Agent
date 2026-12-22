@@ -19,12 +19,12 @@ from pathlib import Path
 import pytest
 from sqlalchemy import create_engine
 
-import poc.research.autonomous_mission as autonomous_mission
 from poc.data.local_daily import SHANGHAI
 from poc.data.synthetic_ohlcv import FrozenOHLCVStore
 from poc.model_gateway.offline import Fixture, Outcome, Usage
 from poc.model_gateway.research_roles import FixtureRoleTransport, config_binding
 from poc.model_gateway.role_model_config import RoleModelConfigService
+from poc.research import autonomous_mission
 from poc.research.autonomous_mission import (
     AUTHORIZED_FEATURES,
     next_round_policy,

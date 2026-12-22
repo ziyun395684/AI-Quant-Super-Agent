@@ -20,7 +20,6 @@ from poc.scheduler.agent_roster import AgentId
 from poc.scheduler.task_journal import SyntheticTaskJournal
 from poc.security.control import OperationBlocked, SafetyControl
 
-
 _V2_SYMBOLS = ("000001", "000002", "000003")
 _V2_FIRST = datetime(2026, 10, 1, 7, tzinfo=UTC)
 _V2_CALENDAR = tuple(_V2_FIRST + timedelta(days=i) for i in range(72))
@@ -304,7 +303,6 @@ def _spec_main(argv: list[str]) -> int:
             raise ValueError("WORKSPACE_REQUIRES_AUTONOMOUS_V2")
         refs = dict(_V2_REFS)
         # The built-in registry has metadata only: plan does not provision a single file.
-        first = _V2_FIRST
         scope = LabHostScope(
             **refs,
             symbols=_V2_SYMBOLS,
@@ -337,14 +335,14 @@ def _spec_main(argv: list[str]) -> int:
                     )
                     options["journal"] = SyntheticTaskJournal(engine)
             elif args.action == "stop":
-                where = dict(
-                    symbols=(),
-                    calendar=(),
-                    root=(workspace / "data").resolve(),
-                    snapshot_path=(workspace / "bars.db").resolve(),
-                    memory_database=(workspace / "memory.db").resolve(),
-                    evaluation_config=_V2_EVALUATION,
-                )
+                where = {
+                    "symbols": (),
+                    "calendar": (),
+                    "root": (workspace / "data").resolve(),
+                    "snapshot_path": (workspace / "bars.db").resolve(),
+                    "memory_database": (workspace / "memory.db").resolve(),
+                    "evaluation_config": _V2_EVALUATION,
+                }
                 if database.is_file():
                     engine = create_engine(URL.create("sqlite", database=str(database)))
                     where.update(
