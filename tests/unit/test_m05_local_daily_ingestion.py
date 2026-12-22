@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -244,8 +247,10 @@ def test_v33_t16_quality_report_fields_and_separation_labels(tmp_path):
 def test_v33_t16_baseline_rule_and_disjoint_windows_pass(tmp_path):
     root = tmp_path / "data"
     root.mkdir()
-    _t16_write_daily(root, "600000")
-    _t16_write_daily(root, "600001", base=Decimal("20.00"))
+    # Different row counts make the old per-symbol half split overlap globally:
+    # 600000 would train through session 70 while 600001 validation starts at session 66.
+    _t16_write_daily(root, "600000", rows=140)
+    _t16_write_daily(root, "600001", rows=130, base=Decimal("20.00"))
     config = _t16_config(root)
     inventory = inventory_local_daily(config)
 
@@ -254,16 +259,25 @@ def test_v33_t16_baseline_rule_and_disjoint_windows_pass(tmp_path):
     assert result["verdict"] == "PASS"
     assert result["verdict_reasons"] == []
     assert result["rule"]["id"] == BASELINE_ID
+    assert result["rule"]["version"] == "v2"
+    assert result["rule"]["split_rule"] == "GLOBAL_COMMON_CALENDAR_HALF_SPLIT_V2"
     assert result["rule"]["candidate_pool"] == "ALL_ACCEPTED_ROOT_SIX_DIGIT_CSV_SORTED_BY_CODE"
     assert "no performance-based screening" in result["rule"]["selection"]
     assert result["rule"]["min_window_sessions"] == 60
     assert result["pool"]["codes"] == ["600000", "600001"]
-    train = result["windows"]["train"]
-    validation = result["windows"]["validation"]
+    windows = result["windows"]
+    train = windows["train"]
+    validation = windows["validation"]
+    assert windows["split_date"] == validation["first_date"]
+    assert windows["common_sessions"] == 130
+    assert windows["train_common_sessions"] == 65
+    assert windows["validation_common_sessions"] == 65
+    assert train["globally_disjoint"] is True and validation["globally_disjoint"] is True
     assert train["sufficient"] is True and validation["sufficient"] is True
-    for code in ("600000", "600001"):
-        assert train["symbols"][code]["sessions"] == 65
-        assert validation["symbols"][code]["sessions"] == 65
+    assert train["symbols"]["600000"]["sessions"] == 65
+    assert train["symbols"]["600001"]["sessions"] == 65
+    assert validation["symbols"]["600000"]["sessions"] == 75
+    assert validation["symbols"]["600001"]["sessions"] == 65
     assert train["last_date"] < validation["first_date"]
     for window in ("train", "validation"):
         ledger = result["ledger"][window]
@@ -286,6 +300,8 @@ def test_v33_t16_baseline_waits_when_pool_or_windows_are_insufficient(tmp_path):
     single = run_local_baseline(_t16_config(one), initial_cash=Decimal("1000000.00"))
     assert single["verdict"] == "WAIT_EXT"
     assert single["verdict_reasons"] == ["INSUFFICIENT_POOL:1"]
+    assert single["windows"]["common_sessions"] == 130
+    assert single["windows"]["train"]["symbols"]["600000"]["sessions"] == 65
     assert single["ledger"] is None
     assert single["ledger_digest"] is None
 
@@ -297,7 +313,10 @@ def test_v33_t16_baseline_waits_when_pool_or_windows_are_insufficient(tmp_path):
     assert incomplete["verdict"] == "WAIT_EXT"
     assert "INSUFFICIENT_TRAIN_WINDOW" in incomplete["verdict_reasons"]
     assert "INSUFFICIENT_VALIDATION_WINDOW" in incomplete["verdict_reasons"]
+    assert incomplete["windows"]["common_sessions"] == 80
+    assert incomplete["windows"]["split_date"] == incomplete["windows"]["validation"]["first_date"]
     assert incomplete["windows"]["train"]["symbols"]["600000"]["sessions"] == 40
+    assert incomplete["windows"]["train"]["globally_disjoint"] is True
     assert incomplete["ledger"] is None
     assert incomplete["ledger_digest"] is None
 
@@ -331,16 +350,60 @@ def test_v33_t16_b05_open_keeps_result_exploratory(tmp_path):
     root.mkdir()
     _t16_write_daily(root, "600000")
     _t16_write_daily(root, "600001", base=Decimal("20.00"))
-    result = run_local_baseline(_t16_config(root, authorization_scope="HOST_LOCAL_READ_ONLY"))
+    result = run_local_baseline(_t16_config(root, authorization_scope="LOCAL_READ_ONLY_TEST"))
 
     assert result["verdict"] == "PASS"
     labels = result["labels"]
     assert labels["data_kind"] == "REAL_HISTORICAL"
     assert labels["execution_rules"] == "SYNTHETIC"
-    assert labels["authorization_scope"] == "HOST_LOCAL_READ_ONLY"
+    assert labels["authorization_scope"] == "LOCAL_READ_ONLY_TEST"
     assert labels["model_source"] == "NONE"
     assert labels["qualification"] == "EXPLORATORY"
     assert labels["formal_use_allowed"] is False
     assert labels["research_eligible"] is False
     assert labels["b05_status"] == "OPEN"
     assert labels["b05_satisfied"] is False
+
+
+def test_v33_t16_script_prints_reproduction_command_and_versions(tmp_path):
+    root = tmp_path / "data"
+    root.mkdir()
+    _t16_write_daily(root, "600000")
+    _t16_write_daily(root, "600001", base=Decimal("20.00"))
+    out = tmp_path / "out"
+    code_root = Path(__file__).resolve().parents[2]
+    command = [
+        sys.executable,
+        "-X",
+        "utf8",
+        str(code_root / "scripts" / "inspect_local_daily.py"),
+        "--data-root",
+        str(root),
+        "--source-id",
+        "HOST_TENCENT_DAILY",
+        "--authorization-scope",
+        "LOCAL_READ_ONLY_TEST",
+        "--out-dir",
+        str(out),
+    ]
+    process = subprocess.run(
+        command,
+        cwd=code_root,
+        capture_output=True,
+        text=True,
+        check=False,
+        env={**os.environ, "PYTHONUTF8": "1"},
+    )
+
+    assert process.returncode == 0, process.stderr
+    assert "reproduction_command=" in process.stdout
+    assert "--source-id HOST_TENCENT_DAILY" in process.stdout
+    assert "--authorization-scope LOCAL_READ_ONLY_TEST" in process.stdout
+    assert "python=" in process.stdout
+    assert "code_head=" in process.stdout
+    assert "rule_id=PRE_REGISTERED_EQUAL_WEIGHT_BUY_AND_HOLD_V2" in process.stdout
+    assert "rule_version=v2" in process.stdout
+    assert "split_rule=GLOBAL_COMMON_CALENDAR_HALF_SPLIT_V2" in process.stdout
+    assert "ledger_digest=sha256:" in process.stdout
+    assert (out / "inventory.json").is_file()
+    assert (out / "baseline-ledger.json").is_file()

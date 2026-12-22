@@ -24,7 +24,9 @@ LEDGER_FORMAT = "aqs-local-daily-baseline-ledger-v1"
 DEFAULT_SOURCE_ID = "TENCENT_DAILY_CSV"
 DEFAULT_AUTHORIZATION_SCOPE = "USER_AUTHORIZED_LOCAL_DEVELOPMENT_READ_ONLY"
 MIN_WINDOW_SESSIONS = 60
-BASELINE_ID = "PRE_REGISTERED_EQUAL_WEIGHT_BUY_AND_HOLD_V1"
+BASELINE_ID = "PRE_REGISTERED_EQUAL_WEIGHT_BUY_AND_HOLD_V2"
+BASELINE_VERSION = "v2"
+SPLIT_RULE_ID = "GLOBAL_COMMON_CALENDAR_HALF_SPLIT_V2"
 INITIAL_CASH = Decimal("1000000.00")
 COMMISSION_RATE = Decimal("0.0001")
 MIN_COMMISSION = Decimal("5.00")
@@ -288,11 +290,15 @@ def _window_ledger(bars_by_code: dict[str, tuple], *, initial_cash: Decimal) -> 
 def _baseline_rule(min_window_sessions: int) -> dict[str, object]:
     return {
         "id": BASELINE_ID,
+        "version": BASELINE_VERSION,
+        "split_rule": SPLIT_RULE_ID,
         "candidate_pool": "ALL_ACCEPTED_ROOT_SIX_DIGIT_CSV_SORTED_BY_CODE",
         "selection": "NONE; no performance-based screening",
         "split": (
-            "per-symbol chronological half split: earliest floor(n/2) sessions train, "
-            "remaining validation; disjoint"
+            "global common-calendar half split: sort the intersection of all accepted "
+            "symbols' trading dates; first floor(m/2) common sessions are train and "
+            "the remaining common sessions are validation; train dates < split_date "
+            "and validation dates >= split_date; globally disjoint"
         ),
         "entry": "second session close of window (next close after first session signal)",
         "exit": "last session close of window",
@@ -304,7 +310,13 @@ def _baseline_rule(min_window_sessions: int) -> dict[str, object]:
     }
 
 
-def _window_descriptor(parts: dict[str, tuple], minimum: int) -> dict[str, object]:
+def _window_descriptor(
+    parts: dict[str, tuple],
+    minimum: int,
+    *,
+    side: str,
+    split_date: str | None,
+) -> dict[str, object]:
     symbols = {}
     for code, bars in sorted(parts.items()):
         symbols[code] = {
@@ -313,8 +325,33 @@ def _window_descriptor(parts: dict[str, tuple], minimum: int) -> dict[str, objec
             "last_date": bars[-1].available_at.date().isoformat() if bars else None,
         }
     nonempty = [bars for bars in parts.values() if bars]
+    if side == "train":
+        globally_disjoint = (
+            bool(parts)
+            and split_date is not None
+            and all(
+                bool(bars) and bars[-1].available_at.date().isoformat() < split_date
+                for bars in parts.values()
+            )
+        )
+    elif side == "validation":
+        globally_disjoint = (
+            bool(parts)
+            and split_date is not None
+            and all(
+                bool(bars) and bars[0].available_at.date().isoformat() >= split_date
+                for bars in parts.values()
+            )
+        )
+    else:
+        raise LocalDailyInventoryRejected(f"unknown window side: {side}")
     return {
-        "sufficient": bool(nonempty) and all(len(bars) >= minimum for bars in parts.values()),
+        "side": side,
+        "sufficient": bool(nonempty)
+        and globally_disjoint
+        and all(len(bars) >= minimum for bars in parts.values()),
+        "globally_disjoint": globally_disjoint,
+        "split_date": split_date,
         "min_window_sessions": minimum,
         "first_date": min(
             str(item["first_date"]) for item in symbols.values() if item["first_date"]
@@ -364,16 +401,41 @@ def run_local_baseline(
         if _sha256(path) != item["sha256"]:
             raise LocalDailyInventoryRejected(f"source file changed since inventory: {code}")
         bars_by_code[code] = read_daily_csv(path)
+    common_dates = (
+        set.intersection(
+            *({bar.available_at.date() for bar in bars} for bars in bars_by_code.values())
+        )
+        if bars_by_code
+        else set()
+    )
+    common_calendar = sorted(common_dates)
+    split_index = len(common_calendar) // 2
+    split_day = common_calendar[split_index] if common_calendar else None
+    split_date = split_day.isoformat() if split_day is not None else None
     train_parts: dict[str, tuple] = {}
     validation_parts: dict[str, tuple] = {}
     for code, bars in sorted(bars_by_code.items()):
-        split = len(bars) // 2
-        train_parts[code] = bars[:split]
-        validation_parts[code] = bars[split:]
-    train = _window_descriptor(train_parts, min_window_sessions)
-    validation = _window_descriptor(validation_parts, min_window_sessions)
+        if split_day is None:
+            train_parts[code] = ()
+            validation_parts[code] = ()
+        else:
+            train_parts[code] = tuple(bar for bar in bars if bar.available_at.date() < split_day)
+            validation_parts[code] = tuple(
+                bar for bar in bars if bar.available_at.date() >= split_day
+            )
+    train = _window_descriptor(
+        train_parts, min_window_sessions, side="train", split_date=split_date
+    )
+    validation = _window_descriptor(
+        validation_parts, min_window_sessions, side="validation", split_date=split_date
+    )
     windows = {
-        "split": "per-symbol chronological half split; no overlap",
+        "split": "global common-calendar half split; no global overlap",
+        "split_rule": SPLIT_RULE_ID,
+        "split_date": split_date,
+        "common_sessions": len(common_calendar),
+        "train_common_sessions": split_index,
+        "validation_common_sessions": len(common_calendar) - split_index,
         "min_window_sessions": min_window_sessions,
         "train": train,
         "validation": validation,
@@ -404,6 +466,10 @@ def run_local_baseline(
         "windows": windows,
         "ledger": None,
         "ledger_digest": None,
+        "ledger_digest_scope": (
+            "sha256 over canonical JSON (sort_keys, compact) of "
+            "format, task_id, source_id, snapshot, rule, labels, pool, windows, ledger"
+        ),
     }
     if reasons:
         return result
