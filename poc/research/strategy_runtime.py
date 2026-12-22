@@ -16,7 +16,13 @@ from fractions import Fraction
 from hashlib import sha256
 
 from poc.research import strategy_spec_v2 as ss
-from poc.research.hypothesis_contract import Hypothesis, hypothesis_key
+from poc.research.feature_ops import MARKET_FIELDS
+from poc.research.hypothesis_contract import (
+    Hypothesis,
+    HypothesisContractRejected,
+    hypothesis_key,
+    validate_hypothesis,
+)
 from poc.research.local_strategy_registry import (
     LocalStrategyRegistry,
     StrategyArtifactV2,
@@ -32,7 +38,11 @@ from poc.research.synthetic_experiment_register import (
 )
 
 ENGINE_REF = "aqs-strategy-runtime-v1/next-close-v2"
-APPROVED_ENGINES = frozenset({ENGINE_REF, "lab-stock-next-close-v1"})
+APPROVED_ENGINES = frozenset({ENGINE_REF})
+DEFAULT_ALLOWED_FEATURES = tuple(
+    sorted({name for fields in MARKET_FIELDS.values() for name in fields})
+)
+_KNOWN_FEATURES = frozenset(DEFAULT_ALLOWED_FEATURES)
 APPROVED_EXECUTION_REFS = frozenset({"next-close-v2"})
 APPROVED_RISK_REFS = frozenset({"host-policy-fixture-v2"})
 _WINDOW_OPERATORS = frozenset({"lag", "mean", "max", "min", "std", "return_n"})
@@ -93,15 +103,18 @@ class SearchScope:
     periods: tuple[str, ...]
     sizing_min_bps: int
     sizing_max_bps: int
+    allowed_features: tuple[str, ...] = DEFAULT_ALLOWED_FEATURES
 
     def __post_init__(self) -> None:
-        for name in ("allowed_operators", "markets", "periods"):
+        for name in ("allowed_operators", "markets", "periods", "allowed_features"):
             value = getattr(self, name)
             if not isinstance(value, (tuple, list, set, frozenset)):
                 raise _reject("INVALID_SCOPE", f"{name} must be a sequence")
             items = tuple(sorted(value))
             if not items or any(not isinstance(item, str) or not item for item in items):
                 raise _reject("INVALID_SCOPE", f"{name} must contain nonempty strings")
+            if name == "allowed_features" and not set(items) <= _KNOWN_FEATURES:
+                raise _reject("INVALID_SCOPE", "allowed_features contains an unknown feature")
             object.__setattr__(self, name, items)
         for name in ("max_window", "max_warmup"):
             if not _is_int(getattr(self, name)) or getattr(self, name) < 0:
@@ -132,6 +145,7 @@ class SearchScope:
                 "periods": list(self.periods),
                 "sizing_min_bps": self.sizing_min_bps,
                 "sizing_max_bps": self.sizing_max_bps,
+                "allowed_features": list(self.allowed_features),
             }
         )
 
@@ -257,6 +271,11 @@ def apply_position_limits(
             delta = sellable
             reasons.append("SELLABLE_LIMIT")
         if delta > 0:
+            if limits.sell_fee_ticks_per_unit > limits.price_ticks:
+                raise _reject(
+                    "NEGATIVE_SELL_PROCEEDS",
+                    "sell fee exceeds price; net proceeds would be negative",
+                )
             fill = delta
             intent = "SELL"
             units = current_units - fill
@@ -320,6 +339,23 @@ class ReplayConfig:
             normalized.append((pair[0], pair[1]))
         object.__setattr__(self, "sellable_overrides", tuple(normalized))
 
+    @property
+    def document(self) -> dict:
+        return {
+            "initial_cash": self.initial_cash,
+            "initial_units": self.initial_units,
+            "lot_size": self.lot_size,
+            "max_portfolio_units": self.max_portfolio_units,
+            "max_single_units": self.max_single_units,
+            "sellable_overrides": [list(pair) for pair in self.sellable_overrides],
+            "price_field": self.price_field,
+            "max_holding_sessions": self.max_holding_sessions,
+        }
+
+    @property
+    def digest(self) -> str:
+        return _object_digest(self.document)
+
 
 @dataclass(frozen=True, slots=True)
 class ReplayResult:
@@ -369,6 +405,18 @@ def _walk_nodes(node: object, depth: int = 1) -> tuple[list[tuple[int, list]], i
     return [], 0
 
 
+def _validate_hypothesis_scope(hypothesis: object, scope: object) -> Hypothesis:
+    if not isinstance(hypothesis, Hypothesis):
+        raise _reject("HYPOTHESIS_NOT_FROZEN", "Hypothesis required")
+    if not isinstance(scope, SearchScope):
+        raise _reject("SEARCH_SCOPE_NOT_FROZEN", "SearchScope required")
+    try:
+        validate_hypothesis(hypothesis, allowed_refs=scope.allowed_features)
+    except HypothesisContractRejected as exc:
+        raise _reject("HYPOTHESIS_NOT_ALLOWED", f"{exc.code}: {exc}") from exc
+    return hypothesis
+
+
 def _compile_checked_spec(
     hypothesis: Hypothesis,
     scope: SearchScope,
@@ -376,8 +424,7 @@ def _compile_checked_spec(
 ) -> ss.CompiledStrategy:
     if not isinstance(scope, SearchScope):
         raise _reject("INVALID_SCOPE", "SearchScope required")
-    if not isinstance(hypothesis, Hypothesis):
-        raise _reject("HYPOTHESIS_NOT_FROZEN", "Hypothesis required")
+    _validate_hypothesis_scope(hypothesis, scope)
     if hypothesis.direction == "SHORT":
         raise _reject("SHORT_NOT_ALLOWED", "hypothesis proposes a short")
     if hypothesis.holding > scope.max_holding_sessions:
@@ -406,6 +453,7 @@ def _compile_checked_spec(
 
     permitted = set(hypothesis.permitted_features)
     allowed = set(scope.allowed_operators)
+    allowed_features = set(scope.allowed_features)
     node_count = 0
     max_depth = 0
     for key in ("entry", "exit"):
@@ -416,7 +464,7 @@ def _compile_checked_spec(
             head = node[0]
             if head not in allowed:
                 raise _reject("OPERATOR_NOT_IN_SCOPE", head)
-            if head == "field" and node[1] not in permitted:
+            if head == "field" and (node[1] not in permitted or node[1] not in allowed_features):
                 raise _reject("FEATURE_NOT_PERMITTED", node[1])
             if head in _WINDOW_OPERATORS and len(node) >= 3 and _is_int(node[2]):
                 if node[2] > scope.max_window:
@@ -447,10 +495,7 @@ def compile_strategy_artifact(
         protocol = register.protocol(protocol_id)
     except (KeyError, ValueError) as exc:
         raise _reject("PROTOCOL_NOT_FROZEN", protocol_id) from exc
-    if not isinstance(hypothesis, Hypothesis):
-        raise _reject("HYPOTHESIS_NOT_FROZEN", "Hypothesis required")
-    if not isinstance(scope, SearchScope):
-        raise _reject("SEARCH_SCOPE_NOT_FROZEN", "SearchScope required")
+    _validate_hypothesis_scope(hypothesis, scope)
     moment = datetime.now(UTC) if created_at is None else _timestamp(created_at, "ARTIFACT_PRECEDES_PROTOCOL")
     if moment < protocol.frozen_at:
         raise _reject("ARTIFACT_PRECEDES_PROTOCOL", "artifact time precedes frozen protocol")
@@ -500,18 +545,19 @@ def seal_candidate(
         protocol = register.protocol(protocol_id)
     except (KeyError, ValueError) as exc:
         raise _reject("PROTOCOL_NOT_FROZEN", protocol_id) from exc
-    if not isinstance(hypothesis, Hypothesis):
-        raise _reject("HYPOTHESIS_NOT_FROZEN", "Hypothesis required")
-    if not isinstance(scope, SearchScope):
-        raise _reject("SEARCH_SCOPE_NOT_FROZEN", "SearchScope required")
+    _validate_hypothesis_scope(hypothesis, scope)
     if hypothesis_key(hypothesis) != protocol.hypothesis_ref:
         raise _reject("HYPOTHESIS_NOT_FROZEN", "hypothesis digest does not match the frozen protocol")
     if scope.digest != protocol.parameters_ref:
         raise _reject("SEARCH_SCOPE_NOT_FROZEN", "search scope digest does not match the frozen protocol")
     if not isinstance(artifact, StrategyArtifactV2):
         raise _reject("ARTIFACT_CHANGED", "V2 artifact required")
-    if artifact.created_at < protocol.frozen_at:
+    artifact_created = _timestamp(artifact.created_at, "ARTIFACT_CHANGED")
+    sealed = _timestamp(sealed_at, "INVALID_TIME")
+    if artifact_created < protocol.frozen_at:
         raise _reject("ARTIFACT_PRECEDES_PROTOCOL", "artifact time precedes frozen protocol")
+    if artifact_created > sealed:
+        raise _reject("ARTIFACT_AFTER_SEAL", "artifact time is after candidate sealing")
     _verify_stored_artifact(registry, artifact)
     try:
         parameters_digest = _object_digest(parameters)
@@ -543,7 +589,7 @@ def seal_candidate(
             engine_ref=ref,
             compiler_version=artifact.compiler_version,
             tests_digest=artifact.tests_digest,
-            sealed_at=_timestamp(sealed_at, "INVALID_TIME"),
+            sealed_at=sealed,
         )
         register.seal_candidate(manifest)
     except StrategyRuntimeRejected:
@@ -582,7 +628,8 @@ def evaluate_candidate_oos(
         protocol = register.protocol(candidate.protocol_id)
     except (KeyError, ValueError) as exc:
         raise _reject("PROTOCOL_NOT_FROZEN", candidate.protocol_id) from exc
-    if not isinstance(hypothesis, Hypothesis) or hypothesis_key(hypothesis) != candidate.hypothesis_ref:
+    _validate_hypothesis_scope(hypothesis, scope)
+    if hypothesis_key(hypothesis) != candidate.hypothesis_ref:
         raise _reject("HYPOTHESIS_NOT_FROZEN", "hypothesis does not match the sealed candidate")
     if protocol.hypothesis_ref != candidate.hypothesis_ref:
         raise _reject("HYPOTHESIS_NOT_FROZEN", "protocol hypothesis differs from the candidate")
@@ -620,6 +667,8 @@ def evaluate_candidate_oos(
         raise _reject("ENGINE_NOT_APPROVED", engine_ref)
     if not isinstance(artifact, StrategyArtifactV2):
         raise _reject("ARTIFACT_CHANGED", "V2 artifact required")
+    if started < _timestamp(artifact.created_at, "ARTIFACT_CHANGED"):
+        raise _reject("OOS_BEFORE_ARTIFACT", "OOS attempt starts before artifact creation")
     if (
         artifact.strategy_id != candidate.strategy_id
         or artifact.version != candidate.artifact_version
@@ -631,6 +680,7 @@ def evaluate_candidate_oos(
     compiled = _verify_stored_artifact(registry, artifact)
 
     result = replay_strategy(compiled, bars, replay_config, costs=costs)
+    bars_digest = _object_digest(_validate_bars(bars, replay_config.price_field))
     evidence_document = {
         "candidate_id": candidate.candidate_id,
         "protocol_id": candidate.protocol_id,
@@ -651,6 +701,9 @@ def evaluate_candidate_oos(
         "attempt_id": attempt_id,
         "started_at": started.isoformat(timespec="microseconds"),
         "finished_at": finished.isoformat(timespec="microseconds"),
+        "replay_config": replay_config.document,
+        "replay_config_digest": replay_config.digest,
+        "bars_digest": bars_digest,
         "ledger_digest": result.ledger_digest,
         "summary": result.summary,
     }
