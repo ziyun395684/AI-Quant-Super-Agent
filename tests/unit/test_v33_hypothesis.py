@@ -20,6 +20,7 @@ from poc.research.hypothesis_contract import (
     LineageStage,
     LineageTampered,
     ResearchDecision,
+    ResourceLimits,
     RiskStatus,
     assess_availability,
     assess_policy_risk,
@@ -34,6 +35,7 @@ from poc.research.hypothesis_contract import (
     record_lineage,
     research_decision_from_raw,
     score_opportunity,
+    validate_hypothesis,
 )
 from poc.scheduler.agent_roster import AgentId
 
@@ -52,6 +54,11 @@ ALLOWED_REFS = (
     "memory:prior-1",
 )
 PARTICIPANTS = frozenset({AgentId.A00, AgentId.A01, AgentId.A02})
+RESOURCE_LIMITS = ResourceLimits(
+    max_cost_ceiling=5.0,
+    max_alternatives=3,
+    max_memory_refs=3,
+)
 
 
 @pytest.fixture()
@@ -183,7 +190,9 @@ def test_v33_t13_same_opportunity_supports_competing_forward_and_reversal_hypoth
 
 def test_v33_t13_decision_may_select_non_first_candidate_with_rejection_reason():
     decision = research_decision_from_raw(
-        _decision_raw(selected_ref="cand:B"), allowed_refs=ALLOWED_REFS
+        _decision_raw(selected_ref="cand:B"),
+        allowed_refs=ALLOWED_REFS,
+        resource_limits=RESOURCE_LIMITS,
     )
     assert decision.selected_ref == "cand:B"
     assert decision.alternatives == ("cand:A", "cand:B")
@@ -196,7 +205,9 @@ def test_v33_t13_decision_rejects_auto_first_winner_missing_reason_and_missing_s
     _rejects(
         "MISSING_REJECTION_REASON",
         lambda: research_decision_from_raw(
-            _decision_raw(selected_ref="cand:A", rejected_reasons={})
+            _decision_raw(selected_ref="cand:A", rejected_reasons={}),
+            allowed_refs=ALLOWED_REFS,
+            resource_limits=RESOURCE_LIMITS,
         ),
     )
     _rejects(
@@ -208,12 +219,18 @@ def test_v33_t13_decision_rejects_auto_first_winner_missing_reason_and_missing_s
                 rejected_reasons={
                     "cand:B": {"code": "LOWER_NOVELTY", "detail": "与已有题目重复"}
                 },
-            )
+            ),
+            allowed_refs=ALLOWED_REFS,
+            resource_limits=RESOURCE_LIMITS,
         ),
     )
     _rejects(
         "SELECTED_REF_REQUIRED",
-        lambda: research_decision_from_raw(_decision_raw(selected_ref=None)),
+        lambda: research_decision_from_raw(
+            _decision_raw(selected_ref=None),
+            allowed_refs=ALLOWED_REFS,
+            resource_limits=RESOURCE_LIMITS,
+        ),
     )
 
 
@@ -227,13 +244,17 @@ def test_v33_t13_decision_requires_explicit_selected_ref_and_allows_none_for_no_
             rejected_reasons={
                 "cand:C": {"code": "STALE_EVIDENCE", "detail": "证据已过期，等待新数据"}
             },
-        )
+        ),
+        allowed_refs=ALLOWED_REFS,
+        resource_limits=RESOURCE_LIMITS,
     )
     assert decision.selected_ref is None
     _rejects(
         "MISSING_REJECTION_REASON",
         lambda: research_decision_from_raw(
-            _decision_raw(action="NO_OP", selected_ref=None, alternatives=["cand:C"], rejected_reasons={})
+            _decision_raw(action="NO_OP", selected_ref=None, alternatives=["cand:C"], rejected_reasons={}),
+            allowed_refs=ALLOWED_REFS,
+            resource_limits=RESOURCE_LIMITS,
         ),
     )
 
@@ -246,7 +267,9 @@ def test_v33_t13_decision_rejects_high_return_as_only_reason():
                 rejected_reasons={
                     "cand:A": {"code": "HIGHER_RETURN", "detail": "首位预期收益更高"}
                 }
-            )
+            ),
+            allowed_refs=ALLOWED_REFS,
+            resource_limits=RESOURCE_LIMITS,
         ),
     )
     for code in (
@@ -262,7 +285,9 @@ def test_v33_t13_decision_rejects_high_return_as_only_reason():
         decision = research_decision_from_raw(
             _decision_raw(
                 rejected_reasons={"cand:A": {"code": code, "detail": "结构性理由"}}
-            )
+            ),
+            allowed_refs=ALLOWED_REFS,
+            resource_limits=RESOURCE_LIMITS,
         )
         assert decision.rejected_reasons["cand:A"].code == code
 
@@ -276,32 +301,50 @@ def test_v33_t13_decision_rejects_fake_references_and_illegal_cost():
                     "cand:A": {"code": "HIGHER_COST", "detail": "成本更高"},
                     "cand:X": {"code": "NO_EVIDENCE", "detail": "不存在"},
                 }
-            )
+            ),
+            allowed_refs=ALLOWED_REFS,
+            resource_limits=RESOURCE_LIMITS,
         ),
     )
     _rejects(
         "UNKNOWN_SELECTION_REF",
-        lambda: research_decision_from_raw(_decision_raw(selected_ref="cand:X")),
-    )
-    _rejects(
-        "REFERENCE_NOT_ALLOWED",
         lambda: research_decision_from_raw(
-            _decision_raw(memory_refs=["memory:not-authorized"]), allowed_refs=ALLOWED_REFS
+            _decision_raw(selected_ref="cand:X"),
+            allowed_refs=ALLOWED_REFS,
+            resource_limits=RESOURCE_LIMITS,
         ),
     )
     _rejects(
         "REFERENCE_NOT_ALLOWED",
         lambda: research_decision_from_raw(
-            _decision_raw(), allowed_refs={"cand:A", "pool:stock-1"}
+            _decision_raw(memory_refs=["memory:not-authorized"]),
+            allowed_refs=ALLOWED_REFS,
+            resource_limits=RESOURCE_LIMITS,
+        ),
+    )
+    _rejects(
+        "REFERENCE_NOT_ALLOWED",
+        lambda: research_decision_from_raw(
+            _decision_raw(),
+            allowed_refs={"cand:A", "pool:stock-1"},
+            resource_limits=RESOURCE_LIMITS,
         ),
     )
     _rejects(
         "INVALID_NUMBER",
-        lambda: research_decision_from_raw(_decision_raw(cost_ceiling=-1)),
+        lambda: research_decision_from_raw(
+            _decision_raw(cost_ceiling=-1),
+            allowed_refs=ALLOWED_REFS,
+            resource_limits=RESOURCE_LIMITS,
+        ),
     )
     _rejects(
         "INVALID_ACTION",
-        lambda: research_decision_from_raw(_decision_raw(action="RUN_NOW")),
+        lambda: research_decision_from_raw(
+            _decision_raw(action="RUN_NOW"),
+            allowed_refs=ALLOWED_REFS,
+            resource_limits=RESOURCE_LIMITS,
+        ),
     )
     assert ResearchDecision(
         decision_id="DEC-1",
@@ -313,7 +356,112 @@ def test_v33_t13_decision_rejects_fake_references_and_illegal_cost():
         expected_information=0.0,
         cost_ceiling=0.0,
         change_from_parent=None,
+        resource_limits=RESOURCE_LIMITS,
     ).selected_ref is None
+
+
+def test_v33_t13_decision_rejects_host_resource_limit_breaches():
+    _rejects(
+        "RESOURCE_LIMIT_EXCEEDED",
+        lambda: research_decision_from_raw(
+            _decision_raw(cost_ceiling=2.0),
+            allowed_refs=ALLOWED_REFS,
+            resource_limits=ResourceLimits(
+                max_cost_ceiling=1.5,
+                max_alternatives=3,
+                max_memory_refs=3,
+            ),
+        ),
+    )
+    _rejects(
+        "RESOURCE_LIMIT_EXCEEDED",
+        lambda: research_decision_from_raw(
+            _decision_raw(),
+            allowed_refs=ALLOWED_REFS,
+            resource_limits=ResourceLimits(
+                max_cost_ceiling=5.0,
+                max_alternatives=1,
+                max_memory_refs=3,
+            ),
+        ),
+    )
+    _rejects(
+        "RESOURCE_LIMIT_EXCEEDED",
+        lambda: research_decision_from_raw(
+            _decision_raw(),
+            allowed_refs=ALLOWED_REFS,
+            resource_limits=ResourceLimits(
+                max_cost_ceiling=5.0,
+                max_alternatives=3,
+                max_memory_refs=0,
+            ),
+        ),
+    )
+    _rejects(
+        "RESOURCE_LIMIT_EXCEEDED",
+        lambda: ResearchDecision(
+            decision_id="DEC-1",
+            action="STOP",
+            selected_ref=None,
+            alternatives=(),
+            rejected_reasons={},
+            memory_refs=(),
+            expected_information=0.0,
+            cost_ceiling=6.0,
+            change_from_parent=None,
+            resource_limits=RESOURCE_LIMITS,
+        ),
+    )
+    _rejects(
+        "INVALID_NUMBER",
+        lambda: research_decision_from_raw(
+            _decision_raw(expected_information=10**400),
+            allowed_refs=ALLOWED_REFS,
+            resource_limits=RESOURCE_LIMITS,
+        ),
+    )
+    _rejects(
+        "INVALID_NUMBER",
+        lambda: research_decision_from_raw(
+            _decision_raw(cost_ceiling=10**400),
+            allowed_refs=ALLOWED_REFS,
+            resource_limits=RESOURCE_LIMITS,
+        ),
+    )
+    _rejects(
+        "INVALID_RESOURCE_LIMIT",
+        lambda: ResourceLimits(
+            max_cost_ceiling=5.0,
+            max_alternatives=-1,
+            max_memory_refs=3,
+        ),
+    )
+
+
+def test_v33_t13_required_allowed_refs_rejects_omission_and_fake_references():
+    hypothesis = hypothesis_from_raw(_hypothesis_raw(), allowed_refs=ALLOWED_REFS)
+    assert validate_hypothesis(hypothesis, allowed_refs=ALLOWED_REFS) is hypothesis
+    with pytest.raises(TypeError):
+        hypothesis_from_raw(_hypothesis_raw())  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        validate_hypothesis(hypothesis)  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        research_decision_from_raw(_decision_raw())  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        research_decision_from_raw(
+            _decision_raw(), allowed_refs=ALLOWED_REFS
+        )  # type: ignore[call-arg]
+    _rejects(
+        "REFERENCE_NOT_ALLOWED",
+        lambda: validate_hypothesis(hypothesis, allowed_refs=("feat:ret5",)),
+    )
+    _rejects(
+        "REFERENCE_NOT_ALLOWED",
+        lambda: hypothesis_from_raw(
+            _hypothesis_raw(permitted_features=["feat:not-authorized"]),
+            allowed_refs=ALLOWED_REFS,
+        ),
+    )
 
 
 # -- opportunities and A03 -----------------------------------------------------
@@ -459,43 +607,78 @@ def test_v33_t13_a07_policy_risk_rejects_live_real_transport_and_restricted_blin
 
 
 def test_v33_t13_hypothesis_rejects_missing_falsifier_benchmark_control_and_bad_shape():
-    _rejects("INVALID_FIELD", lambda: hypothesis_from_raw(_hypothesis_raw(falsifier="")))
+    _rejects(
+        "INVALID_FIELD",
+        lambda: hypothesis_from_raw(
+            _hypothesis_raw(falsifier=""), allowed_refs=ALLOWED_REFS
+        ),
+    )
     missing = _hypothesis_raw()
     del missing["falsifier"]
-    _rejects("UNKNOWN_OR_MISSING_FIELD", lambda: hypothesis_from_raw(missing))
-    _rejects("BENCHMARK_REQUIRED", lambda: hypothesis_from_raw(_hypothesis_raw(benchmark="NONE")))
     _rejects(
-        "NEGATIVE_CONTROL_REQUIRED",
-        lambda: hypothesis_from_raw(_hypothesis_raw(negative_control="none")),
+        "UNKNOWN_OR_MISSING_FIELD",
+        lambda: hypothesis_from_raw(missing, allowed_refs=ALLOWED_REFS),
+    )
+    _rejects(
+        "BENCHMARK_REQUIRED",
+        lambda: hypothesis_from_raw(
+            _hypothesis_raw(benchmark="NONE"), allowed_refs=ALLOWED_REFS
+        ),
     )
     _rejects(
         "NEGATIVE_CONTROL_REQUIRED",
-        lambda: hypothesis_from_raw(_hypothesis_raw(negative_control="无对照")),
+        lambda: hypothesis_from_raw(
+            _hypothesis_raw(negative_control="none"), allowed_refs=ALLOWED_REFS
+        ),
+    )
+    _rejects(
+        "NEGATIVE_CONTROL_REQUIRED",
+        lambda: hypothesis_from_raw(
+            _hypothesis_raw(negative_control="无对照"), allowed_refs=ALLOWED_REFS
+        ),
     )
     _rejects(
         "COMPETING_EXPLANATION_REQUIRED",
         lambda: hypothesis_from_raw(
-            _hypothesis_raw(alternative="放量突破前高后趋势延续")
+            _hypothesis_raw(alternative="放量突破前高后趋势延续"),
+            allowed_refs=ALLOWED_REFS,
         ),
     )
     _rejects(
         "INVALID_DIRECTION",
-        lambda: hypothesis_from_raw(_hypothesis_raw(direction="FLAT")),
+        lambda: hypothesis_from_raw(
+            _hypothesis_raw(direction="FLAT"), allowed_refs=ALLOWED_REFS
+        ),
     )
-    _rejects("INVALID_HOLDING", lambda: hypothesis_from_raw(_hypothesis_raw(holding=0)))
-    _rejects("INVALID_HOLDING", lambda: hypothesis_from_raw(_hypothesis_raw(holding=True)))
+    _rejects(
+        "INVALID_HOLDING",
+        lambda: hypothesis_from_raw(
+            _hypothesis_raw(holding=0), allowed_refs=ALLOWED_REFS
+        ),
+    )
+    _rejects(
+        "INVALID_HOLDING",
+        lambda: hypothesis_from_raw(
+            _hypothesis_raw(holding=True), allowed_refs=ALLOWED_REFS
+        ),
+    )
     _rejects(
         "EMPTY_REFS",
-        lambda: hypothesis_from_raw(_hypothesis_raw(permitted_features=[])),
+        lambda: hypothesis_from_raw(
+            _hypothesis_raw(permitted_features=[]), allowed_refs=ALLOWED_REFS
+        ),
     )
     _rejects(
         "UNKNOWN_OR_MISSING_FIELD",
-        lambda: hypothesis_from_raw({**_hypothesis_raw(), "unknown": 1}),
+        lambda: hypothesis_from_raw(
+            {**_hypothesis_raw(), "unknown": 1}, allowed_refs=ALLOWED_REFS
+        ),
     )
     _rejects(
         "INVALID_PAYLOAD",
         lambda: hypothesis_from_raw(
-            _hypothesis_raw(parameter_space={"lookback": [float("nan")]})
+            _hypothesis_raw(parameter_space={"lookback": [float("nan")]}),
+            allowed_refs=ALLOWED_REFS,
         ),
     )
     _rejects(
@@ -506,22 +689,43 @@ def test_v33_t13_hypothesis_rejects_missing_falsifier_benchmark_control_and_bad_
     )
 
 
+@pytest.mark.parametrize(
+    "placeholder",
+    ["NONE", " none ", "N/A", "na", "NULL", "无", "无证伪", "TBD", "无 证伪"],
+)
+def test_v33_t13_hypothesis_rejects_placeholder_falsifiers(placeholder):
+    _rejects(
+        "FALSIFIER_REQUIRED",
+        lambda: hypothesis_from_raw(
+            _hypothesis_raw(falsifier=placeholder), allowed_refs=ALLOWED_REFS
+        ),
+    )
+    _rejects(
+        "FALSIFIER_REQUIRED",
+        lambda: Hypothesis(**_hypothesis_raw(falsifier=placeholder)),
+    )
+
+
 def test_v33_t13_title_only_derivation_is_rejected_and_title_is_not_in_key():
     parent_raw = _hypothesis_raw(title="放量突破延续")
-    parent = hypothesis_from_raw(parent_raw)
+    parent = hypothesis_from_raw(parent_raw, allowed_refs=ALLOWED_REFS)
     child_raw = _hypothesis_raw(title="量能确认的放量突破延续")
-    child_without_parent = hypothesis_from_raw(child_raw)
+    child_without_parent = hypothesis_from_raw(child_raw, allowed_refs=ALLOWED_REFS)
     assert hypothesis_key(parent) == hypothesis_key(child_without_parent)
     assert not material_change(parent, child_without_parent)
     _rejects(
         "TITLE_ONLY_DERIVATION",
-        lambda: hypothesis_from_raw(child_raw, parent=parent),
+        lambda: hypothesis_from_raw(
+            child_raw, parent=parent, allowed_refs=ALLOWED_REFS
+        ),
     )
     changed_raw = _hypothesis_raw(
         title="量能确认的放量突破延续",
         falsifier="若未来 10 个交易日扣费后相对基准超额收益不大于 0，则假设不成立",
     )
-    changed = hypothesis_from_raw(changed_raw, parent=parent)
+    changed = hypothesis_from_raw(
+        changed_raw, parent=parent, allowed_refs=ALLOWED_REFS
+    )
     assert material_change(parent, changed)
     assert hypothesis_key(changed) != hypothesis_key(parent)
     assert isinstance(parent, Hypothesis)
@@ -715,42 +919,102 @@ def _digest(payload) -> str:
     return sha256(canonical).hexdigest()
 
 
-def test_v33_t13_lineage_roundtrip_rejects_tampering_and_duplicate_stage(work_tmp):
+_LINEAGE_PAYLOADS = (
+    (
+        LineageStage.TOPIC_SELECTION,
+        {
+            "decision_id": "DEC-1",
+            "opportunity_id": "OPP-1",
+            "selected_ref": "cand:B",
+        },
+    ),
+    (
+        LineageStage.HYPOTHESIS,
+        {"hypothesis_id": "HYP-1", "hypothesis_key": "a" * 64},
+    ),
+    (
+        LineageStage.PROTOCOL,
+        {
+            "protocol_id": "PROTO-1",
+            "hypothesis_id": "HYP-1",
+            "trial_cap": 3,
+            "cost_ref": "cost:v1",
+        },
+    ),
+    (
+        LineageStage.STRATEGY_PARAMS,
+        {
+            "strategy_id": "STRAT-1",
+            "protocol_id": "PROTO-1",
+            "parameter_space": {"lookback": 20},
+        },
+    ),
+    (
+        LineageStage.RESULT,
+        {
+            "attempt_id": "ATT-1",
+            "strategy_id": "STRAT-1",
+            "terminal_reason": "COMPLETED",
+            "ledger_ref": "L1",
+        },
+    ),
+)
+
+
+def _record_all_lineage(database, *, hypothesis_id: str = "HYP-1"):
+    records = []
+    for stage, payload in _LINEAGE_PAYLOADS:
+        digest = _digest(payload)
+        if stage is LineageStage.RESULT:
+            digest = "sha256:" + digest
+        records.append(
+            record_lineage(
+                database,
+                hypothesis_id=hypothesis_id,
+                decision_id="DEC-1",
+                opportunity_id="OPP-1",
+                stage=stage,
+                payload_digest=digest,
+                payload=payload,
+            )
+        )
+    return records
+
+
+def test_v33_t13_lineage_five_stage_roundtrip_rejects_tampering_and_duplicate(work_tmp):
     database = work_tmp / "lineage.sqlite3"
     assert load_lineage(database, "HYP-1") == ()
 
-    protocol_payload = {"protocol_id": "PROTO-1", "trial_cap": 3, "cost_ref": "cost:v1"}
-    recorded = record_lineage(
-        database,
-        hypothesis_id="HYP-1",
-        decision_id="DEC-1",
-        opportunity_id="OPP-1",
-        stage=LineageStage.TOPIC_SELECTION,
-        payload_digest=_digest(protocol_payload),
-        payload=protocol_payload,
-    )
-    result_payload = {"attempt_id": "ATT-1", "terminal_reason": "COMPLETED", "ledger_ref": "L1"}
-    record_lineage(
-        database,
-        hypothesis_id="HYP-1",
-        decision_id="DEC-1",
-        opportunity_id="OPP-1",
-        stage="RESULT",
-        payload_digest="sha256:" + _digest(result_payload),
-        payload=result_payload,
-    )
+    recorded = _record_all_lineage(database)
     loaded = load_lineage(database, "HYP-1")
-    assert len(loaded) == 2
-    assert loaded[0].hypothesis_id == "HYP-1"
-    assert loaded[0].decision_id == "DEC-1"
-    assert loaded[0].opportunity_id == "OPP-1"
-    assert loaded[0].stage == "TOPIC_SELECTION"
-    assert loaded[0].payload == protocol_payload
-    assert loaded[0].payload_digest == recorded.payload_digest == _digest(protocol_payload)
-    assert loaded[0].created_at.tzinfo is not None
-    assert loaded[1].stage == "RESULT" and loaded[1].payload == result_payload
-    assert loaded[1].created_at >= loaded[0].created_at
+    assert len(loaded) == 5
+    assert [record.stage for record in loaded] == [
+        stage.value for stage, _ in _LINEAGE_PAYLOADS
+    ]
+    assert [record.payload for record in loaded] == [
+        payload for _, payload in _LINEAGE_PAYLOADS
+    ]
+    assert [record.payload_digest for record in loaded] == [
+        record.payload_digest for record in recorded
+    ]
+    assert all(
+        record.hypothesis_id == "HYP-1"
+        and record.decision_id == "DEC-1"
+        and record.opportunity_id == "OPP-1"
+        for record in loaded
+    )
+    assert all(record.created_at.tzinfo is not None for record in loaded)
+    assert [record.created_at for record in loaded] == sorted(
+        record.created_at for record in loaded
+    )
+    assert loaded[0].payload["decision_id"] == "DEC-1"
+    assert loaded[0].payload["opportunity_id"] == "OPP-1"
+    assert loaded[2].payload["hypothesis_id"] == "HYP-1"
+    assert loaded[2].payload["protocol_id"] == loaded[3].payload["protocol_id"] == "PROTO-1"
+    assert loaded[3].payload["strategy_id"] == loaded[4].payload["strategy_id"] == "STRAT-1"
+    assert loaded[4].payload["ledger_ref"] == "L1"
 
+    duplicate_payload = _LINEAGE_PAYLOADS[0][1]
     with pytest.raises(LineageConflict):
         record_lineage(
             database,
@@ -758,9 +1022,10 @@ def test_v33_t13_lineage_roundtrip_rejects_tampering_and_duplicate_stage(work_tm
             decision_id="DEC-2",
             opportunity_id="OPP-1",
             stage=LineageStage.TOPIC_SELECTION,
-            payload_digest=_digest(protocol_payload),
-            payload=protocol_payload,
+            payload_digest=_digest(duplicate_payload),
+            payload=duplicate_payload,
         )
+    protocol_payload = _LINEAGE_PAYLOADS[2][1]
     _rejects(
         "DIGEST_MISMATCH",
         lambda: record_lineage(
@@ -788,23 +1053,178 @@ def test_v33_t13_lineage_roundtrip_rejects_tampering_and_duplicate_stage(work_tm
 
     with sqlite3.connect(database) as conn:
         conn.execute(
-            "UPDATE m04_hypothesis_lineage SET payload=? WHERE stage='TOPIC_SELECTION'",
+            "UPDATE m04_hypothesis_lineage SET payload=? WHERE stage='PROTOCOL'",
             ('{"trial_cap":99}',),
         )
     with pytest.raises(LineageTampered):
         load_lineage(database, "HYP-1")
 
     digest_db = work_tmp / "lineage-digest.sqlite3"
+    _record_all_lineage(digest_db, hypothesis_id="HYP-2")
+    with sqlite3.connect(digest_db) as conn:
+        conn.execute(
+            "UPDATE m04_hypothesis_lineage SET payload_digest=? WHERE stage='STRATEGY_PARAMS'",
+            ("0" * 64,),
+        )
+    with pytest.raises(LineageTampered):
+        load_lineage(digest_db, "HYP-2")
+
+    reorder_db = work_tmp / "lineage-reorder.sqlite3"
+    _record_all_lineage(reorder_db, hypothesis_id="HYP-3")
+    with sqlite3.connect(reorder_db) as conn:
+        conn.execute("DELETE FROM m04_hypothesis_lineage WHERE stage='PROTOCOL'")
+    with pytest.raises(LineageTampered):
+        load_lineage(reorder_db, "HYP-3")
+
+
+def test_v33_t13_lineage_rejects_missing_ids_bad_stage_order_and_missing_payload(work_tmp):
+    order_db = work_tmp / "lineage-order.sqlite3"
+    topic_payload = _LINEAGE_PAYLOADS[0][1]
+    hypothesis_payload = _LINEAGE_PAYLOADS[1][1]
+    protocol_payload = _LINEAGE_PAYLOADS[2][1]
+    strategy_payload = _LINEAGE_PAYLOADS[3][1]
+    result_payload = _LINEAGE_PAYLOADS[4][1]
+
+    _rejects(
+        "STAGE_ORDER_INVALID",
+        lambda: record_lineage(
+            order_db,
+            hypothesis_id="HYP-1",
+            decision_id="DEC-1",
+            opportunity_id="OPP-1",
+            stage=LineageStage.HYPOTHESIS,
+            payload_digest=_digest(hypothesis_payload),
+            payload=hypothesis_payload,
+        ),
+    )
     record_lineage(
-        digest_db,
-        hypothesis_id="HYP-2",
+        order_db,
+        hypothesis_id="HYP-1",
+        decision_id="DEC-1",
+        opportunity_id="OPP-1",
+        stage=LineageStage.TOPIC_SELECTION,
+        payload_digest=_digest(topic_payload),
+        payload=topic_payload,
+    )
+    _rejects(
+        "STAGE_ORDER_INVALID",
+        lambda: record_lineage(
+            order_db,
+            hypothesis_id="HYP-1",
+            decision_id="DEC-1",
+            opportunity_id="OPP-1",
+            stage=LineageStage.PROTOCOL,
+            payload_digest=_digest(protocol_payload),
+            payload=protocol_payload,
+        ),
+    )
+    record_lineage(
+        order_db,
+        hypothesis_id="HYP-1",
         decision_id="DEC-1",
         opportunity_id="OPP-1",
         stage=LineageStage.HYPOTHESIS,
+        payload_digest=_digest(hypothesis_payload),
+        payload=hypothesis_payload,
+    )
+    with pytest.raises(LineageConflict):
+        record_lineage(
+            order_db,
+            hypothesis_id="HYP-1",
+            decision_id="DEC-1",
+            opportunity_id="OPP-1",
+            stage=LineageStage.HYPOTHESIS,
+            payload_digest=_digest(hypothesis_payload),
+            payload=hypothesis_payload,
+        )
+    _rejects(
+        "STAGE_ORDER_INVALID",
+        lambda: record_lineage(
+            order_db,
+            hypothesis_id="HYP-1",
+            decision_id="DEC-1",
+            opportunity_id="OPP-1",
+            stage=LineageStage.STRATEGY_PARAMS,
+            payload_digest=_digest(strategy_payload),
+            payload=strategy_payload,
+        ),
+    )
+    record_lineage(
+        order_db,
+        hypothesis_id="HYP-1",
+        decision_id="DEC-1",
+        opportunity_id="OPP-1",
+        stage=LineageStage.PROTOCOL,
         payload_digest=_digest(protocol_payload),
         payload=protocol_payload,
     )
-    with sqlite3.connect(digest_db) as conn:
-        conn.execute("UPDATE m04_hypothesis_lineage SET payload_digest=?", ("0" * 64,))
-    with pytest.raises(LineageTampered):
-        load_lineage(digest_db, "HYP-2")
+    _rejects(
+        "STAGE_ORDER_INVALID",
+        lambda: record_lineage(
+            order_db,
+            hypothesis_id="HYP-1",
+            decision_id="DEC-1",
+            opportunity_id="OPP-1",
+            stage=LineageStage.RESULT,
+            payload_digest=_digest(result_payload),
+            payload=result_payload,
+        ),
+    )
+    record_lineage(
+        order_db,
+        hypothesis_id="HYP-1",
+        decision_id="DEC-1",
+        opportunity_id="OPP-1",
+        stage=LineageStage.STRATEGY_PARAMS,
+        payload_digest=_digest(strategy_payload),
+        payload=strategy_payload,
+    )
+
+    missing_db = work_tmp / "lineage-missing.sqlite3"
+    valid = {
+        "hypothesis_id": "HYP-1",
+        "decision_id": "DEC-1",
+        "opportunity_id": "OPP-1",
+        "stage": LineageStage.TOPIC_SELECTION,
+        "payload_digest": _digest(topic_payload),
+        "payload": topic_payload,
+    }
+    for field in ("hypothesis_id", "decision_id", "opportunity_id"):
+        kwargs = {**valid, field: "   "}
+        _rejects(
+            "INVALID_FIELD",
+            lambda kwargs=kwargs: record_lineage(missing_db, **kwargs),
+        )
+    with pytest.raises(TypeError):
+        record_lineage(
+            missing_db,
+            hypothesis_id="HYP-1",
+            opportunity_id="OPP-1",
+            stage=LineageStage.TOPIC_SELECTION,
+            payload_digest=_digest(topic_payload),
+            payload=topic_payload,
+        )  # type: ignore[call-arg]
+
+    payload_db = work_tmp / "lineage-payload.sqlite3"
+    for missing_payload in (None, {}, "not-an-object"):
+        _rejects(
+            "INVALID_PAYLOAD",
+            lambda missing_payload=missing_payload: record_lineage(
+                payload_db,
+                hypothesis_id="HYP-1",
+                decision_id="DEC-1",
+                opportunity_id="OPP-1",
+                stage=LineageStage.TOPIC_SELECTION,
+                payload_digest=_digest(missing_payload),
+                payload=missing_payload,
+            ),
+        )
+    with pytest.raises(TypeError):
+        record_lineage(
+            payload_db,
+            hypothesis_id="HYP-1",
+            decision_id="DEC-1",
+            opportunity_id="OPP-1",
+            stage=LineageStage.TOPIC_SELECTION,
+            payload_digest=_digest(topic_payload),
+        )  # type: ignore[call-arg]

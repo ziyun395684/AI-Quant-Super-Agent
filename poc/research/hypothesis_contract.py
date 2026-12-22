@@ -136,7 +136,11 @@ def _number(value: object, label: str, *, allow_none: bool = False) -> float | N
         _fail("INVALID_NUMBER", f"{label} is required")
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         _fail("INVALID_NUMBER", f"{label} must be a finite non-negative number")
-    number = float(value)
+    try:
+        number = float(value)
+    except (OverflowError, ValueError, TypeError):
+        _fail("INVALID_NUMBER", f"{label} must be a finite non-negative number")
+        raise AssertionError("unreachable")
     if not math.isfinite(number) or number < 0:
         _fail("INVALID_NUMBER", f"{label} must be a finite non-negative number")
     return number
@@ -329,6 +333,24 @@ _SELECTING_ACTIONS = frozenset({"NEW_TOPIC", "REVISE", "REPLICATE", "CHANGE_METH
 
 
 @dataclass(frozen=True)
+class ResourceLimits:
+    """Host-supplied resource ceiling for a research decision; never read from model raw."""
+
+    max_cost_ceiling: float
+    max_alternatives: int
+    max_memory_refs: int
+
+    def __post_init__(self) -> None:
+        cost = _number(self.max_cost_ceiling, "max_cost_ceiling")
+        assert cost is not None
+        object.__setattr__(self, "max_cost_ceiling", cost)
+        for name in ("max_alternatives", "max_memory_refs"):
+            value = getattr(self, name)
+            if type(value) is not int or value < 0:
+                _fail("INVALID_RESOURCE_LIMIT", f"{name} must be a non-negative integer")
+
+
+@dataclass(frozen=True)
 class RejectionReason:
     code: str
     detail: str
@@ -362,6 +384,7 @@ class ResearchDecision:
     expected_information: float
     cost_ceiling: float
     change_from_parent: str | None
+    resource_limits: ResourceLimits
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -398,9 +421,8 @@ class ResearchDecision:
                 "every non-selected alternative needs an explicit rejection reason",
             )
         object.__setattr__(self, "rejected_reasons", MappingProxyType(rejected))
-        object.__setattr__(
-            self, "memory_refs", _refs(self.memory_refs, "memory_refs", allow_empty=True)
-        )
+        memory_refs = _refs(self.memory_refs, "memory_refs", allow_empty=True)
+        object.__setattr__(self, "memory_refs", memory_refs)
         information = _number(self.expected_information, "expected_information")
         ceiling = _number(self.cost_ceiling, "cost_ceiling")
         assert information is not None and ceiling is not None
@@ -412,10 +434,19 @@ class ResearchDecision:
                 "change_from_parent",
                 _text(self.change_from_parent, "change_from_parent", maximum=500),
             )
+        if not isinstance(self.resource_limits, ResourceLimits):
+            _fail("INVALID_RESOURCE_LIMITS", "resource_limits must be host ResourceLimits")
+        limits = self.resource_limits
+        if (
+            ceiling > limits.max_cost_ceiling
+            or len(alternatives) > limits.max_alternatives
+            or len(memory_refs) > limits.max_memory_refs
+        ):
+            _fail("RESOURCE_LIMIT_EXCEEDED", "research decision exceeds host resource limits")
 
 
 def research_decision_from_raw(
-    raw: object, *, allowed_refs: object | None = None
+    raw: object, *, allowed_refs: object, resource_limits: ResourceLimits
 ) -> ResearchDecision:
     body = _load_mapping(raw, "research decision")
     _exact_fields(
@@ -448,15 +479,15 @@ def research_decision_from_raw(
         expected_information=_number(body["expected_information"], "expected_information"),
         cost_ceiling=_number(body["cost_ceiling"], "cost_ceiling"),
         change_from_parent=body["change_from_parent"],
+        resource_limits=resource_limits,
     )
-    if allowed_refs is not None:
-        allowed = _allowed_refs(allowed_refs)
-        referenced = set(decision.alternatives) | set(decision.rejected_reasons)
-        referenced.update(decision.memory_refs)
-        if decision.selected_ref is not None:
-            referenced.add(decision.selected_ref)
-        if not referenced <= allowed:
-            _fail("REFERENCE_NOT_ALLOWED", "decision references are not in allowed_refs")
+    allowed = _allowed_refs(allowed_refs)
+    referenced = set(decision.alternatives) | set(decision.rejected_reasons)
+    referenced.update(decision.memory_refs)
+    if decision.selected_ref is not None:
+        referenced.add(decision.selected_ref)
+    if not referenced <= allowed:
+        _fail("REFERENCE_NOT_ALLOWED", "decision references are not in allowed_refs")
     return decision
 
 
@@ -479,10 +510,15 @@ _HYPOTHESIS_CORE = (
 )
 _NO_CONTROL = frozenset({"none", "n/a", "na", "null", "无", "无对照", "without control", "no control"})
 _NO_BENCHMARK = frozenset({"none", "n/a", "na", "null", "无"})
+_NO_FALSIFIER = frozenset({"none", "n/a", "na", "null", "无", "无证伪", "tbd"})
 
 
 def _normalised_text(value: str) -> str:
     return " ".join(value.split()).casefold()
+
+
+def _squashed_text(value: str) -> str:
+    return "".join(value.split()).casefold()
 
 
 @dataclass(frozen=True)
@@ -512,6 +548,8 @@ class Hypothesis:
             "negative_control",
         ):
             object.__setattr__(self, name, _text(getattr(self, name), name))
+        if _squashed_text(self.falsifier) in _NO_FALSIFIER:
+            _fail("FALSIFIER_REQUIRED", "a data-observable falsifier is required")
         benchmark = _text(self.benchmark, "benchmark", maximum=256)
         if _normalised_text(benchmark) in _NO_BENCHMARK:
             _fail("BENCHMARK_REQUIRED", "a real benchmark is required")
@@ -561,8 +599,8 @@ def hypothesis_key(hypothesis: Hypothesis) -> str:
 def validate_hypothesis(
     hypothesis: object,
     *,
+    allowed_refs: object,
     parent: object | None = None,
-    allowed_refs: object | None = None,
 ) -> Hypothesis:
     if not isinstance(hypothesis, Hypothesis):
         _fail("INVALID_HYPOTHESIS", "hypothesis must be a Hypothesis")
@@ -571,15 +609,14 @@ def validate_hypothesis(
             _fail("INVALID_HYPOTHESIS", "parent must be a Hypothesis")
         if not material_change(parent, hypothesis):
             _fail("TITLE_ONLY_DERIVATION", "derived hypothesis changes only its title")
-    if allowed_refs is not None:
-        allowed = _allowed_refs(allowed_refs)
-        if not set(hypothesis.permitted_features) <= allowed:
-            _fail("REFERENCE_NOT_ALLOWED", "permitted_features are not in allowed_refs")
+    allowed = _allowed_refs(allowed_refs)
+    if not set(hypothesis.permitted_features) <= allowed:
+        _fail("REFERENCE_NOT_ALLOWED", "permitted_features are not in allowed_refs")
     return hypothesis
 
 
 def hypothesis_from_raw(
-    raw: object, *, parent: object | None = None, allowed_refs: object | None = None
+    raw: object, *, allowed_refs: object, parent: object | None = None
 ) -> Hypothesis:
     body = _load_mapping(raw, "hypothesis")
     required = set(_HYPOTHESIS_CORE)
@@ -601,7 +638,7 @@ def hypothesis_from_raw(
         negative_control=body["negative_control"],
         title=body.get("title"),
     )
-    return validate_hypothesis(hypothesis, parent=parent, allowed_refs=allowed_refs)
+    return validate_hypothesis(hypothesis, allowed_refs=allowed_refs, parent=parent)
 
 
 # -- A07 policy risk -----------------------------------------------------------
@@ -1006,6 +1043,16 @@ class LineageStage(StrEnum):
     ACTUAL_RESULT = "RESULT"
 
 
+_LINEAGE_ORDER = (
+    LineageStage.TOPIC_SELECTION,
+    LineageStage.HYPOTHESIS,
+    LineageStage.PROTOCOL,
+    LineageStage.STRATEGY_PARAMS,
+    LineageStage.RESULT,
+)
+_LINEAGE_STAGE_VALUES = tuple(stage.value for stage in _LINEAGE_ORDER)
+
+
 @dataclass(frozen=True)
 class LineageRecord:
     hypothesis_id: str
@@ -1061,20 +1108,49 @@ def record_lineage(
     decision = _text(decision_id, "decision_id", maximum=256)
     opportunity = _text(opportunity_id, "opportunity_id", maximum=256)
     stage_value = _lineage_stage(stage)
+    if not isinstance(payload, Mapping) or not payload:
+        raise LineageRejected(
+            "lineage payload must be a non-empty JSON object", code="INVALID_PAYLOAD"
+        )
     digest, body = _payload_digest(payload_digest, payload)
     stamp = datetime.now(UTC)
     created_at = stamp.isoformat(timespec="microseconds")
     path = Path(database)
-    with sqlite3.connect(path) as conn:
-        conn.execute(
+    connection = sqlite3.connect(path, isolation_level=None)
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        connection.execute(
             "CREATE TABLE IF NOT EXISTS m04_hypothesis_lineage ("
             "row_id INTEGER PRIMARY KEY AUTOINCREMENT, hypothesis_id TEXT NOT NULL,"
             " decision_id TEXT NOT NULL, opportunity_id TEXT NOT NULL, stage TEXT NOT NULL,"
             " payload_digest TEXT NOT NULL, payload TEXT NOT NULL, created_at TEXT NOT NULL,"
             " UNIQUE(hypothesis_id, stage))"
         )
+        existing_rows = connection.execute(
+            "SELECT stage FROM m04_hypothesis_lineage WHERE hypothesis_id=? ORDER BY row_id",
+            (hypothesis,),
+        ).fetchall()
+        existing = tuple(row[0] for row in existing_rows)
+        if stage_value.value in existing:
+            raise LineageConflict(
+                "stage is already recorded for this hypothesis", code="DUPLICATE_STAGE"
+            )
+        if existing != _LINEAGE_STAGE_VALUES[: len(existing)]:
+            raise LineageTampered(
+                "stored lineage stages are duplicated or out of order", code="TAMPERED"
+            )
+        next_index = len(existing)
+        if (
+            next_index >= len(_LINEAGE_STAGE_VALUES)
+            or stage_value.value != _LINEAGE_STAGE_VALUES[next_index]
+        ):
+            raise LineageRejected(
+                "lineage stages must follow the canonical order: "
+                + " -> ".join(_LINEAGE_STAGE_VALUES),
+                code="STAGE_ORDER_INVALID",
+            )
         try:
-            conn.execute(
+            connection.execute(
                 "INSERT INTO m04_hypothesis_lineage(hypothesis_id,decision_id,opportunity_id,"
                 "stage,payload_digest,payload,created_at) VALUES(?,?,?,?,?,?,?)",
                 (
@@ -1091,6 +1167,13 @@ def record_lineage(
             raise LineageConflict(
                 "stage is already recorded for this hypothesis", code="DUPLICATE_STAGE"
             ) from exc
+        connection.execute("COMMIT")
+    except BaseException:
+        if connection.in_transaction:
+            connection.execute("ROLLBACK")
+        raise
+    finally:
+        connection.close()
     return LineageRecord(
         hypothesis_id=hypothesis,
         decision_id=decision,
@@ -1124,17 +1207,26 @@ def load_lineage(
     records: list[LineageRecord] = []
     for row in rows:
         stored_hypothesis, decision, opportunity, stage, digest, body, created_at = row
+        for value, label in (
+            (stored_hypothesis, "hypothesis_id"),
+            (decision, "decision_id"),
+            (opportunity, "opportunity_id"),
+        ):
+            if not isinstance(value, str) or not value.strip():
+                raise LineageTampered(f"stored {label} is missing", code="TAMPERED")
         try:
             parsed = json.loads(body, parse_constant=_reject_constant)
         except (ValueError, TypeError, HypothesisContractRejected):
             raise LineageTampered("stored payload is not valid JSON", code="TAMPERED") from None
+        if not isinstance(parsed, dict) or not parsed:
+            raise LineageTampered("stored payload is missing", code="TAMPERED")
         expected = _canonical_json(parsed)
-        if _canonical_json(parsed).decode("ascii") != body:
+        if expected.decode("ascii") != body:
             raise LineageTampered("stored payload is not canonical", code="TAMPERED")
         computed = sha256(expected).hexdigest()
         if computed != digest:
             raise LineageTampered("stored payload digest mismatch", code="TAMPERED")
-        if not isinstance(stage, str) or stage not in {item.value for item in LineageStage}:
+        if not isinstance(stage, str) or stage not in _LINEAGE_STAGE_VALUES:
             raise LineageTampered("stored stage is invalid", code="TAMPERED")
         try:
             moment = datetime.fromisoformat(created_at)
@@ -1152,6 +1244,10 @@ def load_lineage(
                 payload=parsed,
                 created_at=moment,
             )
+        )
+    if tuple(record.stage for record in records) != _LINEAGE_STAGE_VALUES[: len(records)]:
+        raise LineageTampered(
+            "stored lineage stages are duplicated or out of order", code="TAMPERED"
         )
     return tuple(records)
 
@@ -1176,6 +1272,7 @@ __all__ = [
     "RankedOpportunity",
     "RejectionReason",
     "ResearchDecision",
+    "ResourceLimits",
     "RiskReview",
     "RiskStatus",
     "assess_availability",
