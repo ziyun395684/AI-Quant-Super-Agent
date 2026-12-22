@@ -7,6 +7,7 @@ import sqlite3
 import sys
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
+from fractions import Fraction
 from pathlib import Path
 
 from sqlalchemy import URL, create_engine, inspect
@@ -39,44 +40,46 @@ def _v2_mock(request, messages):
     refs = tuple(request.refs)
     context = dict(request.context)
     if role == "A01":
-        ref = next(
-            item
-            for item in refs
-            if len(item) == 64 and all(char in "0123456789abcdef" for char in item)
-        )
-        body = {
-            "opportunity_id": "OPP-000001",
-            "market": "STOCK",
-            "pool_ref": context["pool_ref"],
-            "candidate_refs": [ref],
-            "as_of": context["decision_time"],
-            "period": "1d",
-            "feature_refs": ["volume_lots"],
-            "observed_facts": [{"text": "Volume and close trend", "evidence_refs": [ref]}],
-            "regime": "SYNTH",
-            "quality_flags": [],
-        }
+        candidates = context["candidates"]
+        if len(candidates) == 1:
+            candidate, = candidates
+            ref = candidate["snapshot_refs"][-1]
+            body = {
+                "opportunity_id": "OPP-" + candidate["symbol"],
+                "market": "STOCK", "pool_ref": context["pool_ref"], "candidate_refs": [ref],
+                "as_of": context["decision_time"], "period": "1d",
+                "feature_refs": ["volume_lots"],
+                "observed_facts": [{"text": "Volume observed", "evidence_refs": [ref]}],
+                "regime": "SYNTH", "quality_flags": [],
+            }
+        else:
+            body = {"opportunities": [
+                {"topic_ref": item["topic_ref"], "feature": "volume_lots",
+                 "fact": "Volume observed", "evidence_ref": item["snapshot_refs"][-1]}
+                for item in candidates
+            ]}
     elif role == "A00":
-        required = list(context.get("required_actions") or [])
         parent = context.get("parent_ref")
+        required = context.get("required_actions")
+        offers = context["opportunities"]
+        topics = [item["topic_ref"] for item in offers]
+        # Prefer evidence of rising volume without a large price move.
+        preferred = max(
+            offers, key=lambda x: (Fraction(x["volume_change"]), -abs(Fraction(x["close_change"])),
+                                   x["topic_ref"]),
+        )
+        selected = context["parent_topic"] if required else preferred["topic_ref"]
+        act = "CHANGE_METHOD" if required else "NEW_TOPIC"
         body = {
-            "decision_id": "DEC-V33-R2" if parent else "DEC-V33-R1",
-            "action": "CHANGE_METHOD" if required else "NEW_TOPIC",
-            "selected_ref": "METHOD-VOLUME-FILTER" if required else "TOPIC-000001",
-            "alternatives": (
-                ["METHOD-VOLUME-FILTER", "TOPIC-000001"] if required else ["TOPIC-000001"]
-            ),
-            "rejected_reasons": (
-                {"TOPIC-000001": {"code": "LOWER_NOVELTY", "detail": "Keep the diagnosed path"}}
-                if required
-                else {}
-            ),
+            "decision_id": f"DEC-V33-R{request.round_no}", "action": act,
+            "selected_ref": selected, "alternatives": topics,
+            "rejected_reasons": {
+                topic: {"code": "LOWER_NOVELTY", "detail": "Keep parent" if required else "Lower volume/price rank"}
+                for topic in topics if topic != selected
+            },
             "memory_refs": [parent] if parent else [],
-            "expected_information": 0.5,
-            "cost_ceiling": 0.0,
-            "change_from_parent": (
-                "Rebuild with the single diagnosed method change" if required else None
-            ),
+            "expected_information": 0.5, "cost_ceiling": 0.0,
+            "change_from_parent": "Use full holding horizon" if required else None,
         }
     elif role == "A02":
         holding = (
@@ -99,14 +102,16 @@ def _v2_mock(request, messages):
             "negative_control": "Shuffled volume series.",
         }
     elif role == "A04":
+        hypothesis = context["hypothesis"]
+        exit_after = hypothesis["holding"] if context["action"] in ("CHANGE_METHOD", "REVISE") else 1
         body = {
             "schema": "StrategySpec.v2",
             "market": "STOCK",
             "period": "1d",
-            "entry": ["gt", ["field", "volume_lots"], ["int", 50]],
+            "entry": ["gt", ["field", "volume_lots"], ["int", hypothesis["parameter_space"]["min_volume_lots"]]],
             "exit": [
                 "or",
-                ["ge", ["held_sessions"], ["int", 1]],
+                ["ge", ["held_sessions"], ["int", exit_after]],
                 ["lt", ["field", "close"], ["int", 1]],
             ],
             "sizing": {"kind": "target_weight_bps", "value": 5000},
@@ -117,7 +122,7 @@ def _v2_mock(request, messages):
         body = {"ref": refs[0], "disposition": "KEEP", "reason": "Frozen candidate archived"}
     else:
         raise ValueError(f"unexpected V2 mock role {role}")
-    return Fixture(Outcome.RESPONSE, "v33-review", json.dumps(body), Usage(8, 8))
+    return Fixture(Outcome.RESPONSE, "v33-review", json.dumps(body, separators=(",", ":")), Usage(8, 8))
 
 
 def _workspace_prepare(workspace: Path, *, write: bool, initialize: bool) -> dict:

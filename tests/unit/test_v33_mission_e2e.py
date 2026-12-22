@@ -158,8 +158,11 @@ def _role_body(variant: str, role: str, refs, context: dict) -> dict:
                 "decision_id": "DEC-V33-R1",
                 "action": "NO_OP",
                 "selected_ref": None,
-                "alternatives": [],
-                "rejected_reasons": {},
+                "alternatives": [item["topic_ref"] for item in context["opportunities"]],
+                "rejected_reasons": {
+                    item["topic_ref"]: {"code": "LOWER_NOVELTY", "detail": "Not novel"}
+                    for item in context["opportunities"]
+                },
                 "memory_refs": [parent] if parent else [],
                 "expected_information": 0.0,
                 "cost_ceiling": 0.0,
@@ -191,9 +194,12 @@ def _role_body(variant: str, role: str, refs, context: dict) -> dict:
         entry = ["gt", ["field", "volume_lots"], ["int", threshold]]
         if variant == "invalid_strategy_round1" and not context.get("repair"):
             entry = ["nope", ["field", "volume_lots"], ["int", 50]]
+        # The original static answer remains a counterexample in test_v33_topic_revision.
+        revise = context.get("action") in ("REVISE", "CHANGE_METHOD")
+        exit_after = context["hypothesis"]["holding"] if revise else 1
         exit_rule = [
             "or",
-            ["ge", ["held_sessions"], ["int", 1]],
+            ["ge", ["held_sessions"], ["int", exit_after]],
             ["lt", ["field", "close"], ["int", 1]],
         ]
         if variant in ("hypothesis_holding", "scope_holding"):
