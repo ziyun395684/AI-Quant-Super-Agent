@@ -80,7 +80,9 @@ class OperatorSpec:
 def _render(spec: OperatorSpec) -> str:
     units = ()
     if spec.name not in _BUILTINS:
-        inputs = ", ".join(spec.input_units) if spec.input_units is not None else "same numeric unit"
+        inputs = (
+            ", ".join(spec.input_units) if spec.input_units is not None else "same numeric unit"
+        )
         output = "BOOL" if spec.result_type == "BOOL" else spec.result_unit or "SCALAR"
         units = (f"  input_units: {inputs}, result_unit: {output}",)
     return "\n".join(
