@@ -80,6 +80,11 @@ class _Info:
     unit: str | None
     warmup: int
 
+    @property
+    def computed_unit(self) -> str | None:
+        # Only the int node itself is a contextual comparison threshold.
+        return "SCALAR" if self.unit == "LITERAL" else self.unit
+
 
 @dataclass(frozen=True, slots=True)
 class CompiledStrategy:
@@ -88,6 +93,7 @@ class CompiledStrategy:
     compiler: str
     requires_bars: int
     instructions: tuple
+    extension_contracts: tuple[tuple[str, str], ...] = ()
 
     @property
     def warmup(self) -> int:
@@ -272,7 +278,7 @@ def _validate_node(
         value = _integer(node[1], code="INVALID_LITERAL")
         if abs(value) > MAX_INT:
             raise InvalidStrategySpec("NUMERIC_RANGE", f"integer literal exceeds +/-{MAX_INT}")
-        return ["int", value], _Info("NUMBER", "SCALAR", 0)
+        return ["int", value], _Info("NUMBER", "LITERAL", 0)
 
     if op == "held_sessions":
         return ["held_sessions"], _Info("NUMBER", "SESSIONS", 0)
@@ -285,11 +291,11 @@ def _validate_node(
             raise InvalidStrategySpec("TYPE_MISMATCH", f"{op} requires a NUMBER input")
         if op == "lag":
             k = _window_value(node[2], nonpositive_code="INVALID_LAG")
-            return ["lag", child, k], _Info("NUMBER", info.unit, info.warmup + k)
+            return ["lag", child, k], _Info("NUMBER", info.computed_unit, info.warmup + k)
         n = _window_value(node[2], nonpositive_code="INVALID_WINDOW")
         if op == "return_n":
-            return ["return_n", child, n], _Info("NUMBER", "SCALAR", info.warmup + n)
-        return [op, child, n], _Info("NUMBER", info.unit, info.warmup + n - 1)
+            return ["return_n", child, n], _Info("NUMBER", "RETURN", info.warmup + n)
+        return [op, child, n], _Info("NUMBER", info.computed_unit, info.warmup + n - 1)
 
     if op in ("sub", "div_safe", "gt", "ge", "lt", "le"):
         left, left_info = _validate_node(
@@ -301,29 +307,20 @@ def _validate_node(
         for side in (left_info, right_info):
             if side.result_type != "NUMBER":
                 raise InvalidStrategySpec("TYPE_MISMATCH", f"{op} requires NUMBER inputs")
+        a, b = left_info.computed_unit, right_info.computed_unit
+        warmup = max(left_info.warmup, right_info.warmup)
         if op == "sub":
-            if left_info.unit != right_info.unit:
-                raise InvalidStrategySpec(
-                    "UNIT_MISMATCH", f"sub requires the same unit, got {left_info.unit}/{right_info.unit}"
-                )
-            return ["sub", left, right], _Info(
-                "NUMBER", left_info.unit, max(left_info.warmup, right_info.warmup)
-            )
+            if a != b:
+                raise InvalidStrategySpec("UNIT_MISMATCH", f"sub requires equal units, got {a}/{b}")
+            return [op, left, right], _Info("NUMBER", a, warmup)
         if op == "div_safe":
-            return ["div_safe", left, right], _Info(
-                "NUMBER", "SCALAR", max(left_info.warmup, right_info.warmup)
-            )
-        if not (
-            left_info.unit == right_info.unit
-            or left_info.unit == "SCALAR"
-            or right_info.unit == "SCALAR"
-        ):
-            raise InvalidStrategySpec(
-                "UNIT_MISMATCH", f"{op} compares incompatible units {left_info.unit}/{right_info.unit}"
-            )
-        return [op, left, right], _Info(
-            "BOOL", None, max(left_info.warmup, right_info.warmup)
-        )
+            # Equal units cancel. A scalar denominator only scales its numerator.
+            # Keep other quotients distinct rather than silently discarding units.
+            unit = "SCALAR" if a == b else a if b == "SCALAR" else f"({a}/{b})"
+            return [op, left, right], _Info("NUMBER", unit, warmup)
+        if a != b and "LITERAL" not in (left_info.unit, right_info.unit):
+            raise InvalidStrategySpec("UNIT_MISMATCH", f"{op} compares incompatible units {a}/{b}")
+        return [op, left, right], _Info("BOOL", None, warmup)
 
     if op in ("and", "or"):
         children: list[list] = []
@@ -359,13 +356,14 @@ def _validate_node(
         return ["not", child], _Info("BOOL", None, info.warmup)
 
     # Whitelisted custom operator: element-wise over child expressions, with
-    # optional integer literal parameters.  Result unit is SCALAR for NUMBER.
+    # integer parameters. Neither extension calls nor their outputs are literals.
     if operator.kind == "window" or operator.kind == "stateful":
         raise InvalidStrategySpec(
             "UNSUPPORTED_OPERATOR", f"custom operator kind {operator.kind!r} is not executable"
         )
     args: list[object] = []
     child_warmups: list[int] = []
+    units: list[str] = []
     for arg in node[1:]:
         if isinstance(arg, list):
             child, info = _validate_node(
@@ -373,15 +371,22 @@ def _validate_node(
             )
             args.append(child)
             child_warmups.append(info.warmup)
+            units.append(info.computed_unit or "BOOL")
         else:
             value = _integer(arg, code="INVALID_LITERAL")
             if abs(value) > MAX_INT:
                 raise InvalidStrategySpec("NUMERIC_RANGE", f"integer literal exceeds +/-{MAX_INT}")
             args.append(value)
+            units.append("SCALAR")
+    if operator.input_units is not None:
+        if tuple(units) != operator.input_units:
+            raise InvalidStrategySpec("UNIT_MISMATCH", f"{op} expects {operator.input_units}, got {units}")
+    elif "BOOL" in units or len(set(units)) > 1:
+        raise InvalidStrategySpec("UNIT_MISMATCH", f"{op} requires one common numeric unit")
     warmup = max(child_warmups, default=0)
     if operator.result_type == "BOOL":
         return [op, *args], _Info("BOOL", None, warmup)
-    return [op, *args], _Info("NUMBER", "SCALAR", warmup)
+    return [op, *args], _Info("NUMBER", operator.result_unit or "SCALAR", warmup)
 
 
 def _validate_spec(
@@ -480,6 +485,14 @@ def _instruction_node(node: list) -> tuple:
     return (op, *(_instruction_node(arg) if isinstance(arg, list) else arg for arg in node[1:]))
 
 
+def _extension_names(node: tuple) -> set[str]:
+    names = set() if node[0] in _BUILTIN_OPERATORS else {node[0]}
+    for arg in node[1:]:
+        if isinstance(arg, tuple):
+            names.update(_extension_names(arg))
+    return names
+
+
 def compile_strategy_spec(
     raw: object, *, registry: OperatorRegistry = DEFAULT_REGISTRY
 ) -> CompiledStrategy:
@@ -489,12 +502,14 @@ def compile_strategy_spec(
         ("entry", _instruction_node(spec["entry"])),
         ("exit", _instruction_node(spec["exit"])),
     )
+    extensions = _extension_names(instructions[0][1]) | _extension_names(instructions[1][1])
     return CompiledStrategy(
         spec=spec,
         digest=sha256(_canonical_dumps(spec).encode("utf-8")).hexdigest(),
         compiler=COMPILER,
         requires_bars=warmup + 1,
         instructions=instructions,
+        extension_contracts=tuple((name, registry.describe(name)) for name in sorted(extensions)),
     )
 
 
@@ -537,6 +552,9 @@ def evaluate_strategy(
     """Evaluate at the last bar; any missing/unusable input yields available=False."""
     if isinstance(compiled_or_spec, CompiledStrategy):
         compiled = compiled_or_spec
+        for name, description in compiled.extension_contracts:
+            if name not in registry or registry.describe(name) != description:
+                raise InvalidStrategySpec("OPERATOR_CONTRACT_MISMATCH", name)
     else:
         compiled = compile_strategy_spec(compiled_or_spec, registry=registry)
     digest = compiled.digest

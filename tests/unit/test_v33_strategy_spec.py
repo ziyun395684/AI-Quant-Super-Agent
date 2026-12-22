@@ -734,3 +734,177 @@ def test_v33_t14_self_test_vectors_are_fixed_and_sealed() -> None:
     assert rehash == hashlib.sha256(
         json.dumps(second, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
+
+
+
+# F05: only a bare int has the destination unit of a comparison threshold.
+_PRICE = ["field", "close"]
+_VOLUME = ["field", "volume_lots"]
+_HELD = ["held_sessions"]
+_RETURN = ["return_n", _PRICE, 1]
+_RATIO = ["div_safe", _PRICE, _PRICE]
+
+
+@pytest.mark.parametrize("op", ["gt", "ge", "lt", "le"])
+@pytest.mark.parametrize(
+    ("lhs", "rhs"),
+    [
+        (_PRICE, _RETURN),
+        (_VOLUME, _RATIO),
+        (_PRICE, _VOLUME),
+        (_HELD, _PRICE),
+        (_HELD, _RATIO),
+        (_RETURN, _RATIO),
+        (_PRICE, ["sub", _RETURN, _RETURN]),
+        (_PRICE, ["sub", ["int", 2], ["int", 1]]),
+        (_VOLUME, ["mean", ["int", 1], 2]),
+        (_PRICE, ["lag", ["int", 1], 1]),
+    ],
+)
+def test_v33_t14_f05_derived_numbers_cannot_impersonate_thresholds(op, lhs, rhs) -> None:
+    for left, right in ((lhs, rhs), (rhs, lhs)):
+        spec = _entry_spec([op, left, right], exit=_no_exit())
+        for validate in (ss.validate_strategy_spec, ss.canonical_json, ss.compile_strategy_spec):
+            with pytest.raises(ss.InvalidStrategySpec, match="UNIT_MISMATCH"):
+                validate(json.dumps(spec))
+        with pytest.raises(ss.InvalidStrategySpec, match="UNIT_MISMATCH"):
+            ss.evaluate_strategy(spec, _bars(6))
+
+
+@pytest.mark.parametrize("value", [_PRICE, _VOLUME, _HELD, _RETURN, _RATIO])
+def test_v33_t14_f05_bare_integer_thresholds_and_round_trip(value) -> None:
+    spec = _entry_spec(
+        ["and", ["gt", value, ["int", 0]], ["lt", ["int", 0], value]], exit=_no_exit()
+    )
+    canonical = ss.canonical_json(spec)
+    compiled = ss.compile_strategy_spec(canonical)
+    assert compiled.digest == ss.strategy_digest(spec)
+    result = ss.evaluate_strategy(compiled, _bars(6), held_sessions=2)
+    assert result.available and result.entry_hit
+
+
+@pytest.mark.parametrize("op", ["lag", "mean", "max", "min", "std"])
+def test_v33_t14_f05_windows_preserve_units_but_never_literal_coercion(op) -> None:
+    for value in (_PRICE, _VOLUME, _RETURN, _RATIO):
+        nested = [op, value, 2]
+        comparison = ["ge", ["sub", nested, value], ["int", 0]]
+        assert ss.evaluate_strategy(_entry_spec(comparison), _bars(40)).available
+        unlike = ["lt", nested, _HELD]
+        with pytest.raises(ss.InvalidStrategySpec, match="UNIT_MISMATCH"):
+            ss.compile_strategy_spec(_entry_spec(unlike))
+    with pytest.raises(ss.InvalidStrategySpec, match="UNIT_MISMATCH"):
+        ss.compile_strategy_spec(_entry_spec(["ge", [op, ["int", 2], 2], _PRICE]))
+
+
+def test_v33_t14_f05_ratio_zero_is_unavailable_and_never_a_signal() -> None:
+    zero = ["sub", _PRICE, _PRICE]
+    spec = _entry_spec(["gt", ["div_safe", _PRICE, zero], _RATIO], exit=_no_exit())
+    result = ss.evaluate_strategy(spec, _bars(6))
+    assert not result.available and not result.entry_hit and "DIV_ZERO" in result.reason_codes
+
+
+def test_v33_t14_f05_custom_operator_unit_contract_and_prompt() -> None:
+    registry = OperatorRegistry(DEFAULT_REGISTRY.specs())
+    custom = OperatorSpec(
+        name="spread",
+        signature="spread(a: NUMBER[PRICE], b: NUMBER[PRICE]) -> NUMBER[PRICE]",
+        description="Absolute price spread.",
+        result_type="NUMBER",
+        kind="binary",
+        arity=2,
+        implementation=_abs_gap,
+        input_units=("PRICE", "PRICE"),
+        result_unit="PRICE",
+    )
+    registry.register(custom)
+    spread = ["spread", _PRICE, ["field", "open"]]
+    described = registry.describe("spread")
+    assert "input_units: PRICE, PRICE" in described
+    assert "result_unit: PRICE" in described
+    assert described in ss.strategy_prompt_schema(registry=registry)["prompt"]
+    valid = _entry_spec(["lt", spread, _PRICE], exit=_no_exit())
+    compiled = ss.compile_strategy_spec(ss.canonical_json(valid, registry=registry), registry=registry)
+    assert ss.evaluate_strategy(compiled, _bars(6), registry=registry).entry_hit
+    for entry in (
+        ["lt", spread, _VOLUME],
+        ["lt", ["spread", _VOLUME, _PRICE], ["int", 1]],
+        ["lt", ["spread", _PRICE, _RETURN], ["int", 1]],
+    ):
+        with pytest.raises(ss.InvalidStrategySpec, match="UNIT_MISMATCH"):
+            ss.compile_strategy_spec(_entry_spec(entry), registry=registry)
+
+
+def test_v33_t14_f05_extensions_cannot_create_literal_thresholds() -> None:
+    registry = OperatorRegistry(DEFAULT_REGISTRY.specs())
+    settings = {
+        "name": "gap",
+        "signature": "gap(a: NUMBER, b: NUMBER) -> NUMBER[SCALAR]",
+        "description": "Legacy scalar output.",
+        "result_type": "NUMBER",
+        "kind": "binary",
+        "arity": 2,
+        "implementation": _abs_gap,
+    }
+    for invalid in [
+        {"result_unit": "LITERAL"},
+        {"result_unit": "UNKNOWN"},
+        {"input_units": ("PRICE",)},
+        {"input_units": ("PRICE", "UNKNOWN")},
+    ]:
+        with pytest.raises(OperatorRegistrationError):
+            registry.register(OperatorSpec(**settings, **invalid))
+    registry.register(OperatorSpec(**settings))
+    gap = ["gap", _PRICE, _PRICE]
+    with pytest.raises(ss.InvalidStrategySpec, match="UNIT_MISMATCH"):
+        ss.validate_strategy_spec(_entry_spec(["ge", gap, _VOLUME]), registry=registry)
+    with pytest.raises(ss.InvalidStrategySpec, match="UNIT_MISMATCH"):
+        ss.validate_strategy_spec(
+            _entry_spec(["ge", ["gap", _PRICE, _VOLUME], ["int", 0]]), registry=registry
+        )
+
+
+def test_v33_t14_f05_pre_fix_v2_digest_and_vectors_replay() -> None:
+    # Recorded from develop 67bc6f7, before the unit validator changed.
+    canonical = ss.canonical_json(_example())
+    compiled = ss.compile_strategy_spec(canonical)
+    assert compiled.digest == "c0cfb1c86e589d7dde7f9c42bd586267b2dc264e06e6941a03fbd647f9af02a3"
+    vectors = ss.self_test_vectors(compiled)
+    assert [(v["entry_hit"], v["exit_hit"]) for v in vectors] == [
+        (True, False), (True, True), (False, True), (False, True)
+    ]
+
+
+def test_v33_t14_f05_compiled_extension_rejects_changed_contract() -> None:
+    settings = {
+        "name": "spread",
+        "signature": "spread(a: NUMBER, b: NUMBER) -> NUMBER",
+        "description": "Absolute spread.",
+        "result_type": "NUMBER",
+        "kind": "binary",
+        "arity": 2,
+        "implementation": _abs_gap,
+    }
+    original = OperatorRegistry(DEFAULT_REGISTRY.specs())
+    original.register(OperatorSpec(**settings))
+    altered = OperatorRegistry(DEFAULT_REGISTRY.specs())
+    altered.register(OperatorSpec(**dict(settings, description="Changed semantics.")))
+    spec = _entry_spec(["ge", ["spread", _PRICE, _PRICE], ["int", 0]], exit=_no_exit())
+    compiled = ss.compile_strategy_spec(spec, registry=original)
+    with pytest.raises(ss.InvalidStrategySpec, match="OPERATOR_CONTRACT_MISMATCH"):
+        ss.evaluate_strategy(compiled, _bars(6), registry=altered)
+    with pytest.raises(ss.InvalidStrategySpec, match="OPERATOR_CONTRACT_MISMATCH"):
+        ss.evaluate_strategy(compiled, _bars(6))
+
+
+def test_v33_t14_f05_division_scaling_and_distinct_quotient_units() -> None:
+    half_price = ["div_safe", _PRICE, ["int", 2]]
+    scaled = ["div_safe", _PRICE, _RATIO]
+    assert ss.evaluate_strategy(_entry_spec(["gt", scaled, half_price]), _bars(40)).entry_hit
+    for left, right in (
+        (half_price, _VOLUME),
+        (scaled, _RATIO),
+        (["div_safe", _PRICE, _VOLUME], _RATIO),
+        (["div_safe", _PRICE, _VOLUME], ["div_safe", _VOLUME, _PRICE]),
+    ):
+        with pytest.raises(ss.InvalidStrategySpec, match="UNIT_MISMATCH"):
+            ss.compile_strategy_spec(_entry_spec(["gt", left, right]))

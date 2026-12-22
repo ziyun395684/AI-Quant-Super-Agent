@@ -14,6 +14,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 RESULT_TYPES = ("NUMBER", "BOOL")
+# LITERAL is syntax, never a value produced by a registered implementation.
+_NUMERIC_UNITS = ("PRICE", "VOLUME", "SESSIONS", "RETURN", "SCALAR")
 KINDS = ("window", "binary", "unary", "value", "stateful", "field")
 
 # Market adapter surface.  A spec can only read the fields of its own market;
@@ -53,7 +55,10 @@ class OperatorSpec:
     ``arity`` counts arguments after the operator name (an int, or ``"2+"``
     for variadic operators).  ``implementation`` is reserved for trusted host
     code registered with a new whitelist operator; it is called by the
-    strategy interpreter with already-evaluated child values.
+    strategy interpreter with already-evaluated child values. Extensions
+    may declare positional input units (or BOOL) and one numeric result unit.
+    Without a declaration, numeric arguments must agree and the result of
+    a NUMBER extension is a computed SCALAR, never a comparison literal.
     """
 
     name: str
@@ -68,9 +73,16 @@ class OperatorSpec:
     missing: str = _DEFAULT_MISSING
     precision: str = _DEFAULT_PRECISION
     implementation: Callable[..., object] | None = None
+    input_units: tuple[str, ...] | None = None
+    result_unit: str | None = None
 
 
 def _render(spec: OperatorSpec) -> str:
+    units = ()
+    if spec.name not in _BUILTINS:
+        inputs = ", ".join(spec.input_units) if spec.input_units is not None else "same numeric unit"
+        output = "BOOL" if spec.result_type == "BOOL" else spec.result_unit or "SCALAR"
+        units = (f"  input_units: {inputs}, result_unit: {output}",)
     return "\n".join(
         (
             f"{spec.name}: {spec.signature}",
@@ -80,6 +92,7 @@ def _render(spec: OperatorSpec) -> str:
                 f"  stateful: {'yes' if spec.stateful else 'no'}; "
                 f"requires_history: {'yes' if spec.requires_history else 'no'}"
             ),
+            *units,
             f"  visibility: {spec.visibility}",
             f"  missing: {spec.missing}",
             f"  precision/version: {spec.precision}",
@@ -110,6 +123,18 @@ class OperatorRegistry:
             raise OperatorRegistrationError(f"invalid arity: {spec.arity!r}")
         if isinstance(spec.arity, str) and not _ARITY_RE.match(spec.arity):
             raise OperatorRegistrationError(f"invalid arity: {spec.arity!r}")
+        if spec.name in _BUILTINS and spec != _BUILTINS[spec.name]:
+            raise OperatorRegistrationError("built-in operator descriptions are immutable")
+        if spec.input_units is not None and (
+            not isinstance(spec.input_units, tuple)
+            or len(spec.input_units) != spec.arity
+            or any(unit not in (*_NUMERIC_UNITS, "BOOL") for unit in spec.input_units)
+        ):
+            raise OperatorRegistrationError(f"invalid input_units for {spec.name}")
+        if spec.result_unit is not None and (
+            spec.result_type != "NUMBER" or spec.result_unit not in _NUMERIC_UNITS
+        ):
+            raise OperatorRegistrationError(f"invalid result_unit for {spec.name}")
         if spec.name in self._specs:
             raise OperatorRegistrationError(f"duplicate operator: {spec.name}")
         self._specs[spec.name] = spec
@@ -170,9 +195,10 @@ _MINIMAL_OPERATORS: tuple[OperatorSpec, ...] = (
     ),
     _spec(
         "int",
-        "int(value: int) -> NUMBER[SCALAR]",
+        "int(value: int) -> NUMBER[LITERAL]",
         "Input: an integer literal (no unit) in +/-1000000000; booleans, floats and non-finite "
-        "values are rejected. Output: NUMBER in unit SCALAR.",
+        "values are rejected. Output: direct comparison threshold in the other operand's unit. "
+        "All calculations consume the literal as SCALAR.",
         "NUMBER",
         "value",
         1,
@@ -230,8 +256,8 @@ _MINIMAL_OPERATORS: tuple[OperatorSpec, ...] = (
     ),
     _spec(
         "return_n",
-        "return_n(x: NUMBER, n: int) -> NUMBER[SCALAR]",
-        "Input: x NUMBER (any unit) and n integer 1..120. Output: NUMBER in unit SCALAR, "
+        "return_n(x: NUMBER, n: int) -> NUMBER[RETURN]",
+        "Input: x NUMBER (any unit) and n integer 1..120. Output: NUMBER in unit RETURN, "
         "(x(t)-x(t-n))/x(t-n); a zero denominator is runtime unavailable DIV_ZERO.",
         "NUMBER",
         "window",
@@ -249,8 +275,9 @@ _MINIMAL_OPERATORS: tuple[OperatorSpec, ...] = (
     ),
     _spec(
         "div_safe",
-        "div_safe(a: NUMBER, b: NUMBER) -> NUMBER[SCALAR]",
-        "Input: a and b NUMBER (any units). Output: NUMBER in unit SCALAR, a/b; a zero denominator "
+        "div_safe(a: NUMBER, b: NUMBER) -> NUMBER[quotient unit]",
+        "Input: two NUMBERs. Output: a/b, SCALAR for equal units, unit of a for SCALAR b, "
+        "otherwise the ordered quotient unit (a/b). A zero denominator "
         "is runtime unavailable DIV_ZERO instead of a signal.",
         "NUMBER",
         "binary",
@@ -259,7 +286,7 @@ _MINIMAL_OPERATORS: tuple[OperatorSpec, ...] = (
     _spec(
         "gt",
         "gt(a: NUMBER, b: NUMBER) -> BOOL",
-        "Input: a and b NUMBER with the same unit, or one side SCALAR. Output: BOOL, a>b.",
+        "Input: a and b NUMBER with the same unit, or one direct int threshold. Output: BOOL, a>b.",
         "BOOL",
         "binary",
         2,
@@ -267,7 +294,7 @@ _MINIMAL_OPERATORS: tuple[OperatorSpec, ...] = (
     _spec(
         "ge",
         "ge(a: NUMBER, b: NUMBER) -> BOOL",
-        "Input: a and b NUMBER with the same unit, or one side SCALAR. Output: BOOL, a>=b.",
+        "Input: a and b NUMBER with the same unit, or one direct int threshold. Output: BOOL, a>=b.",
         "BOOL",
         "binary",
         2,
@@ -275,7 +302,7 @@ _MINIMAL_OPERATORS: tuple[OperatorSpec, ...] = (
     _spec(
         "lt",
         "lt(a: NUMBER, b: NUMBER) -> BOOL",
-        "Input: a and b NUMBER with the same unit, or one side SCALAR. Output: BOOL, a<b.",
+        "Input: a and b NUMBER with the same unit, or one direct int threshold. Output: BOOL, a<b.",
         "BOOL",
         "binary",
         2,
@@ -283,7 +310,7 @@ _MINIMAL_OPERATORS: tuple[OperatorSpec, ...] = (
     _spec(
         "le",
         "le(a: NUMBER, b: NUMBER) -> BOOL",
-        "Input: a and b NUMBER with the same unit, or one side SCALAR. Output: BOOL, a<=b.",
+        "Input: a and b NUMBER with the same unit, or one direct int threshold. Output: BOOL, a<=b.",
         "BOOL",
         "binary",
         2,
@@ -327,4 +354,5 @@ _MINIMAL_OPERATORS: tuple[OperatorSpec, ...] = (
     ),
 )
 
+_BUILTINS = {spec.name: spec for spec in _MINIMAL_OPERATORS}
 DEFAULT_REGISTRY = OperatorRegistry(_MINIMAL_OPERATORS)
