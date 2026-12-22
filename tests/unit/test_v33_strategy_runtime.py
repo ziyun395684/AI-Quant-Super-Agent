@@ -247,14 +247,14 @@ def _seal(db: Path, *, parameters: object = None, train_data: object = None):
 
 
 def test_v33_t15_position_controller_limits_short_and_priority() -> None:
-    base = dict(
-        cash=1_000_000,
-        sellable_units=1000,
-        lot_size=100,
-        max_portfolio_units=900,
-        max_single_units=400,
-        price_ticks=100,
-    )
+    base = {
+        "cash": 1_000_000,
+        "sellable_units": 1000,
+        "lot_size": 100,
+        "max_portfolio_units": 900,
+        "max_single_units": 400,
+        "price_ticks": 100,
+    }
     step = apply_position_limits(
         PositionLimits(**base),
         target_units=1000,
@@ -360,7 +360,7 @@ def test_v33_t15_position_controller_limits_short_and_priority() -> None:
 
 def test_v33_t15_hand_calculated_ledger_and_roundtrip(workdir) -> None:
     db = workdir / "research.sqlite"
-    register, registry, hypothesis, scope, protocol, artifact = _setup_artifact(db)
+    _register, registry, _, _, _protocol, artifact = _setup_artifact(db)
     bars = _hand_bars()
     config = _config(sellable_overrides=((6, 100),))
     compiled = ss.compile_strategy_spec(json.loads(artifact.spec_json))
@@ -416,7 +416,7 @@ def test_v33_t15_compile_requires_frozen_scope_and_versioning(workdir) -> None:
         )
     assert exc.value.code == "PROTOCOL_NOT_FROZEN"
 
-    register, protocol = _freeze_protocol(db, hypothesis=hypothesis, scope=scope)
+    register, _protocol = _freeze_protocol(db, hypothesis=hypothesis, scope=scope)
     artifact = compile_strategy_artifact(
         register=register,
         registry=registry,
@@ -699,25 +699,25 @@ def test_v33_t15_candidate_seal_before_oos_and_evidence_reuse(workdir) -> None:
         ss.compile_strategy_spec(json.loads(artifact.spec_json)), bars, config, costs=costs
     )
 
-    kwargs = dict(
-        register=register,
-        registry=registry,
-        candidate_id=CANDIDATE,
-        hypothesis=hypothesis,
-        scope=scope,
-        artifact=artifact,
-        parameters={"threshold": 1000},
-        costs_ref="COSTS-T15",
-        costs=costs,
-        train_data=train_data,
-        benchmark_ref="BENCH-T15",
-        engine_ref=ENGINE_REF,
-        bars=bars,
-        replay_config=config,
-        attempt_id="SYNTH-T15-ATTEMPT",
-        started_at=START,
-        finished_at=END,
-    )
+    kwargs = {
+        "register": register,
+        "registry": registry,
+        "candidate_id": CANDIDATE,
+        "hypothesis": hypothesis,
+        "scope": scope,
+        "artifact": artifact,
+        "parameters": {"threshold": 1000},
+        "costs_ref": "COSTS-T15",
+        "costs": costs,
+        "train_data": train_data,
+        "benchmark_ref": "BENCH-T15",
+        "engine_ref": ENGINE_REF,
+        "bars": bars,
+        "replay_config": config,
+        "attempt_id": "SYNTH-T15-ATTEMPT",
+        "started_at": START,
+        "finished_at": END,
+    }
     result = evaluate_candidate_oos(**kwargs)
     assert result["ledger_digest"] == expected.ledger_digest
     assert result["summary"] == expected.summary
@@ -752,30 +752,30 @@ def test_v33_t15_candidate_seal_before_oos_and_evidence_reuse(workdir) -> None:
 
 def test_v33_t15_oos_rejects_changed_bindings(workdir, monkeypatch) -> None:
     db = workdir / "research.sqlite"
-    register, registry, hypothesis, scope, protocol, artifact, candidate = _seal(db)
+    register, registry, hypothesis, scope, protocol, artifact, _candidate = _seal(db)
     bars = _hand_bars()
     config = _config()
     costs = CostModel(buy_fee_ticks_per_unit=0, sell_fee_ticks_per_unit=0)
     train_data = {"symbol": "SYNTH-T15", "bars": bars[:4]}
-    base = dict(
-        register=register,
-        registry=registry,
-        candidate_id=CANDIDATE,
-        hypothesis=hypothesis,
-        scope=scope,
-        artifact=artifact,
-        parameters={"threshold": 1000},
-        costs_ref="COSTS-T15",
-        costs=costs,
-        train_data=train_data,
-        benchmark_ref="BENCH-T15",
-        engine_ref=ENGINE_REF,
-        bars=bars,
-        replay_config=config,
-        attempt_id="SYNTH-T15-ATTEMPT",
-        started_at=START,
-        finished_at=END,
-    )
+    base = {
+        "register": register,
+        "registry": registry,
+        "candidate_id": CANDIDATE,
+        "hypothesis": hypothesis,
+        "scope": scope,
+        "artifact": artifact,
+        "parameters": {"threshold": 1000},
+        "costs_ref": "COSTS-T15",
+        "costs": costs,
+        "train_data": train_data,
+        "benchmark_ref": "BENCH-T15",
+        "engine_ref": ENGINE_REF,
+        "bars": bars,
+        "replay_config": config,
+        "attempt_id": "SYNTH-T15-ATTEMPT",
+        "started_at": START,
+        "finished_at": END,
+    }
 
     def rejected(code: str, **changes):
         with pytest.raises(StrategyRuntimeRejected) as exc:
@@ -844,7 +844,7 @@ def test_v33_t15_oos_rejects_changed_bindings(workdir, monkeypatch) -> None:
 
 def test_v33_t15_bad_data_rejected(workdir) -> None:
     db = workdir / "research.sqlite"
-    register, registry, hypothesis, scope, protocol, artifact = _setup_artifact(db)
+    _register, _registry, _, _, _protocol, artifact = _setup_artifact(db)
     compiled = ss.compile_strategy_spec(json.loads(artifact.spec_json))
     config = _config()
 
@@ -874,10 +874,8 @@ def test_v33_t15_bad_data_rejected(workdir) -> None:
 
 
 def test_v33_t15_lab_backtest_adapter_uses_runtime(workdir) -> None:
-    from poc.backtest.lab_stock_backtest import (
-        ENGINE as LAB_ENGINE,
-        evaluate_sealed_candidate_oos,
-    )
+    from poc.backtest.lab_stock_backtest import ENGINE as LAB_ENGINE
+    from poc.backtest.lab_stock_backtest import evaluate_sealed_candidate_oos
 
     db = workdir / "research.sqlite"
     register, registry, hypothesis, scope, protocol, artifact, _candidate = _seal(db)
@@ -1010,7 +1008,7 @@ def test_v33_t15_fake_hypothesis_feature_rejected_everywhere(workdir) -> None:
     assert exc.value.code == "HYPOTHESIS_NOT_ALLOWED"
 
     oos_db = workdir / "oos.sqlite"
-    register, registry, hypothesis, scope, protocol, artifact, _candidate = _seal(oos_db)
+    register, registry, _, scope, protocol, artifact, _candidate = _seal(oos_db)
     with pytest.raises(StrategyRuntimeRejected) as exc:
         evaluate_candidate_oos(
             register=register,
@@ -1097,7 +1095,7 @@ def test_v33_t15_seal_and_oos_temporal_binding(workdir) -> None:
 
 def test_v33_t15_legacy_engine_rejected_and_runtime_engine_sealed(workdir) -> None:
     db = workdir / "research.sqlite"
-    register, registry, hypothesis, scope, protocol, artifact, candidate = _seal(db)
+    register, registry, hypothesis, scope, protocol, artifact, _candidate = _seal(db)
     with pytest.raises(StrategyRuntimeRejected) as exc:
         seal_candidate(
             register=register,
@@ -1157,7 +1155,7 @@ def test_v33_t15_oos_evidence_binds_replay_config_and_bars(workdir) -> None:
 
     def run(name: str, *, config: ReplayConfig | None = None, bars_value=None):
         db = workdir / f"{name}.sqlite"
-        register, registry, hypothesis, scope, protocol, artifact, _candidate = _seal(db)
+        register, registry, hypothesis, scope, _protocol, artifact, _candidate = _seal(db)
         result = evaluate_candidate_oos(
             register=register,
             registry=registry,
@@ -1273,7 +1271,7 @@ def test_v33_t15_negative_sell_proceeds_rejected(workdir) -> None:
     assert zero_net.cash_after == 0
 
     db = workdir / "research.sqlite"
-    register, registry, hypothesis, scope, protocol, artifact = _setup_artifact(db)
+    _register, _registry, _, _, _protocol, artifact = _setup_artifact(db)
     compiled = ss.compile_strategy_spec(json.loads(artifact.spec_json))
     with pytest.raises(StrategyRuntimeRejected) as exc:
         replay_strategy(

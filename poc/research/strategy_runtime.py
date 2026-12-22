@@ -9,6 +9,7 @@ the host from integer tick prices; model text is never used as an order or fill.
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -466,9 +467,13 @@ def _compile_checked_spec(
                 raise _reject("OPERATOR_NOT_IN_SCOPE", head)
             if head == "field" and (node[1] not in permitted or node[1] not in allowed_features):
                 raise _reject("FEATURE_NOT_PERMITTED", node[1])
-            if head in _WINDOW_OPERATORS and len(node) >= 3 and _is_int(node[2]):
-                if node[2] > scope.max_window:
-                    raise _reject("WINDOW_EXCEEDS_SCOPE", str(node[2]))
+            if (
+                head in _WINDOW_OPERATORS
+                and len(node) >= 3
+                and _is_int(node[2])
+                and node[2] > scope.max_window
+            ):
+                raise _reject("WINDOW_EXCEEDS_SCOPE", str(node[2]))
     if max_depth > scope.max_depth:
         raise _reject("DEPTH_EXCEEDS_SCOPE", str(max_depth))
     if node_count > scope.max_nodes:
@@ -749,9 +754,8 @@ def _validate_bars(bars: object, price_field: str) -> list[dict]:
             value = bar[field]
             if isinstance(value, bool) or not isinstance(value, (int, float)):
                 raise _reject("NON_FINITE_DATA", f"bar {index} {field} is not numeric")
-            if isinstance(value, float):
-                if value != value or value in (float("inf"), float("-inf")):
-                    raise _reject("NON_FINITE_DATA", f"bar {index} {field} is not finite")
+            if isinstance(value, float) and not math.isfinite(value):
+                raise _reject("NON_FINITE_DATA", f"bar {index} {field} is not finite")
         price = bar.get(price_field)
         if not _is_int(price) or price <= 0:
             raise _reject("INVALID_BAR", f"bar {index} {price_field} must be a positive integer tick price")
