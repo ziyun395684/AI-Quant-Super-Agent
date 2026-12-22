@@ -37,7 +37,13 @@ class LineageRejected(HypothesisContractRejected):
 
 
 class LineageConflict(LineageRejected):
-    """The same hypothesis stage is already recorded."""
+    """The requested lineage conflicts with an existing registration."""
+
+    def __init__(
+        self, message: str, *, code: str = "INVALID_CONTRACT", prior_execution_id: str | None = None
+    ) -> None:
+        super().__init__(message, code=code)
+        self.prior_execution_id = prior_execution_id
 
 
 class LineageTampered(LineageRejected):
@@ -1219,6 +1225,7 @@ class LineageRecord:
     payload_digest: str
     payload: object
     created_at: datetime
+    execution_id: str | None = None
 
 
 def _lineage_stage(value: object) -> LineageStage:
@@ -1336,7 +1343,9 @@ def _validate_lineage_links(records: Sequence[LineageRecord]) -> None:
         )
 
 
-def _parse_lineage_rows(rows: Sequence[Sequence[object]]) -> tuple[LineageRecord, ...]:
+def _parse_lineage_rows(
+    rows: Sequence[Sequence[object]], *, execution_id: str | None = None
+) -> tuple[LineageRecord, ...]:
     records: list[LineageRecord] = []
     for row in rows:
         stored_hypothesis, decision, opportunity, stage, digest, body, created_at = row
@@ -1379,6 +1388,7 @@ def _parse_lineage_rows(rows: Sequence[Sequence[object]]) -> tuple[LineageRecord
                 payload_digest=digest,
                 payload=payload,
                 created_at=moment,
+                execution_id=execution_id,
             )
         )
     if tuple(record.stage for record in records) != _LINEAGE_STAGE_VALUES[: len(records)]:
@@ -1389,18 +1399,235 @@ def _parse_lineage_rows(rows: Sequence[Sequence[object]]) -> tuple[LineageRecord
     return tuple(records)
 
 
-def _payload_digest(digest: object, payload: object) -> tuple[str, str]:
+def _hex_digest(digest: object, label: str) -> str:
     if not isinstance(digest, str):
-        raise LineageRejected("payload_digest must be a string", code="INVALID_DIGEST")
-    value = digest.strip().lower()
-    value = value.removeprefix("sha256:")
+        raise LineageRejected(f"{label} must be a string", code="INVALID_DIGEST")
+    value = digest.strip().lower().removeprefix("sha256:")
     if len(value) != 64 or any(ch not in "0123456789abcdef" for ch in value):
-        raise LineageRejected("payload_digest must be a SHA-256 hex digest", code="INVALID_DIGEST")
-    canonical = _canonical_json(payload)
-    computed = sha256(canonical).hexdigest()
-    if computed != value:
-        raise LineageRejected("payload_digest does not match payload", code="DIGEST_MISMATCH")
-    return computed, canonical.decode("ascii")
+        raise LineageRejected(f"{label} must be a SHA-256 hex digest", code="INVALID_DIGEST")
+    return value
+
+
+def _has_table(conn: sqlite3.Connection, name: str) -> bool:
+    return (
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)
+        ).fetchone()
+        is not None
+    )
+
+
+def _has_legacy(conn: sqlite3.Connection, hypothesis: str) -> bool:
+    return (
+        _has_table(conn, "m04_hypothesis_lineage")
+        and conn.execute(
+            "SELECT 1 FROM m04_hypothesis_lineage WHERE hypothesis_id=? LIMIT 1", (hypothesis,)
+        ).fetchone()
+        is not None
+    )
+
+
+def _execution_owner(conn: sqlite3.Connection, execution: str) -> str | None:
+    if not _has_table(conn, "m04_lineage_executions"):
+        return None
+    row = conn.execute(
+        "SELECT hypothesis_id FROM m04_lineage_executions WHERE execution_id=?", (execution,)
+    ).fetchone()
+    return row[0] if row else None
+
+
+def _executions(conn: sqlite3.Connection, hypothesis: str) -> list[str]:
+    """Two owners suffice to detect ambiguity. The newest is the retest parent."""
+    if not _has_table(conn, "m04_lineage_executions"):
+        return []
+    return [
+        row[0]
+        for row in conn.execute(
+            "SELECT execution_id FROM m04_lineage_executions WHERE hypothesis_id=? "
+            "ORDER BY row_id DESC LIMIT 2",
+            (hypothesis,),
+        )
+    ]
+
+
+def _read_chain(
+    conn: sqlite3.Connection, hypothesis: str, execution: str | None
+) -> tuple[LineageRecord, ...]:
+    if execution is None:
+        rows = conn.execute(
+            "SELECT hypothesis_id,decision_id,opportunity_id,stage,payload_digest,payload,"
+            "created_at FROM m04_hypothesis_lineage WHERE hypothesis_id=? ORDER BY row_id",
+            (hypothesis,),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT e.hypothesis_id,l.decision_id,l.opportunity_id,l.stage,l.payload_digest,"
+            "l.payload,l.created_at FROM m04_execution_lineage l "
+            "JOIN m04_lineage_executions e USING(execution_id) "
+            "WHERE l.execution_id=? ORDER BY l.row_id",
+            (execution,),
+        ).fetchall()
+        if len(rows) < 2 or rows[1][0] != hypothesis:
+            raise LineageTampered("missing or misattributed lineage", code="TAMPERED")
+    try:
+        records = _parse_lineage_rows(rows, execution_id=execution)
+    except LineageRejected as exc:
+        raise LineageTampered(str(exc), code=exc.code) from None
+    if execution is not None and records[1].payload["hypothesis_key"] != hypothesis:
+        raise LineageTampered("execution hypothesis key mismatch", code="TAMPERED")
+    return records
+
+
+def _execution_conflict() -> LineageConflict:
+    return LineageConflict("execution already has different content", code="EXECUTION_CONFLICT")
+
+
+def _append_stage(
+    conn: sqlite3.Connection,
+    existing: tuple[LineageRecord, ...],
+    candidate: LineageRecord,
+) -> LineageRecord:
+    index = _LINEAGE_STAGE_VALUES.index(candidate.stage)
+    if index < len(existing):
+        if candidate.execution_id is None:
+            raise LineageConflict(
+                "stage is already recorded for this hypothesis", code="DUPLICATE_STAGE"
+            )
+        stored = existing[index]
+        if (
+            stored.decision_id != candidate.decision_id
+            or stored.opportunity_id != candidate.opportunity_id
+            or stored.payload_digest != candidate.payload_digest
+        ):
+            raise _execution_conflict()
+        return stored
+    if index != len(existing):
+        raise LineageRejected(
+            "lineage stages must follow the canonical order: " + " -> ".join(_LINEAGE_STAGE_VALUES),
+            code="STAGE_ORDER_INVALID",
+        )
+    _validate_lineage_links((*existing, candidate))
+    if candidate.execution_id is None:
+        statement = (
+            "INSERT INTO m04_hypothesis_lineage(hypothesis_id,decision_id,opportunity_id,"
+            "stage,payload_digest,payload,created_at) VALUES(?,?,?,?,?,?,?)"
+        )
+    else:
+        statement = (
+            "INSERT INTO m04_execution_lineage(execution_id,decision_id,opportunity_id,"
+            "stage,payload_digest,payload,created_at) VALUES(?,?,?,?,?,?,?)"
+        )
+    conn.execute(
+        statement,
+        (
+            candidate.execution_id or candidate.hypothesis_id,
+            candidate.decision_id,
+            candidate.opportunity_id,
+            candidate.stage,
+            candidate.payload_digest,
+            _canonical_json(candidate.payload).decode("ascii"),
+            candidate.created_at.isoformat(timespec="microseconds"),
+        ),
+    )
+    return candidate
+
+
+def begin_lineage(
+    database: Path | str,
+    *,
+    execution_id: str,
+    hypothesis_id: str,
+    evidence_digest: str,
+    topic_payload: object,
+    hypothesis_payload: object,
+) -> dict[str, str | None]:
+    """Atomically claim normalized training evidence and append the first two stages.
+
+    The host supplies a digest of the selected training observations, independent
+    of any task, round, or model-generated labels. Older chains lack this digest.
+    """
+    execution = _ref(execution_id, "execution_id")
+    hypothesis = _ref(hypothesis_id, "hypothesis_id")
+    evidence = _hex_digest(evidence_digest, "evidence_digest")
+    topic = _lineage_payload(LineageStage.TOPIC_SELECTION, topic_payload)
+    claim = _lineage_payload(LineageStage.HYPOTHESIS, hypothesis_payload)
+    if claim["hypothesis_key"] != hypothesis or claim["hypothesis_id"] != hypothesis:
+        raise LineageRejected("execution hypothesis key mismatch", code="LINEAGE_LINK_MISMATCH")
+    decision = _text(topic["decision_id"], "decision_id", maximum=256)
+    opportunity = _text(topic["opportunity_id"], "opportunity_id", maximum=256)
+    with closing(sqlite3.connect(database)) as conn, conn:
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS m04_lineage_executions ("
+            "row_id INTEGER PRIMARY KEY, execution_id TEXT NOT NULL UNIQUE, "
+            "hypothesis_id TEXT NOT NULL, evidence_digest TEXT NOT NULL, "
+            "parent_execution_id TEXT REFERENCES m04_lineage_executions(execution_id), "
+            "change_reason TEXT, UNIQUE(hypothesis_id,evidence_digest))"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS m04_execution_lineage ("
+            "row_id INTEGER PRIMARY KEY, execution_id TEXT NOT NULL "
+            "REFERENCES m04_lineage_executions(execution_id), "
+            "decision_id TEXT NOT NULL, opportunity_id TEXT NOT NULL, stage TEXT NOT NULL, "
+            "payload_digest TEXT NOT NULL, payload TEXT NOT NULL, created_at TEXT NOT NULL, "
+            "UNIQUE(execution_id,stage))"
+        )
+        prior = conn.execute(
+            "SELECT hypothesis_id,evidence_digest,parent_execution_id,change_reason "
+            "FROM m04_lineage_executions WHERE execution_id=?",
+            (execution,),
+        ).fetchone()
+        if prior:
+            if prior[:2] != (hypothesis, evidence):
+                raise _execution_conflict()
+            parent, reason = prior[2:]
+            records = _read_chain(conn, hypothesis, execution)
+        else:
+            if _has_legacy(conn, hypothesis):
+                raise LineageConflict(
+                    "legacy lineage lacks comparable evidence", code="LEGACY_EVIDENCE_UNKNOWN"
+                )
+            duplicate = conn.execute(
+                "SELECT execution_id FROM m04_lineage_executions "
+                "WHERE hypothesis_id=? AND evidence_digest=?",
+                (hypothesis, evidence),
+            ).fetchone()
+            if duplicate:
+                raise LineageConflict(
+                    "training evidence already claimed",
+                    code="NO_NEW_EVIDENCE",
+                    prior_execution_id=duplicate[0],
+                )
+            owners = _executions(conn, hypothesis)
+            parent = owners[0] if owners else None
+            reason = "NEW_TRAINING_EVIDENCE" if parent else None
+            conn.execute(
+                "INSERT INTO m04_lineage_executions(execution_id,hypothesis_id,evidence_digest,"
+                "parent_execution_id,change_reason) VALUES(?,?,?,?,?)",
+                (execution, hypothesis, evidence, parent, reason),
+            )
+            records = ()
+        for stage, payload in zip(_LINEAGE_ORDER[:2], (topic, claim), strict=True):
+            candidate = LineageRecord(
+                hypothesis_id=hypothesis,
+                decision_id=decision,
+                opportunity_id=opportunity,
+                stage=stage.value,
+                payload_digest=sha256(_canonical_json(payload)).hexdigest(),
+                payload=payload,
+                created_at=datetime.now(UTC),
+                execution_id=execution,
+            )
+            _append_stage(conn, records, candidate)
+            if not prior:
+                records = (*records, candidate)
+    return {
+        "execution_id": execution,
+        "evidence_digest": evidence,
+        "parent_execution_id": parent,
+        "change_reason": reason,
+    }
 
 
 def record_lineage(
@@ -1412,51 +1639,40 @@ def record_lineage(
     stage: object,
     payload_digest: object,
     payload: object,
+    execution_id: str | None = None,
 ) -> LineageRecord:
-    """Append one immutable stage record; a repeated stage for the same hypothesis conflicts."""
+    """Append to an existing execution. Legacy calls retain strict duplicate rejection."""
     hypothesis = _text(hypothesis_id, "hypothesis_id", maximum=256)
     decision = _text(decision_id, "decision_id", maximum=256)
     opportunity = _text(opportunity_id, "opportunity_id", maximum=256)
     stage_value = _lineage_stage(stage)
     payload_object = _lineage_payload(stage_value, payload)
-    digest, body = _payload_digest(payload_digest, payload_object)
-    stamp = datetime.now(UTC)
-    created_at = stamp.isoformat(timespec="microseconds")
-    path = Path(database)
-    connection = sqlite3.connect(path, isolation_level=None)
-    try:
-        connection.execute("BEGIN IMMEDIATE")
-        connection.execute(
-            "CREATE TABLE IF NOT EXISTS m04_hypothesis_lineage ("
-            "row_id INTEGER PRIMARY KEY AUTOINCREMENT, hypothesis_id TEXT NOT NULL,"
-            " decision_id TEXT NOT NULL, opportunity_id TEXT NOT NULL, stage TEXT NOT NULL,"
-            " payload_digest TEXT NOT NULL, payload TEXT NOT NULL, created_at TEXT NOT NULL,"
-            " UNIQUE(hypothesis_id, stage))"
-        )
-        existing_rows = connection.execute(
-            "SELECT hypothesis_id,decision_id,opportunity_id,stage,payload_digest,payload,"
-            "created_at FROM m04_hypothesis_lineage WHERE hypothesis_id=? ORDER BY row_id",
-            (hypothesis,),
-        ).fetchall()
-        try:
-            existing_records = _parse_lineage_rows(existing_rows)
-        except LineageRejected as exc:
-            raise LineageTampered(str(exc), code=exc.code) from None
-        existing = tuple(record.stage for record in existing_records)
-        if stage_value.value in existing:
-            raise LineageConflict(
-                "stage is already recorded for this hypothesis", code="DUPLICATE_STAGE"
+    digest = _hex_digest(payload_digest, "payload_digest")
+    if sha256(_canonical_json(payload_object)).hexdigest() != digest:
+        raise LineageRejected("payload_digest does not match payload", code="DIGEST_MISMATCH")
+    execution = None if execution_id is None else _ref(execution_id, "execution_id")
+    with closing(sqlite3.connect(database)) as conn, conn:
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("BEGIN IMMEDIATE")
+        if execution is None:
+            if _executions(conn, hypothesis):
+                raise LineageConflict(
+                    "an execution ID is required for this hypothesis", code="EXECUTION_REQUIRED"
+                )
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS m04_hypothesis_lineage ("
+                "row_id INTEGER PRIMARY KEY AUTOINCREMENT, hypothesis_id TEXT NOT NULL,"
+                " decision_id TEXT NOT NULL, opportunity_id TEXT NOT NULL, stage TEXT NOT NULL,"
+                " payload_digest TEXT NOT NULL, payload TEXT NOT NULL, created_at TEXT NOT NULL,"
+                " UNIQUE(hypothesis_id, stage))"
             )
-        next_index = len(existing)
-        if (
-            next_index >= len(_LINEAGE_STAGE_VALUES)
-            or stage_value.value != _LINEAGE_STAGE_VALUES[next_index]
-        ):
-            raise LineageRejected(
-                "lineage stages must follow the canonical order: "
-                + " -> ".join(_LINEAGE_STAGE_VALUES),
-                code="STAGE_ORDER_INVALID",
-            )
+        else:
+            owner = _execution_owner(conn, execution)
+            if owner is None:
+                raise LineageRejected("execution has not begun", code="UNKNOWN_EXECUTION")
+            if owner != hypothesis:
+                raise _execution_conflict()
+        records = _read_chain(conn, hypothesis, execution)
         candidate = LineageRecord(
             hypothesis_id=hypothesis,
             decision_id=decision,
@@ -1464,66 +1680,36 @@ def record_lineage(
             stage=stage_value.value,
             payload_digest=digest,
             payload=payload_object,
-            created_at=stamp,
+            created_at=datetime.now(UTC),
+            execution_id=execution,
         )
-        _validate_lineage_links((*existing_records, candidate))
-        try:
-            connection.execute(
-                "INSERT INTO m04_hypothesis_lineage(hypothesis_id,decision_id,opportunity_id,"
-                "stage,payload_digest,payload,created_at) VALUES(?,?,?,?,?,?,?)",
-                (
-                    hypothesis,
-                    decision,
-                    opportunity,
-                    stage_value.value,
-                    digest,
-                    body,
-                    created_at,
-                ),
-            )
-        except sqlite3.IntegrityError as exc:
-            raise LineageConflict(
-                "stage is already recorded for this hypothesis", code="DUPLICATE_STAGE"
-            ) from exc
-        connection.execute("COMMIT")
-    except BaseException:
-        if connection.in_transaction:
-            connection.execute("ROLLBACK")
-        raise
-    finally:
-        connection.close()
-    return LineageRecord(
-        hypothesis_id=hypothesis,
-        decision_id=decision,
-        opportunity_id=opportunity,
-        stage=stage_value.value,
-        payload_digest=digest,
-        payload=payload_object,
-        created_at=stamp,
-    )
+        return _append_stage(conn, records, candidate)
 
 
-def load_lineage(database: Path | str, hypothesis_id: object) -> tuple[LineageRecord, ...]:
-    """Read all stages for one hypothesis, rejecting tampered payloads or digests."""
+def load_lineage(
+    database: Path | str, hypothesis_id: object, *, execution_id: str | None = None
+) -> tuple[LineageRecord, ...]:
+    """Read one chain. Explicit reads never fall back to legacy or another execution."""
     hypothesis = _text(hypothesis_id, "hypothesis_id", maximum=256)
+    execution = None if execution_id is None else _ref(execution_id, "execution_id")
     path = Path(database)
     if not path.exists():
         return ()
-    with closing(sqlite3.connect(path)) as conn:
-        exists = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='m04_hypothesis_lineage'"
-        ).fetchone()
-        if exists is None:
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute("BEGIN")
+        if execution is None:
+            owners = _executions(conn, hypothesis)
+            legacy = _has_legacy(conn, hypothesis)
+            if len(owners) > 1 or (owners and legacy):
+                raise LineageConflict(
+                    "multiple executions require an execution ID", code="AMBIGUOUS_EXECUTION"
+                )
+            if not owners and not legacy:
+                return ()
+            execution = owners[0] if owners else None
+        elif _execution_owner(conn, execution) != hypothesis:
             return ()
-        rows = conn.execute(
-            "SELECT hypothesis_id,decision_id,opportunity_id,stage,payload_digest,payload,"
-            "created_at FROM m04_hypothesis_lineage WHERE hypothesis_id=? ORDER BY row_id",
-            (hypothesis,),
-        ).fetchall()
-    try:
-        return _parse_lineage_rows(rows)
-    except LineageRejected as exc:
-        raise LineageTampered(str(exc), code=exc.code) from None
+        return _read_chain(conn, hypothesis, execution)
 
 
 __all__ = [
@@ -1552,6 +1738,7 @@ __all__ = [
     "RiskStatus",
     "assess_availability",
     "assess_policy_risk",
+    "begin_lineage",
     "bounded_discussion",
     "evidence_disagreement",
     "hypothesis_from_raw",
