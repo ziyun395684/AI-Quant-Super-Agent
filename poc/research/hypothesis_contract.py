@@ -487,8 +487,12 @@ def research_decision_from_raw(
 
 
 def nominated_opportunities(
-    raw: object, *, candidates: list[dict], allowed_refs: tuple[str, ...],
-    pool_ref: str, decision_time: str,
+    raw: object,
+    *,
+    candidates: list[dict],
+    allowed_refs: tuple[str, ...],
+    pool_ref: str,
+    decision_time: str,
 ) -> dict[str, Opportunity]:
     """Expand bounded nominations using only the host's authorized observations."""
     by_topic = {item["topic_ref"]: item for item in candidates}
@@ -496,9 +500,9 @@ def nominated_opportunities(
         _fail("INVALID_OPPORTUNITIES", "distinct host candidates are required")
     if len(by_topic) == 1:
         topic = next(iter(by_topic))
-        parsed = {topic: opportunity_from_raw(
-            raw, allowed_refs=allowed_refs, decision_time=decision_time
-        )}
+        parsed = {
+            topic: opportunity_from_raw(raw, allowed_refs=allowed_refs, decision_time=decision_time)
+        }
     else:
         body = _load_mapping(raw, "nominations")
         _exact_fields(body, {"opportunities"}, "nominations")
@@ -516,21 +520,29 @@ def nominated_opportunities(
             evidence = _ref(entry["evidence_ref"], "evidence_ref")
             detail = {
                 "opportunity_id": "OPP-" + by_topic[topic]["symbol"],
-                "market": "STOCK", "period": "1d", "pool_ref": pool_ref,
-                "candidate_refs": [evidence], "as_of": decision_time,
-                "feature_refs": [entry["feature"]], "regime": "SYNTH", "quality_flags": [],
+                "market": "STOCK",
+                "period": "1d",
+                "pool_ref": pool_ref,
+                "candidate_refs": [evidence],
+                "as_of": decision_time,
+                "feature_refs": [entry["feature"]],
+                "regime": "SYNTH",
+                "quality_flags": [],
                 "observed_facts": [{"text": entry["fact"], "evidence_refs": [evidence]}],
             }
             parsed[topic] = opportunity_from_raw(
                 detail, allowed_refs=allowed_refs, decision_time=decision_time
             )
-    features = set(allowed_refs) - {pool_ref} - {
-        ref for item in candidates for ref in item["snapshot_refs"]
-    }
+    features = (
+        set(allowed_refs)
+        - {pool_ref}
+        - {ref for item in candidates for ref in item["snapshot_refs"]}
+    )
     for topic, opportunity in parsed.items():
         snapshots = set(by_topic[topic]["snapshot_refs"])
         if (
-            opportunity.market != "STOCK" or opportunity.pool_ref != pool_ref
+            opportunity.market != "STOCK"
+            or opportunity.pool_ref != pool_ref
             or not set(opportunity.candidate_refs) <= snapshots
             or any(not set(fact.evidence_refs) <= snapshots for fact in opportunity.observed_facts)
             or not set(opportunity.feature_refs) <= features
@@ -550,7 +562,9 @@ def validate_topic_choice(
         _fail("INVALID_OPPORTUNITIES", "require distinct nominations")
     if decision.action in ("NO_OP", "WAIT_NEW_DATA", "PAUSE", "STOP") and selected is None:
         topic = None
-    elif decision.action == "CHANGE_METHOD" and parent_topic in offered and selected != parent_topic:
+    elif (
+        decision.action == "CHANGE_METHOD" and parent_topic in offered and selected != parent_topic
+    ):
         if selected != "METHOD-VOLUME-FILTER":
             _fail("INVALID_METHOD", "unapproved research method")
         offered.add(selected)
