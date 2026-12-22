@@ -16,6 +16,7 @@ from poc.model_gateway.research_roles_v2 import RoleRequestV2
 from poc.research.hypothesis_contract import nominated_opportunities
 from poc.research.mission_spec import MissionLimits
 from poc.scheduler.agent_roster import AgentId
+from poc.scheduler.task_requests import failure_result
 
 
 def _digest(value):
@@ -169,9 +170,129 @@ def check_snapshots(archive, *, historical):
     return bars
 
 
+def needs_revision_probe(archive):
+    """Successful revisions compare an existing version, even if OOS never started."""
+    nodes = {n["key"]: n for n in archive["nodes"]}
+    if nodes["strategy"]["state"] != "SUCCEEDED":
+        return False
+    calls = {c["role"]: c for c in archive["role_calls"]}
+    return (
+        archive["decision"]["action"] in ("REVISE", "CHANGE_METHOD")
+        and calls["A04"]["context"].get("parent_version") is not None
+    )
+
+
+def _check_stage_evidence(archive, nodes, calls):
+    """Require explicit nulls outside the executed prefix of a current archive."""
+
+    def fields(reached, *names):
+        for name in names:
+            _require((archive[name] is not None) == reached, f"{name} stage")
+
+    done = {key for key, node in nodes.items() if node["state"] == "SUCCEEDED"}
+    selected = "decision" in done and not nodes["decision"]["terminal_reason"]
+    evaluated = "backtest" in done
+    probe = needs_revision_probe(archive)
+    fields("opportunity" in done, "opportunity")
+    fields("decision" in done, "decision")
+    fields(selected, "selected_opportunity_id")
+    fields("hypothesis" in done, "hypothesis", "hypothesis_key")
+    fields("split" in done, "protocol", "search_scope")
+    fields(probe, "revision_probe")
+    fields(evaluated or probe, "train_data", "snapshot_manifests")
+    fields(
+        evaluated,
+        "strategy",
+        "candidate_id",
+        "candidate",
+        "parameters",
+        "parameters_digest",
+        "costs",
+        "evaluation",
+        "feedback",
+    )
+    fields("risk" in done, "risk")
+    fields("archive" in done, "disposition")
+    if evaluated or probe:
+        _require(set(archive["snapshot_manifests"]) == {"train", "oos"}, "snapshot partitions")
+        _require(set(archive["train_data"]) == {"symbol", "sessions", "snapshot_refs"}, "training")
+    if archive["reason"] == "INEFFECTIVE_REVISION":
+        _require(probe, "ineffective revision")
+    if not selected:
+        fields(False, "parent_artifact_digest")
+        return
+
+    decision = archive["decision"]
+    context = calls["A00"]["context"]
+    revising = decision["action"] in ("REVISE", "CHANGE_METHOD")
+    topic = context["parent_topic"] if revising else decision["selected_ref"]
+    (offer,) = [item for item in context["opportunities"] if item["topic_ref"] == topic]
+    _require(archive["selected_opportunity_id"] == offer["opportunity_id"], "selected nomination")
+    if "A02" in calls:
+        request = calls["A02"]
+        _require(
+            request["context"]["symbol"] == offer["symbol"]
+            and request["context"]["observed_fact"] == offer["fact"]
+            and offer["evidence_ref"] in request["context"]["evidence_refs"]
+            and offer["opportunity_id"] in request["refs"],
+            "A02 nomination",
+        )
+    if "split" in done:
+        refs = archive["protocol"]["snapshot_ids"]
+        choices = calls["A01"]["context"]["candidates"]
+        (chosen,) = [c for c in choices if c["topic_ref"] == topic]
+        _require(
+            len(set(refs)) == len(refs) == len(archive["window"]["train"])
+            and refs == sorted(refs)
+            and all(re.fullmatch("[0-9a-f]{64}", ref) for ref in refs)
+            and set(chosen["snapshot_refs"]) <= set(refs)
+            and offer["evidence_ref"] in refs,
+            "protocol training snapshots",
+        )
+
+    # A rejected first proposal has no version to compare. A completed parent
+    # does, including on a fresh topic where no revision probe is needed.
+    second = archive["round_no"] == 2
+    reason = context["parent_reason"] if second else None
+    if second:
+        _require(reason in ("", "BACKTEST_LOSS", "STRATEGY_REJECTED"), "parent decision")
+        _require(bool(reason) == revising, "revision action")
+        _require(
+            (context.get("parent_feedback") or {}).get("reason")
+            == ("BACKTEST_LOSS" if reason == "BACKTEST_LOSS" else None),
+            "parent feedback reason",
+        )
+    else:
+        _require(not revising and context["parent_topic"] is None, "first proposal")
+    prior = second and reason != "STRATEGY_REJECTED"
+    fields(prior and "strategy" in done, "parent_artifact_digest")
+    if "A04" in calls:
+        request = calls["A04"]
+        proposal = request["context"]
+        version = proposal["parent_version"]
+        _require(
+            request["refs"] == [archive["hypothesis_key"]]
+            and proposal["hypothesis"] == archive["hypothesis"]
+            and proposal["symbol"] == offer["symbol"]
+            and (type(version) is int and version == 1 if prior else version is None),
+            "A04 proposal",
+        )
+        if prior and revising:
+            _require(
+                proposal["parent_spec"]
+                and proposal["parent_hypothesis"] == calls["A02"]["context"]["parent_hypothesis"],
+                "revision parent",
+            )
+        else:
+            _require(
+                "parent_spec" not in proposal and "parent_hypothesis" not in proposal,
+                "unexecuted revision",
+            )
+
+
 def _check_limits(archive):
     limits = MissionLimits(**archive["limits"])
-    required_runs = limits.rounds + (2 if archive.get("revision_probe") is not None else 0)
+    required_runs = limits.rounds + (2 if needs_revision_probe(archive) else 0)
     _require(
         archive["round_no"] <= limits.rounds <= 2
         and limits.concurrency == 1
@@ -258,6 +379,18 @@ def _check_terminal(archive):
         _require(
             status == expected[action] and reason == f"A00_{action}" and codes == [action],
             "decision stop",
+        )
+    elif key == "hypothesis":
+        _require(
+            archive.get("schema") == "AutonomousRoundArchive.v4"
+            and status == "NO_OP"
+            and reason in ("NO_NEW_EVIDENCE", "LEGACY_EVIDENCE_UNKNOWN")
+            and codes == [reason]
+            and archive["hypothesis"]
+            and archive["hypothesis_key"]
+            and archive["lineage_binding"]
+            and archive["lineage"] == [],
+            "hypothesis stop",
         )
     elif key == "risk":
         risk = archive["risk"]
@@ -354,6 +487,47 @@ def _check_offers(archive):
             )
 
 
+def _check_failed_call(archive, node, calls):
+    role = node["owner"]
+    reason = node["terminal_reason"]
+    call = calls.get(role)
+    _require(
+        node.get("role_output") is None
+        and node.get("context") is None
+        and node.get("refs") in (None, []),
+        "failed role output",
+    )
+    if reason in (
+        "ROLE_REJECTED",
+        "STRATEGY_REJECTED",
+        "STRATEGY_RUNTIME_ERROR",
+        "BUDGET_EXHAUSTED",
+    ):
+        failure = reason if reason == "BUDGET_EXHAUSTED" else node["summary"]
+        _require(node["result_digest"] == failure_result(failure).digest, "failed role digest")
+    # A04 checks the two extra training runs before making a model request.
+    if (
+        role == "A04"
+        and archive["decision"]["action"] in ("REVISE", "CHANGE_METHOD")
+        and calls["A00"]["context"]["parent_reason"] == "BACKTEST_LOSS"
+        and archive["limits"]["max_compute_runs"] < archive["round_no"] + 2
+    ):
+        _require(reason == "BUDGET_EXHAUSTED" and call is None, "probe allowance")
+        return
+    if reason == "UNKNOWN_FAULT" and call is None:
+        return
+    _require(call is not None, "missing failed role")
+    if role == "A02" and archive["failure_codes"] == ["HYPOTHESIS_NOT_ALLOWED"]:
+        _require(call["status"] == "SETTLED", "missing host-rejected proposal")
+    if call["status"] == "REJECTED":
+        _require(
+            call["error_code"] == archive["failure_codes"][0] and call["decision"] is None,
+            "rejected role",
+        )
+    else:
+        _require(reason != "BUDGET_EXHAUSTED", "settled over budget")
+
+
 def check_envelope(archive, node_specs, *, historical):
     _require(
         archive["scope"] == "LAB_OFFLINE" and archive["pipeline"] == "AUTONOMOUS_V2",
@@ -408,8 +582,19 @@ def check_envelope(archive, node_specs, *, historical):
     roles = [n["owner"] for n in nodes if n["owner"] in ("A01", "A00", "A02", "A04", "A09")]
     calls = archive["role_calls"]
     _require([call["role"] for call in calls] == roles[: len(calls)], "role order")
+    by_role = {c["role"]: c for c in calls}
     for n in nodes:
-        if n["owner"] in roles and n["state"] == "SUCCEEDED":
+        if n["state"] == "CANCELLED":
+            result = failure_result(f"UPSTREAM_NOT_EXECUTED:{archive['reason']}")
+            _require(
+                n["summary"] == result.summary
+                and n["result_digest"] == result.digest
+                and all(field not in n for field in ("role_output", "refs", "context")),
+                "cancelled node",
+            )
+        elif n["state"] == "FAILED" and n["owner"] in roles and not historical:
+            _check_failed_call(archive, n, by_role)
+        elif n["owner"] in roles and n["state"] == "SUCCEEDED":
             _require(
                 any(c["task_id"] == n["task_id"] and c["status"] == "SETTLED" for c in calls),
                 "missing settled role",
@@ -443,6 +628,8 @@ def check_envelope(archive, node_specs, *, historical):
                     and node["result_digest"] == _digest(call["decision"]),
                     "node decision",
                 )
+            if node["state"] == "SUCCEEDED" and not node["terminal_reason"]:
+                _require(node["context"] is not None, "missing node request")
             if node.get("context") is not None:
                 _require(
                     node["context"] == call["context"] and node["refs"] == call["refs"],
@@ -595,7 +782,13 @@ def check_lineage(archive, parent, *, historical):
         and (protocol is not None) == (nodes["split"]["state"] == "SUCCEEDED"),
         "lineage state",
     )
-    if evaluation is None:
+    if not historical:
+        _check_stage_evidence(archive, nodes, calls)
+    elif evaluation is None:
+        # Old schemas may omit evidence. They cannot claim data for unrun stages.
+        probe = needs_revision_probe(archive)
+        for key in ("revision_probe", "train_data", "snapshot_manifests"):
+            _require((archive.get(key) is not None) == probe, f"historical {key}")
         _require(
             all(
                 archive.get(key) is None
@@ -613,6 +806,11 @@ def check_lineage(archive, parent, *, historical):
             ),
             "unexecuted stage",
         )
+    if nodes["hypothesis"]["state"] == "SUCCEEDED" and nodes["hypothesis"]["terminal_reason"]:
+        # The host stopped after checking the proposal against retained evidence.
+        # No research record was appended in this round.
+        _require(hkey and archive["lineage"] == [] and not protocol, "stopped hypothesis")
+        return
     if not hkey:
         _require(
             archive["lineage"] == [] and not archive.get("parent_artifact_digest"),
