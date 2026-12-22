@@ -12,7 +12,7 @@ import math
 import sqlite3
 from collections.abc import Mapping, Sequence
 from contextlib import closing
-from dataclasses import dataclass, fields
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 from hashlib import sha256
@@ -118,13 +118,13 @@ def _aware(value: object, label: str) -> datetime:
         moment = value
     elif isinstance(value, str):
         try:
-            moment = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+            moment = datetime.fromisoformat(value.strip())
         except ValueError:
             _fail("INVALID_TIME", f"{label} must be an ISO-8601 timestamp")
             raise AssertionError("unreachable")
     else:
         _fail("INVALID_TIME", f"{label} must be a timezone-aware datetime")
-        raise AssertionError("unreachable")
+        raise AssertionError("unreachable")  # noqa: TRY004 - contract error code
     if moment.tzinfo is None or moment.utcoffset() is None:
         _fail("INVALID_TIME", f"{label} must be timezone-aware")
     return moment
@@ -194,9 +194,7 @@ class Opportunity:
         if self.market not in ("STOCK", "FUTURES"):
             _fail("INVALID_MARKET", "market must be STOCK or FUTURES")
         object.__setattr__(self, "pool_ref", _ref(self.pool_ref, "pool_ref"))
-        object.__setattr__(
-            self, "candidate_refs", _refs(self.candidate_refs, "candidate_refs")
-        )
+        object.__setattr__(self, "candidate_refs", _refs(self.candidate_refs, "candidate_refs"))
         object.__setattr__(self, "as_of", _aware(self.as_of, "as_of"))
         object.__setattr__(self, "period", _text(self.period, "period", maximum=16))
         if self.period != "1d":
@@ -286,9 +284,7 @@ def opportunity_from_raw(
         regime=body["regime"],
         quality_flags=_refs(body["quality_flags"], "quality_flags", allow_empty=True),
     )
-    return validate_opportunity(
-        opportunity, allowed_refs=allowed_refs, decision_time=decision_time
-    )
+    return validate_opportunity(opportunity, allowed_refs=allowed_refs, decision_time=decision_time)
 
 
 @dataclass(frozen=True)
@@ -359,7 +355,9 @@ class RejectionReason:
     def __post_init__(self) -> None:
         if not isinstance(self.code, str) or self.code not in REJECTION_CODES:
             _fail("INVALID_REJECTION_CODE", "rejection code is not an allowed structural reason")
-        object.__setattr__(self, "detail", _text(self.detail, "rejected_reasons.detail", maximum=500))
+        object.__setattr__(
+            self, "detail", _text(self.detail, "rejected_reasons.detail", maximum=500)
+        )
 
 
 def _rejection(value: object) -> RejectionReason:
@@ -388,9 +386,7 @@ class ResearchDecision:
     resource_limits: ResourceLimits
 
     def __post_init__(self) -> None:
-        object.__setattr__(
-            self, "decision_id", _text(self.decision_id, "decision_id", maximum=256)
-        )
+        object.__setattr__(self, "decision_id", _text(self.decision_id, "decision_id", maximum=256))
         if not isinstance(self.action, str) or self.action not in DECISION_ACTIONS:
             _fail("INVALID_ACTION", "research action is not allowed")
         alternatives = _refs(self.alternatives, "alternatives", allow_empty=True)
@@ -467,9 +463,7 @@ def research_decision_from_raw(
     )
     if not isinstance(body["rejected_reasons"], Mapping):
         _fail("INVALID_REJECTION", "rejected_reasons must be a mapping")
-    rejected = {
-        key: _rejection(value) for key, value in body["rejected_reasons"].items()
-    }
+    rejected = {key: _rejection(value) for key, value in body["rejected_reasons"].items()}
     decision = ResearchDecision(
         decision_id=body["decision_id"],
         action=body["action"],
@@ -509,7 +503,9 @@ _HYPOTHESIS_CORE = (
     "parameter_space",
     "negative_control",
 )
-_NO_CONTROL = frozenset({"none", "n/a", "na", "null", "无", "无对照", "without control", "no control"})
+_NO_CONTROL = frozenset(
+    {"none", "n/a", "na", "null", "无", "无对照", "without control", "no control"}
+)
 _NO_BENCHMARK = frozenset({"none", "n/a", "na", "null", "无"})
 _NO_FALSIFIER = frozenset(
     {
@@ -889,7 +885,9 @@ def _claim(value: object) -> EvidenceClaim:
     return EvidenceClaim(
         topic=value["topic"],
         conclusion=conclusion,
-        evidence_refs=_refs(value.get("evidence_refs", ()), "claim evidence_refs", allow_empty=True),
+        evidence_refs=_refs(
+            value.get("evidence_refs", ()), "claim evidence_refs", allow_empty=True
+        ),
         agent_id=value.get("agent_id"),
         round=value.get("round", 1),
     )
@@ -1203,8 +1201,7 @@ def _validate_lineage_links(records: Sequence[LineageRecord]) -> None:
                     code="LINEAGE_LINK_MISMATCH",
                 )
         elif (
-            record.stage
-            in (LineageStage.HYPOTHESIS.value, LineageStage.PROTOCOL.value)
+            record.stage in (LineageStage.HYPOTHESIS.value, LineageStage.PROTOCOL.value)
             and record.payload["hypothesis_id"] != record.hypothesis_id
         ):
             raise LineageRejected(
@@ -1213,26 +1210,35 @@ def _validate_lineage_links(records: Sequence[LineageRecord]) -> None:
             )
     hypothesis = payloads.get(LineageStage.HYPOTHESIS.value)
     protocol = payloads.get(LineageStage.PROTOCOL.value)
-    if hypothesis is not None and protocol is not None:
-        if hypothesis["hypothesis_id"] != protocol["hypothesis_id"]:
-            raise LineageRejected(
-                "PROTOCOL hypothesis_id must match HYPOTHESIS",
-                code="LINEAGE_LINK_MISMATCH",
-            )
+    if (
+        hypothesis is not None
+        and protocol is not None
+        and hypothesis["hypothesis_id"] != protocol["hypothesis_id"]
+    ):
+        raise LineageRejected(
+            "PROTOCOL hypothesis_id must match HYPOTHESIS",
+            code="LINEAGE_LINK_MISMATCH",
+        )
     strategy = payloads.get(LineageStage.STRATEGY_PARAMS.value)
-    if protocol is not None and strategy is not None:
-        if strategy["protocol_id"] != protocol["protocol_id"]:
-            raise LineageRejected(
-                "STRATEGY_PARAMS protocol_id must match PROTOCOL",
-                code="LINEAGE_LINK_MISMATCH",
-            )
+    if (
+        protocol is not None
+        and strategy is not None
+        and strategy["protocol_id"] != protocol["protocol_id"]
+    ):
+        raise LineageRejected(
+            "STRATEGY_PARAMS protocol_id must match PROTOCOL",
+            code="LINEAGE_LINK_MISMATCH",
+        )
     result = payloads.get(LineageStage.RESULT.value)
-    if strategy is not None and result is not None:
-        if result["strategy_id"] != strategy["strategy_id"]:
-            raise LineageRejected(
-                "RESULT strategy_id must match STRATEGY_PARAMS",
-                code="LINEAGE_LINK_MISMATCH",
-            )
+    if (
+        strategy is not None
+        and result is not None
+        and result["strategy_id"] != strategy["strategy_id"]
+    ):
+        raise LineageRejected(
+            "RESULT strategy_id must match STRATEGY_PARAMS",
+            code="LINEAGE_LINK_MISMATCH",
+        )
 
 
 def _parse_lineage_rows(rows: Sequence[Sequence[object]]) -> tuple[LineageRecord, ...]:
@@ -1251,9 +1257,7 @@ def _parse_lineage_rows(rows: Sequence[Sequence[object]]) -> tuple[LineageRecord
                 body, object_pairs_hook=_unique_fields, parse_constant=_reject_constant
             )
         except (ValueError, TypeError, HypothesisContractRejected):
-            raise LineageRejected(
-                "stored payload is not valid JSON", code="TAMPERED"
-            ) from None
+            raise LineageRejected("stored payload is not valid JSON", code="TAMPERED") from None
         if not isinstance(parsed, dict) or not parsed:
             raise LineageRejected("stored payload is missing", code="TAMPERED")
         expected = _canonical_json(parsed)
@@ -1269,9 +1273,7 @@ def _parse_lineage_rows(rows: Sequence[Sequence[object]]) -> tuple[LineageRecord
         except (TypeError, ValueError):
             raise LineageRejected("stored timestamp is invalid", code="TAMPERED") from None
         if moment.tzinfo is None or moment.utcoffset() is None:
-            raise LineageRejected(
-                "stored timestamp is not timezone-aware", code="TAMPERED"
-            )
+            raise LineageRejected("stored timestamp is not timezone-aware", code="TAMPERED")
         payload = _lineage_payload(LineageStage(stage), parsed)
         records.append(
             LineageRecord(
@@ -1296,8 +1298,7 @@ def _payload_digest(digest: object, payload: object) -> tuple[str, str]:
     if not isinstance(digest, str):
         raise LineageRejected("payload_digest must be a string", code="INVALID_DIGEST")
     value = digest.strip().lower()
-    if value.startswith("sha256:"):
-        value = value[len("sha256:") :]
+    value = value.removeprefix("sha256:")
     if len(value) != 64 or any(ch not in "0123456789abcdef" for ch in value):
         raise LineageRejected("payload_digest must be a SHA-256 hex digest", code="INVALID_DIGEST")
     canonical = _canonical_json(payload)
@@ -1407,9 +1408,7 @@ def record_lineage(
     )
 
 
-def load_lineage(
-    database: Path | str, hypothesis_id: object
-) -> tuple[LineageRecord, ...]:
+def load_lineage(database: Path | str, hypothesis_id: object) -> tuple[LineageRecord, ...]:
     """Read all stages for one hypothesis, rejecting tampered payloads or digests."""
     hypothesis = _text(hypothesis_id, "hypothesis_id", maximum=256)
     path = Path(database)
@@ -1433,14 +1432,15 @@ def load_lineage(
 
 
 __all__ = [
+    "DECISION_ACTIONS",
+    "HYPOTHESIS_DIRECTIONS",
+    "LINEAGE_REQUIRED_FIELDS",
+    "REJECTION_CODES",
     "AvailabilityResult",
     "BoundedDiscussionResult",
-    "DECISION_ACTIONS",
     "EvidenceClaim",
-    "HYPOTHESIS_DIRECTIONS",
     "Hypothesis",
     "HypothesisContractRejected",
-    "LINEAGE_REQUIRED_FIELDS",
     "LineageConflict",
     "LineageRecord",
     "LineageRejected",
@@ -1449,7 +1449,6 @@ __all__ = [
     "ObservedFact",
     "Opportunity",
     "OpportunityScore",
-    "REJECTION_CODES",
     "RankedOpportunity",
     "RejectionReason",
     "ResearchDecision",

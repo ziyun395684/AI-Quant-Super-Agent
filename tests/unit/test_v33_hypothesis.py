@@ -109,9 +109,7 @@ def _decision_raw(**overrides):
         "action": "NEW_TOPIC",
         "selected_ref": "cand:B",
         "alternatives": ["cand:A", "cand:B"],
-        "rejected_reasons": {
-            "cand:A": {"code": "HIGHER_COST", "detail": "换手与费用明显更高"}
-        },
+        "rejected_reasons": {"cand:A": {"code": "HIGHER_COST", "detail": "换手与费用明显更高"}},
         "memory_refs": ["memory:prior-1"],
         "expected_information": 0.6,
         "cost_ceiling": 2.0,
@@ -141,7 +139,9 @@ def _hypothesis_raw(**overrides):
 
 
 def _opportunity():
-    return opportunity_from_raw(_opportunity_raw(), allowed_refs=ALLOWED_REFS, decision_time=DECISION_TIME)
+    return opportunity_from_raw(
+        _opportunity_raw(), allowed_refs=ALLOWED_REFS, decision_time=DECISION_TIME
+    )
 
 
 def _score(opportunity, *, novelty, testability, cost, expected_information, sample_reason=None):
@@ -218,9 +218,7 @@ def test_v33_t13_decision_rejects_auto_first_winner_missing_reason_and_missing_s
             _decision_raw(
                 alternatives=["cand:A", "cand:B", "cand:C"],
                 selected_ref="cand:A",
-                rejected_reasons={
-                    "cand:B": {"code": "LOWER_NOVELTY", "detail": "与已有题目重复"}
-                },
+                rejected_reasons={"cand:B": {"code": "LOWER_NOVELTY", "detail": "与已有题目重复"}},
             ),
             allowed_refs=ALLOWED_REFS,
             resource_limits=RESOURCE_LIMITS,
@@ -254,7 +252,9 @@ def test_v33_t13_decision_requires_explicit_selected_ref_and_allows_none_for_no_
     _rejects(
         "MISSING_REJECTION_REASON",
         lambda: research_decision_from_raw(
-            _decision_raw(action="NO_OP", selected_ref=None, alternatives=["cand:C"], rejected_reasons={}),
+            _decision_raw(
+                action="NO_OP", selected_ref=None, alternatives=["cand:C"], rejected_reasons={}
+            ),
             allowed_refs=ALLOWED_REFS,
             resource_limits=RESOURCE_LIMITS,
         ),
@@ -266,9 +266,7 @@ def test_v33_t13_decision_rejects_high_return_as_only_reason():
         "INVALID_REJECTION_CODE",
         lambda: research_decision_from_raw(
             _decision_raw(
-                rejected_reasons={
-                    "cand:A": {"code": "HIGHER_RETURN", "detail": "首位预期收益更高"}
-                }
+                rejected_reasons={"cand:A": {"code": "HIGHER_RETURN", "detail": "首位预期收益更高"}}
             ),
             allowed_refs=ALLOWED_REFS,
             resource_limits=RESOURCE_LIMITS,
@@ -285,9 +283,7 @@ def test_v33_t13_decision_rejects_high_return_as_only_reason():
         "NO_EVIDENCE",
     ):
         decision = research_decision_from_raw(
-            _decision_raw(
-                rejected_reasons={"cand:A": {"code": code, "detail": "结构性理由"}}
-            ),
+            _decision_raw(rejected_reasons={"cand:A": {"code": code, "detail": "结构性理由"}}),
             allowed_refs=ALLOWED_REFS,
             resource_limits=RESOURCE_LIMITS,
         )
@@ -348,18 +344,21 @@ def test_v33_t13_decision_rejects_fake_references_and_illegal_cost():
             resource_limits=RESOURCE_LIMITS,
         ),
     )
-    assert ResearchDecision(
-        decision_id="DEC-1",
-        action="STOP",
-        selected_ref=None,
-        alternatives=(),
-        rejected_reasons={},
-        memory_refs=(),
-        expected_information=0.0,
-        cost_ceiling=0.0,
-        change_from_parent=None,
-        resource_limits=RESOURCE_LIMITS,
-    ).selected_ref is None
+    assert (
+        ResearchDecision(
+            decision_id="DEC-1",
+            action="STOP",
+            selected_ref=None,
+            alternatives=(),
+            rejected_reasons={},
+            memory_refs=(),
+            expected_information=0.0,
+            cost_ceiling=0.0,
+            change_from_parent=None,
+            resource_limits=RESOURCE_LIMITS,
+        ).selected_ref
+        is None
+    )
 
 
 def test_v33_t13_decision_rejects_host_resource_limit_breaches():
@@ -450,9 +449,7 @@ def test_v33_t13_required_allowed_refs_rejects_omission_and_fake_references():
     with pytest.raises(TypeError):
         research_decision_from_raw(_decision_raw())  # type: ignore[call-arg]
     with pytest.raises(TypeError):
-        research_decision_from_raw(
-            _decision_raw(), allowed_refs=ALLOWED_REFS
-        )  # type: ignore[call-arg]
+        research_decision_from_raw(_decision_raw(), allowed_refs=ALLOWED_REFS)  # type: ignore[call-arg]
     _rejects(
         "REFERENCE_NOT_ALLOWED",
         lambda: validate_hypothesis(hypothesis, allowed_refs=("feat:ret5",)),
@@ -489,9 +486,7 @@ def test_v33_t13_opportunity_rejects_invalid_references_future_and_shape():
     _rejects(
         "NO_EVIDENCE",
         lambda: opportunity_from_raw(
-            _opportunity_raw(
-                observed_facts=[{"text": "无证据事实", "evidence_refs": []}]
-            ),
+            _opportunity_raw(observed_facts=[{"text": "无证据事实", "evidence_refs": []}]),
             allowed_refs=ALLOWED_REFS,
             decision_time=DECISION_TIME,
         ),
@@ -611,9 +606,7 @@ def test_v33_t13_a07_policy_risk_rejects_live_real_transport_and_restricted_blin
 def test_v33_t13_hypothesis_rejects_missing_falsifier_benchmark_control_and_bad_shape():
     _rejects(
         "INVALID_FIELD",
-        lambda: hypothesis_from_raw(
-            _hypothesis_raw(falsifier=""), allowed_refs=ALLOWED_REFS
-        ),
+        lambda: hypothesis_from_raw(_hypothesis_raw(falsifier=""), allowed_refs=ALLOWED_REFS),
     )
     missing = _hypothesis_raw()
     del missing["falsifier"]
@@ -623,9 +616,7 @@ def test_v33_t13_hypothesis_rejects_missing_falsifier_benchmark_control_and_bad_
     )
     _rejects(
         "BENCHMARK_REQUIRED",
-        lambda: hypothesis_from_raw(
-            _hypothesis_raw(benchmark="NONE"), allowed_refs=ALLOWED_REFS
-        ),
+        lambda: hypothesis_from_raw(_hypothesis_raw(benchmark="NONE"), allowed_refs=ALLOWED_REFS),
     )
     _rejects(
         "NEGATIVE_CONTROL_REQUIRED",
@@ -648,21 +639,15 @@ def test_v33_t13_hypothesis_rejects_missing_falsifier_benchmark_control_and_bad_
     )
     _rejects(
         "INVALID_DIRECTION",
-        lambda: hypothesis_from_raw(
-            _hypothesis_raw(direction="FLAT"), allowed_refs=ALLOWED_REFS
-        ),
+        lambda: hypothesis_from_raw(_hypothesis_raw(direction="FLAT"), allowed_refs=ALLOWED_REFS),
     )
     _rejects(
         "INVALID_HOLDING",
-        lambda: hypothesis_from_raw(
-            _hypothesis_raw(holding=0), allowed_refs=ALLOWED_REFS
-        ),
+        lambda: hypothesis_from_raw(_hypothesis_raw(holding=0), allowed_refs=ALLOWED_REFS),
     )
     _rejects(
         "INVALID_HOLDING",
-        lambda: hypothesis_from_raw(
-            _hypothesis_raw(holding=True), allowed_refs=ALLOWED_REFS
-        ),
+        lambda: hypothesis_from_raw(_hypothesis_raw(holding=True), allowed_refs=ALLOWED_REFS),
     )
     _rejects(
         "EMPTY_REFS",
@@ -672,9 +657,7 @@ def test_v33_t13_hypothesis_rejects_missing_falsifier_benchmark_control_and_bad_
     )
     _rejects(
         "UNKNOWN_OR_MISSING_FIELD",
-        lambda: hypothesis_from_raw(
-            {**_hypothesis_raw(), "unknown": 1}, allowed_refs=ALLOWED_REFS
-        ),
+        lambda: hypothesis_from_raw({**_hypothesis_raw(), "unknown": 1}, allowed_refs=ALLOWED_REFS),
     )
     _rejects(
         "INVALID_PAYLOAD",
@@ -685,9 +668,7 @@ def test_v33_t13_hypothesis_rejects_missing_falsifier_benchmark_control_and_bad_
     )
     _rejects(
         "REFERENCE_NOT_ALLOWED",
-        lambda: hypothesis_from_raw(
-            _hypothesis_raw(), allowed_refs=("feat:ret5",)
-        ),
+        lambda: hypothesis_from_raw(_hypothesis_raw(), allowed_refs=("feat:ret5",)),
     )
 
 
@@ -763,17 +744,13 @@ def test_v33_t13_title_only_derivation_is_rejected_and_title_is_not_in_key():
     assert not material_change(parent, child_without_parent)
     _rejects(
         "TITLE_ONLY_DERIVATION",
-        lambda: hypothesis_from_raw(
-            child_raw, parent=parent, allowed_refs=ALLOWED_REFS
-        ),
+        lambda: hypothesis_from_raw(child_raw, parent=parent, allowed_refs=ALLOWED_REFS),
     )
     changed_raw = _hypothesis_raw(
         title="量能确认的放量突破延续",
         falsifier="若未来 10 个交易日扣费后相对基准超额收益不大于 0，则假设不成立",
     )
-    changed = hypothesis_from_raw(
-        changed_raw, parent=parent, allowed_refs=ALLOWED_REFS
-    )
+    changed = hypothesis_from_raw(changed_raw, parent=parent, allowed_refs=ALLOWED_REFS)
     assert material_change(parent, changed)
     assert hypothesis_key(changed) != hypothesis_key(parent)
     assert isinstance(parent, Hypothesis)
@@ -844,8 +821,6 @@ def test_v33_t13_unknown_cost_and_missing_sample_require_explicit_reasons():
 
 
 def test_v33_t13_ranking_uses_novelty_testability_cost_and_expected_information():
-    opportunity = _opportunity()
-
     def build(identifier: str, **kwargs):
         raw = _opportunity_raw(opportunity_id=identifier)
         item = opportunity_from_raw(raw, allowed_refs=ALLOWED_REFS, decision_time=DECISION_TIME)
@@ -924,12 +899,8 @@ def test_v33_t13_discussion_triggers_on_refs_or_opposite_conclusions_and_caps_at
     claims = [
         EvidenceClaim("AAA 突破", "后续上涨", ("evidence:a",), AgentId.A01, round=1),
         EvidenceClaim("AAA 突破", "后续下跌", ("evidence:b",), AgentId.A02, round=1),
-        EvidenceClaim(
-            "AAA 突破", "后续上涨", ("evidence:a", "evidence:c"), AgentId.A01, round=2
-        ),
-        EvidenceClaim(
-            "AAA 突破", "后续下跌", ("evidence:b", "evidence:d"), AgentId.A02, round=2
-        ),
+        EvidenceClaim("AAA 突破", "后续上涨", ("evidence:a", "evidence:c"), AgentId.A01, round=2),
+        EvidenceClaim("AAA 突破", "后续下跌", ("evidence:b", "evidence:d"), AgentId.A02, round=2),
     ]
     database = work_tmp / "discussion.sqlite3"
     result = bounded_discussion(
@@ -1059,12 +1030,8 @@ def test_v33_t13_lineage_five_stage_roundtrip_rejects_tampering_and_duplicate(wo
     recorded = _record_all_lineage(database)
     loaded = load_lineage(database, "HYP-1")
     assert len(loaded) == 5
-    assert [record.stage for record in loaded] == [
-        stage.value for stage, _ in _LINEAGE_PAYLOADS
-    ]
-    assert [record.payload for record in loaded] == [
-        payload for _, payload in _LINEAGE_PAYLOADS
-    ]
+    assert [record.stage for record in loaded] == [stage.value for stage, _ in _LINEAGE_PAYLOADS]
+    assert [record.payload for record in loaded] == [payload for _, payload in _LINEAGE_PAYLOADS]
     assert [record.payload_digest for record in loaded] == [
         record.payload_digest for record in recorded
     ]
@@ -1322,17 +1289,13 @@ def test_v33_t13_lineage_rejects_missing_ids_bad_stage_order_and_missing_payload
         (LineageStage.RESULT, "ledger_ref"),
     ],
 )
-def test_v33_t13_lineage_rejects_missing_stage_payload_fields(
-    work_tmp, stage, missing_field
-):
+def test_v33_t13_lineage_rejects_missing_stage_payload_fields(work_tmp, stage, missing_field):
     database = work_tmp / f"missing-{stage.value}-{missing_field}.sqlite3"
     index = [candidate for candidate, _ in _LINEAGE_PAYLOADS].index(stage)
     for prior_stage, prior_payload in _LINEAGE_PAYLOADS[:index]:
         _record_stage(database, prior_stage, prior_payload)
     malformed = {
-        key: value
-        for key, value in _LINEAGE_PAYLOADS[index][1].items()
-        if key != missing_field
+        key: value for key, value in _LINEAGE_PAYLOADS[index][1].items() if key != missing_field
     }
     _rejects(
         "INVALID_PAYLOAD",
@@ -1462,22 +1425,15 @@ def test_v33_t13_lineage_load_rejects_row_link_mismatch(work_tmp, column, value)
         (LineageStage.RESULT, {"strategy_id": "STRAT-2"}),
     ],
 )
-def test_v33_t13_lineage_load_rejects_payload_link_mismatch(
-    work_tmp, stage, changes
-):
+def test_v33_t13_lineage_load_rejects_payload_link_mismatch(work_tmp, stage, changes):
     database = work_tmp / f"lineage-load-payload-{stage.value}.sqlite3"
     _record_all_lineage(database)
-    original = next(
-        payload for candidate, payload in _LINEAGE_PAYLOADS if candidate is stage
-    )
+    original = next(payload for candidate, payload in _LINEAGE_PAYLOADS if candidate is stage)
     tampered = {**original, **changes}
-    body = json.dumps(
-        tampered, sort_keys=True, separators=(",", ":"), ensure_ascii=True
-    )
+    body = json.dumps(tampered, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     with closing(sqlite3.connect(database)) as conn:
         conn.execute(
-            "UPDATE m04_hypothesis_lineage SET payload=?, payload_digest=? "
-            "WHERE stage=?",
+            "UPDATE m04_hypothesis_lineage SET payload=?, payload_digest=? WHERE stage=?",
             (body, _digest(tampered), stage.value),
         )
         conn.commit()
@@ -1490,9 +1446,7 @@ def test_v33_t13_lineage_load_rejects_tampered_missing_payload_fields(work_tmp):
     database = work_tmp / "lineage-load-missing.sqlite3"
     _record_all_lineage(database)
     tampered = {"hypothesis_id": "HYP-1"}
-    body = json.dumps(
-        tampered, sort_keys=True, separators=(",", ":"), ensure_ascii=True
-    )
+    body = json.dumps(tampered, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     with closing(sqlite3.connect(database)) as conn:
         conn.execute(
             "UPDATE m04_hypothesis_lineage SET payload=?, payload_digest=? "
@@ -1516,9 +1470,7 @@ def test_v33_t13_lineage_load_closes_database_handle_for_directory_cleanup(work_
         _record_all_lineage(database)
         protocol_payload = _LINEAGE_PAYLOADS[2][1]
         tampered = {**protocol_payload, "protocol_id": "PROTO-2"}
-        body = json.dumps(
-            tampered, sort_keys=True, separators=(",", ":"), ensure_ascii=True
-        )
+        body = json.dumps(tampered, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
         with closing(sqlite3.connect(database)) as conn:
             conn.execute(
                 "UPDATE m04_hypothesis_lineage SET payload=?, payload_digest=? "
