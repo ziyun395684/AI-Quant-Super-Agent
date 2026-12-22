@@ -3,7 +3,7 @@
 Each round is a new nine-node DAG recorded through the task request journal and
 the synthetic agent dispatcher. A round fixes the hypothesis and search scope
 before the strategy spec is written, seals one candidate before OOS exposure and
-only lets a diagnosed strategy rejection trigger a second round on unconsumed
+checks proposed method changes on training data before a fresh round of
 data. Unknown faults stop. Frozen role responses can be replayed without any
 transport or model call.
 """
@@ -49,9 +49,10 @@ from poc.research.hypothesis_contract import (
     hypothesis_from_raw,
     hypothesis_key,
     load_lineage,
-    opportunity_from_raw,
+    nominated_opportunities,
     record_lineage,
     research_decision_from_raw,
+    validate_topic_choice,
 )
 from poc.research.lab_stock_scan import StockOpportunity, scan_lab_stocks
 from poc.research.local_strategy_registry import LocalStrategyRegistry, StrategyArtifactV2
@@ -263,6 +264,83 @@ def _final_parameters(spec: Mapping[str, object], hypothesis: object) -> dict[st
         "holding_sessions": int(hypothesis.holding),
         "hypothesis_parameters": dict(hypothesis.parameter_space),
     }
+
+
+def _training_data(stage):
+    candidate = stage["candidate"]
+    return {
+        "symbol": candidate.symbol,
+        "sessions": [_iso(day) for day in stage["train_sessions"]],
+        "snapshot_refs": list(candidate.snapshot_refs),
+    }
+
+
+def _mission_config() -> ReplayConfig:
+    return ReplayConfig(
+        initial_cash=10_000_000, initial_units=0, lot_size=100,
+        max_portfolio_units=100_000, max_single_units=100_000, price_field="close",
+    )
+
+
+def revision_probe(parent_spec, parent_hypothesis, spec, hypothesis, bars, scope):
+    """Reject inert edits, including signals masked by higher priority exits.
+
+    Compare positions and next-close targets from one fixed training window
+    before OOS access. Keep the normalized spec digests and signals for audit.
+    """
+    def trace(expression, raw):
+        compiled = compile_strategy_spec(expression)
+        result = replay_strategy(
+            compiled, bars, _mission_config(), costs=CostModel(0, 0),
+            hypothesis=hypothesis_from_raw(raw, allowed_refs=AUTHORIZED_FEATURES),
+            scope=scope,
+        )
+        return [
+            {
+                "entry": row["evaluation"]["entry_hit"],
+                "exit": row["evaluation"]["exit_hit"],
+                "units": row["units"],
+                "target": row["pending_target_units"],
+            }
+            for row in result.rows
+        ]
+
+    before = trace(parent_spec, parent_hypothesis)
+    after = trace(spec, hypothesis)
+    return {
+        "parent_spec_digest": strategy_digest(parent_spec),
+        "spec_digest": strategy_digest(spec),
+        "train_bars_digest": _hex(_canon(bars)),
+        "parent": before, "revision": after,
+        "changed": any(
+            (left["units"], left["target"]) != (right["units"], right["target"])
+            for left, right in zip(before, after, strict=True)
+        ),
+    }
+
+
+def _verify_revision(archive, train_bars, spec, scope):
+    """Compare both strategies on the same verified training data, never OOS."""
+    a04 = next(call for call in archive["role_calls"] if call["role"] == "A04")
+    context = a04["context"]
+    strategy = archive.get("strategy") or {}
+    if (context.get("hypothesis") != archive["hypothesis"]
+            or context.get("action") != archive["decision"]["action"]
+            or context.get("change_from_parent") != archive["decision"]["change_from_parent"]
+            or (strategy and context.get("parent_version") != strategy["parent_version"])):
+        raise ValueError("frozen A04 proposal mismatch")
+    revising = context["action"] in ("REVISE", "CHANGE_METHOD") and context.get("parent_version")
+    if not revising:
+        if archive.get("revision_probe") is not None:
+            raise ValueError("unexpected frozen revision probe")
+        return
+    expected = revision_probe(
+        context["parent_spec"], context["parent_hypothesis"], spec, archive["hypothesis"],
+        train_bars, scope,
+    )
+    if (_canon(expected) != _canon(archive.get("revision_probe"))
+            or expected["changed"] != (archive["reason"] != "INEFFECTIVE_REVISION")):
+        raise ValueError("frozen revision probe mismatch")
 
 
 def _parse_time(value: object, label: str) -> datetime:
@@ -576,7 +654,9 @@ def _replay_frozen_round(archive, parent):
         bars_digest = _hex(_canon(bars))
         if bars_digest != evaluation.get("bars_digest"):
             raise ValueError("frozen bars digest mismatch")
-        check_snapshots(archive, historical=historical)
+        train_bars = check_snapshots(archive, historical=historical)
+        if train_bars is not None:
+            _verify_revision(archive, train_bars, spec, scope)
         check_execution(archive, parent, historical=historical)
         result = replay_strategy(
             compiled,
@@ -645,8 +725,14 @@ def _replay_frozen_round(archive, parent):
     elif evaluation is not None:
         raise ValueError("frozen evaluation must be a mapping")
     else:
-        if archive.get("strategy") is not None:
+        if any(archive.get(key) is not None for key in ("strategy", "candidate", "candidate_id")):
             raise ValueError("frozen strategy without an evaluation")
+        if archive["reason"] == "INEFFECTIVE_REVISION" or archive.get("revision_probe") is not None:
+            scope = search_scope()
+            if _canon(archive["search_scope"]) != _canon(_scope_document(scope)):
+                raise ValueError("frozen search scope mismatch")
+            train_bars = check_snapshots(archive, historical=False)
+            _verify_revision(archive, train_bars, validated["A04"], scope)
         if archive.get("feedback") is not None:
             raise ValueError("frozen archive without an evaluation cannot carry feedback")
     return {
@@ -751,7 +837,7 @@ class AutonomousMission:
             ).mappings().all()
         return [dict(row) for row in rows]
 
-    def _archive(self, round_no: int) -> dict[str, object]:
+    def _archive(self, round_no: int, receipt: str) -> dict[str, object]:
         key = self._mission_id if round_no == 1 else f"r2:{self._mission_id}"
         with self._journal.engine.connect() as conn:
             row = conn.execute(
@@ -760,7 +846,7 @@ class AutonomousMission:
             ).one_or_none()
         if row is None:
             raise KeyError("round archive not published")
-        if sha256(row.payload).hexdigest() != row.digest:
+        if sha256(row.payload).hexdigest() != row.digest or row.digest != receipt:
             raise ValueError("round archive evidence mismatch")
         return {"digest": row.digest, "archive": json.loads(row.payload)}
 
@@ -819,7 +905,7 @@ class AutonomousMission:
             if int(last["round_no"]) >= self._limits.rounds:
                 return self.status()
             if last["status"] == "BACKTESTED":
-                stored = self._archive(int(last["round_no"]))
+                stored = self._archive(int(last["round_no"]), last["archive_digest"])
                 archive = stored["archive"]
                 summary = (archive.get("evaluation") or {}).get("summary") or {
                     "net_return": "0",
@@ -851,7 +937,7 @@ class AutonomousMission:
                 }
             elif last["status"] == "FAILED" and next_round_policy(str(last["reason"]))["continue"]:
                 policy = next_round_policy(str(last["reason"]))
-                stored = self._archive(int(last["round_no"]))
+                stored = self._archive(int(last["round_no"]), last["archive_digest"])
                 archive = stored["archive"]
                 round_no = int(last["round_no"]) + 1
                 parent = {
@@ -1308,64 +1394,74 @@ class AutonomousMission:
                 status="NO_OP", reason="NO_OPPORTUNITY", codes=("NO_OPPORTUNITY",),
                 ok=True, summary="NO_OPPORTUNITY", role_output=body,
             )
-        candidate = scan.candidates[0]
+        candidates = {f"TOPIC-{item.symbol}": item for item in scan.candidates}
         body = {
             "ref": ref, "status": "AVAILABLE", "quality_flags": [],
             "reason_codes": [], "window": window,
         }
         validate_decision(AgentId.A03, body, refs, context)
         stage.update(
-            scan=scan, candidate=candidate, window=window,
+            scan=scan, candidates=candidates, window=window,
             window_context=context, window_ref=ref,
             train_sessions=train, oos_sessions=oos,
         )
         digest = _hex(_canon({
-            "pool_ref": self._pool_ref, "symbol": candidate.symbol,
-            "data_digest": candidate.data_digest,
-            "snapshot_refs": list(candidate.snapshot_refs),
+            "pool_ref": self._pool_ref,
+            "data_digests": {key: item.data_digest for key, item in candidates.items()},
         }))
-        return digest, f"POOL_AVAILABLE:{candidate.symbol}:{len(scan.candidates)}", body, refs, context
+        return digest, f"POOL_AVAILABLE:{len(candidates)}", body, refs, context
 
     def _node_opportunity(self, round_no, seq, task_id, train, stage, calls):
-        candidate: StockOpportunity = stage["candidate"]  # type: ignore[assignment]
-        refs = tuple(candidate.snapshot_refs) + (
+        # Send only the last few approved snapshots; the entire selected
+        # training window is frozen into the protocol after A00 chooses.
+        candidates = [
+            {
+                "topic_ref": topic, "symbol": item.symbol,
+                "snapshot_refs": list(item.snapshot_refs[-3:]),
+                "close_change": str(item.close_change), "volume_change": str(item.volume_change),
+            }
+            for topic, item in stage["candidates"].items()
+        ]
+        refs = tuple(ref for item in candidates for ref in item["snapshot_refs"]) + (
             "volume_lots", "close", "open", "high", "low", self._pool_ref,
         )
         context: dict[str, object] = {
             "decision_time": _iso(train[-1]), "market": "STOCK", "period": "1d",
-            "pool_ref": self._pool_ref,
+            "pool_ref": self._pool_ref, "candidates": candidates,
         }
-        reply = self._model(
-            round_no, seq, task_id, AgentId.A01, refs, context, calls
-        )
+        reply = self._model(round_no, seq, task_id, AgentId.A01, refs, context, calls)
         body = reply.decision
-        try:
-            opportunity = opportunity_from_raw(
-                body, allowed_refs=refs, decision_time=context["decision_time"]
-            )
-        except HypothesisContractRejected as exc:
-            raise ResearchRoleV2Rejected(str(exc), exc.code) from None
-        snapshot_refs = set(candidate.snapshot_refs)
-        if not set(opportunity.candidate_refs) <= snapshot_refs:
-            raise _NodeAbort(
-                status="FAILED", reason="ROLE_REJECTED",
-                codes=("OPPORTUNITY_NOT_AVAILABLE",), ok=False,
-                summary="OPPORTUNITY_NOT_AVAILABLE", role_output=body,
-                top_task=task_id,
-            )
-        stage.update(opportunity=body, opportunity_obj=opportunity)
+        nominations = nominated_opportunities(
+            body, candidates=candidates, allowed_refs=refs, pool_ref=self._pool_ref,
+            decision_time=context["decision_time"],
+        )
+        stage.update(opportunity=body, nominations=nominations)
         digest = _hex(_canon(body))
-        return digest, f"OPPORTUNITY:{opportunity.opportunity_id}:{candidate.symbol}", body, refs, context
+        return digest, f"OPPORTUNITIES:{len(nominations)}", body, refs, context
 
     def _node_decision(self, round_no, seq, task_id, train, parent, stage, calls):
-        opportunity = stage["opportunity_obj"]
-        symbol = stage["candidate"].symbol  # type: ignore[union-attr]
+        candidates = stage["candidates"]
+        nominations = stage["nominations"]
         parent_ref = str(parent["archive_digest"]) if parent else None
-        refs: tuple[str, ...] = (
-            f"TOPIC-{symbol}", "METHOD-VOLUME-FILTER", opportunity.opportunity_id,
-            *((parent_ref,) if parent_ref else ()),
+        parent_topic = (parent.get("parent_decision") or {}).get("selected_ref") if parent else None
+        offers = [
+            {
+                "topic_ref": topic, "symbol": item.symbol,
+                "opportunity_id": nominations[topic].opportunity_id,
+                "fact": nominations[topic].observed_facts[0].text,
+                "evidence_ref": nominations[topic].observed_facts[0].evidence_refs[0],
+                "features": list(nominations[topic].feature_refs),
+                "close_change": str(item.close_change), "volume_change": str(item.volume_change),
+            }
+            for topic, item in candidates.items()
+        ]
+        refs = (
+            *candidates, *(item["opportunity_id"] for item in offers),
+            *(item["evidence_ref"] for item in offers),
+            *((parent_ref, "METHOD-VOLUME-FILTER") if parent_ref else ()),
         )
         context: dict[str, object] = {
+            "opportunities": offers, "parent_topic": parent_topic,
             "decision_time": _iso(train[-1]),
             "resource_limits": {
                 "max_cost_ceiling": float(self._limits.cost_minor),
@@ -1399,6 +1495,8 @@ class AutonomousMission:
                 codes=(decision.action,), ok=True, digest=digest,
                 summary=f"A00_{decision.action}", role_output=body,
             )
+        topic = validate_topic_choice(decision, tuple(candidates), parent_topic=parent_topic)
+        stage.update(candidate=candidates[topic], opportunity_obj=nominations[topic])
         return digest, f"DECISION:{decision.action}:{decision.selected_ref}", body, refs, context
 
     def _node_hypothesis(
@@ -1429,6 +1527,11 @@ class AutonomousMission:
             "decision_time": _iso(train[-1]), "market": "STOCK",
             "round_no": round_no,
             "require_material_change": require_change,
+            "symbol": stage["candidate"].symbol,
+            "action": decision.action, "change_from_parent": decision.change_from_parent,
+            "parent_reason": parent.get("reason") if parent else None,
+            "observed_fact": opportunity.observed_facts[0].text,
+            "evidence_refs": list(opportunity.observed_facts[0].evidence_refs),
         }
         if isinstance(parent_raw, Mapping):
             context["parent_hypothesis"] = dict(parent_raw)
@@ -1553,7 +1656,21 @@ class AutonomousMission:
         context: dict[str, object] = {
             "market": "STOCK", "period": "1d", "execution_ref": "next-close-v2",
             "repair": bool(round_no > 1),
+            "symbol": stage["candidate"].symbol,
+            "hypothesis": stage["hypothesis_raw"],
+            "action": stage["decision_action"],
+            "change_from_parent": stage["decision_obj"].change_from_parent,
+            "parent_reason": parent.get("reason") if parent else None,
+            "parent_version": parent_version,
         }
+        revising = stage["decision_action"] in ("REVISE", "CHANGE_METHOD")
+        if revising and parent_version is not None:
+            context.update(
+                parent_spec=parent_strategy["spec"],
+                parent_hypothesis=parent["parent_hypothesis"],
+            )
+            if self._limits.max_compute_runs < round_no + 2:
+                raise RoleBudgetExhausted("insufficient training probe allowance")
         try:
             reply = self._model(
                 round_no, seq, task_id, AgentId.A04, refs, context, calls
@@ -1566,6 +1683,22 @@ class AutonomousMission:
         spec = reply.decision
         compiled = compile_strategy_spec(spec)
         digest = strategy_digest(spec)
+        if revising and parent_version is not None:
+            sessions = stage["train_sessions"]
+            bars = self._bars(stage["candidate"].snapshot_refs, sessions[-1], sessions)
+            probe = revision_probe(
+                context["parent_spec"], context["parent_hypothesis"],
+                spec, context["hypothesis"], bars, stage["search_scope"],
+            )
+            stage["revision_probe"] = probe
+            stage["train_data"] = _training_data(stage)
+            stage["parent_artifact_digest"] = parent_artifact_digest
+            if not probe["changed"]:
+                raise _NodeAbort(
+                    status="NO_OP", reason="INEFFECTIVE_REVISION",
+                    codes=("INEFFECTIVE_REVISION",), ok=True, digest=digest,
+                    summary="INEFFECTIVE_REVISION", role_output=spec,
+                )
         stage.update(
             spec=spec, spec_json=canonical_json(spec), spec_digest=digest,
             compiled=compiled, model_call_ref=reply.artifact_ref,
@@ -1614,11 +1747,7 @@ class AutonomousMission:
         )
         parameters = _final_parameters(spec, h)
         costs = CostModel(0, 0)
-        train_data = {
-            "symbol": symbol,
-            "sessions": [_iso(day) for day in stage["train_sessions"]],
-            "snapshot_refs": list(stage["candidate"].snapshot_refs),  # type: ignore[union-attr]
-        }
+        train_data = _training_data(stage)
         sealed_at = datetime.now(UTC)
         manifest = seal_candidate(
             register=register, registry=registry, candidate_id=candidate_id,
@@ -1634,7 +1763,10 @@ class AutonomousMission:
             )
             if not oos_scan.candidates:
                 raise ValueError("OOS data unavailable")
-            oos_refs = oos_scan.candidates[0].snapshot_refs
+            oos_candidate, = oos_scan.candidates
+            if oos_candidate.symbol != symbol:
+                raise ValueError("OOS candidate differs from selected topic")
+            oos_refs = oos_candidate.snapshot_refs
             bars = self._bars(oos_refs, oos[-1], oos)
         except (OSError, ValueError, ArtifactRejected, DecimalException, csv.Error) as exc:
             raise _NodeAbort(
@@ -1642,11 +1774,7 @@ class AutonomousMission:
                 codes=("DATA_UNAVAILABLE",), ok=False, summary="DATA_UNAVAILABLE",
                 top_task=task_id,
             ) from exc
-        replay_config = ReplayConfig(
-            initial_cash=10_000_000, initial_units=0, lot_size=100,
-            max_portfolio_units=100_000, max_single_units=100_000,
-            price_field="close",
-        )
+        replay_config = _mission_config()
         started_at = datetime.now(UTC)
         outcome = evaluate_candidate_oos(
             register=register, registry=registry, candidate_id=candidate_id,
@@ -1815,20 +1943,22 @@ class AutonomousMission:
             "terminal_status": status,
             "reason": reason,
             "failure_codes": list(codes),
-            "feedback": round_feedback(outcome["summary"]) if evaluation is not None else None,
+            "feedback": stage.get("round_feedback") or (
+                round_feedback(outcome["summary"]) if evaluation is not None else None
+            ),
             "selected_opportunity_id": (
                 stage["opportunity_obj"].opportunity_id if stage.get("opportunity_obj") else None
             ),
             "parent_artifact_digest": stage.get("parent_artifact_digest"),
             "revision_probe": stage.get("revision_probe"),
-            "snapshot_manifests": None if evaluation is None else {
+            "snapshot_manifests": None if not stage.get("train_data") else {
                 part: [
                     self._store.get(ref, decision_time=sessions[-1]).manifest().decode("utf-8")
                     for ref in refs
                 ]
                 for part, sessions, refs in (
                     ("train", train, stage["train_data"]["snapshot_refs"]),
-                    ("oos", oos, stage["oos_refs"]),
+                    ("oos", oos, stage.get("oos_refs", ())),
                 )
             },
             "task_id": top_task,

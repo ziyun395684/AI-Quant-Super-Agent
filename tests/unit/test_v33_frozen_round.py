@@ -145,3 +145,64 @@ def test_v33_t17_completion_clock_follows_execution(monkeypatch):
     assert len(observed) == 1
     assert datetime.fromisoformat(evaluation["started_at"]) <= observed[0]
     assert observed[0] <= datetime.fromisoformat(evaluation["finished_at"])
+
+
+def test_v33_t17_probe_is_recomputed_from_training_snapshots(loss_rounds):
+    first, second = loss_rounds
+    assert second["revision_probe"]["changed"]
+    for field in ("revision", "parent", "changed", "train_bars_digest"):
+        archive = deepcopy(second)
+        probe = archive["revision_probe"]
+        if field in ("parent", "revision"):
+            probe[field][-1]["target"] = -999
+        else:
+            probe[field] = False
+        with pytest.raises(ValueError, match="revision probe"):
+            mission.replay_frozen_round(_resign(archive), parent=first)
+    archive = deepcopy(second)
+    archive["snapshot_manifests"]["train"].reverse()
+    with pytest.raises(ValueError, match="snapshot"):
+        mission.replay_frozen_round(_resign(archive), parent=first)
+
+
+def test_v33_t17_rehashed_parent_cannot_drive_next_tick():
+    import json
+    from hashlib import sha256
+
+    from sqlalchemy import text
+
+    env = _env("frozen_tampered_parent", prices=_LOSS_PRICES, rounds=2)
+    service, spec = env["service"], env["spec"]
+    service.start(spec)
+    service.tick(spec.mission_id)
+    previous = service.archive(spec.mission_id)["archives"][0]["archive"]
+    previous["evaluation"]["rows"][0]["cash"] += 1
+    raw = json.dumps(_resign(previous), sort_keys=True, separators=(",", ":")).encode()
+    with env["host"].journal.engine.begin() as conn:
+        conn.execute(
+            text("UPDATE aqs_lab_archives SET payload=:payload,digest=:digest WHERE mission=:id"),
+            {"payload": raw, "digest": sha256(raw).hexdigest(), "id": spec.mission_id},
+        )
+    sent = list(env["seen"])
+    assert service.status(spec.mission_id)["reason"] == "ARCHIVE_EVIDENCE_MISMATCH"
+    with pytest.raises(ValueError, match="archive evidence mismatch"):
+        service.tick(spec.mission_id)
+    assert env["seen"] == sent
+
+
+def test_v33_t17_no_op_after_diagnosed_loss(monkeypatch):
+    from . import test_v33_mission_e2e as e2e
+
+    base = e2e._role_body
+
+    def abstain(variant, role, refs, context):
+        if role == "A00" and context.get("parent_reason"):
+            return base("no_op", role, refs, {**context, "required_actions": []})
+        return base(variant, role, refs, context)
+
+    monkeypatch.setattr(e2e, "_role_body", abstain)
+    first, second = _run("no_revision", rounds=2, prices=_LOSS_PRICES)
+    assert first["reason"] == "BACKTEST_LOSS"
+    assert second["reason"] == "A00_NO_OP" and second["evaluation"] is None
+    assert second["decision"]["rejected_reasons"]
+    assert mission.replay_frozen_round(second, parent=first)["parent_check"] == "VERIFIED"

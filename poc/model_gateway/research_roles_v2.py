@@ -271,7 +271,11 @@ def validate_decision(
                 parent_topic=context.get("parent_topic"),
             )
         required = context.get("required_actions")
-        if required and (
+        # A parent authorizes a revision, never an obligation to spend another trial.
+        abstain = "opportunities" in context and decision.action in (
+            "NO_OP", "WAIT_NEW_DATA", "STOP", "PAUSE"
+        )
+        if required and not abstain and (
             not isinstance(required, list) or decision.action not in required
         ):
             raise ResearchRoleV2Rejected(
@@ -282,7 +286,7 @@ def validate_decision(
             raise ResearchRoleV2Rejected(
                 "round decision must cite parent ref", "MISSING_PARENT_REF"
             )
-        if context.get("require_change_from_parent") is True and (
+        if not abstain and context.get("require_change_from_parent") is True and (
             decision.action not in ("REVISE", "CHANGE_METHOD")
             or not decision.change_from_parent
         ):

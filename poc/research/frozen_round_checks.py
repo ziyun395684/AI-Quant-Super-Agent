@@ -90,13 +90,15 @@ def check_snapshots(archive, *, historical):
     evaluation = archive["evaluation"]
     window = archive["window"]
     refs = train["snapshot_refs"]
-    oos_refs = evaluation["oos_refs"]
+    oos_refs = evaluation["oos_refs"] if evaluation else []
     _require(train["sessions"] == window["train"], "training dates")
     _require(protocol["snapshot_ids"] == sorted(refs), "protocol snapshots")
     _require(protocol["frozen_at"] == window["cutoff"], "protocol cutoff")
-    _require(evaluation["oos_dates"] == window["oos"], "OOS dates")
+    if evaluation:
+        _require(evaluation["oos_dates"] == window["oos"], "OOS dates")
     _require(
-        len(refs) == len(window["train"]) and len(oos_refs) == len(window["oos"]),
+        len(refs) == len(window["train"])
+        and (not evaluation or len(oos_refs) == len(window["oos"])),
         "snapshot lengths",
     )
     all_refs = refs + oos_refs
@@ -115,6 +117,22 @@ def check_snapshots(archive, *, historical):
         _require(calls[role]["context"].get("symbol", symbol) == symbol, f"{role} symbol")
     _require(archive["pool_ref"] == calls["A01"]["context"]["pool_ref"], "pool")
     opportunity = archive["opportunity"]
+    if "candidates" in calls["A01"]["context"]:
+        topic = f"TOPIC-{symbol}"
+        a00 = calls["A00"]["context"]
+        (offer,) = [item for item in a00["opportunities"] if item["topic_ref"] == topic]
+        a02 = calls["A02"]["context"]
+        _require(
+            offer["symbol"] == symbol
+            and offer["opportunity_id"] == archive["selected_opportunity_id"]
+            and offer["opportunity_id"] in calls["A02"]["refs"]
+            and offer["evidence_ref"] in refs
+            and offer["evidence_ref"] in a02["evidence_refs"]
+            and offer["fact"] == a02["observed_fact"],
+            "selected nomination",
+        )
+        if archive["decision"]["action"] in ("REVISE", "CHANGE_METHOD"):
+            _require(a00["parent_topic"] == topic, "revised topic")
     if "opportunities" in opportunity:
         topic = f"TOPIC-{symbol}"
         candidates = calls["A01"]["context"]["candidates"]
@@ -127,8 +145,11 @@ def check_snapshots(archive, *, historical):
     if historical and "snapshot_manifests" not in archive:
         return None
     manifests = archive["snapshot_manifests"]
-    bars = _project(manifests["oos"], symbol, oos_refs, _dates(window["oos"]))
-    _require(_digest(bars) == _digest(evaluation["bars"]), "snapshot prices")
+    if evaluation:
+        bars = _project(manifests["oos"], symbol, oos_refs, _dates(window["oos"]))
+        _require(_digest(bars) == _digest(evaluation["bars"]), "snapshot prices")
+    else:
+        _require(manifests["oos"] == [], "unconsumed OOS")
     return _project(manifests["train"], symbol, refs, _dates(window["train"]))
 
 

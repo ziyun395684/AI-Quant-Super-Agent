@@ -593,6 +593,14 @@ class MissionService:
                             or hashlib.sha256(entry.payload).hexdigest() != entry.digest
                         ):
                             raise ValueError("LAB archive evidence mismatch")
+                        if self._pipeline == "AUTONOMOUS_V2":
+                            receipt = conn.execute(
+                                text("SELECT archive_digest FROM aqs_v33_rounds "
+                                     "WHERE mission=:id AND round_no=:number"),
+                                {"id": mission_id, "number": index + 1},
+                            ).scalar_one_or_none()
+                            if receipt != entry.digest:
+                                raise ValueError("LAB archive differs from the round receipt")
                         archive = json.loads(entry.payload)
                         if (
                             archive["mission_id"] != mission_id
