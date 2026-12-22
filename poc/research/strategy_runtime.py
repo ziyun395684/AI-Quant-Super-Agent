@@ -637,9 +637,13 @@ def evaluate_candidate_oos(
     replay_config: ReplayConfig,
     attempt_id: str,
     started_at: datetime,
-    finished_at: datetime,
+    finished_at: datetime | None = None,
 ) -> dict:
-    """Run outer OOS only for a sealed candidate whose every binding still matches."""
+    """Run OOS after freezing all execution inputs.
+
+    By default sample the terminal timestamp after replay, including failures.
+    Deterministic simulations may supply a fixed completion timestamp.
+    """
     try:
         candidate = register.load_candidate(candidate_id)
     except (KeyError, ValueError) as exc:
@@ -659,8 +663,10 @@ def evaluate_candidate_oos(
         raise _reject("SEARCH_SCOPE_NOT_FROZEN", "protocol scope differs from the candidate")
 
     started = _timestamp(started_at, "INVALID_TIME")
-    finished = _timestamp(finished_at, "INVALID_TIME")
-    if finished < started:
+    fixed_finish = _timestamp(finished_at, "INVALID_TIME") if finished_at is not None else None
+    if fixed_finish is None and started > datetime.now(UTC):
+        raise _reject("INVALID_TIME", "live clock cannot finish a future attempt")
+    if fixed_finish is not None and fixed_finish < started:
         raise _reject("INVALID_TIME", "finished_at precedes started_at")
     if started < candidate.sealed_at:
         raise _reject("OOS_BEFORE_SEAL", "OOS attempt starts before candidate sealing")
@@ -700,8 +706,13 @@ def evaluate_candidate_oos(
     compiled = _revalidate_artifact(registry, hypothesis, scope, artifact)
     if not isinstance(replay_config, ReplayConfig):
         raise _reject("INVALID_CONFIG", "ReplayConfig required")
+    replay_config = ReplayConfig(**replay_config.document)
     validated_bars = _validate_bars(bars, replay_config.price_field)
-    bars_digest = _object_digest(validated_bars)
+    try:
+        frozen_bars = json.loads(_canonical(validated_bars))
+    except (TypeError, ValueError) as exc:
+        raise _reject("INVALID_BAR", "bars must be canonical JSON") from exc
+    bars_digest = _object_digest(frozen_bars)
     input_document = {
         "candidate_id": candidate.candidate_id,
         "protocol_id": candidate.protocol_id,
@@ -721,12 +732,14 @@ def evaluate_candidate_oos(
         "sealed_at": candidate.sealed_at.isoformat(timespec="microseconds"),
         "attempt_id": attempt_id,
         "started_at": started.isoformat(timespec="microseconds"),
-        "finished_at": finished.isoformat(timespec="microseconds"),
+        "finished_at": fixed_finish.isoformat(timespec="microseconds") if fixed_finish else None,
         "replay_config": replay_config.document,
         "replay_config_digest": replay_config.digest,
         "bars_digest": bars_digest,
     }
-    input_payload = _canonical(input_document).encode("utf-8")
+    # Bind the complete data, not only its digest. Decode the same immutable bytes
+    # for execution so no caller-owned mutable references survive the claim.
+    input_payload = _canonical({**input_document, "bars": frozen_bars}).encode("utf-8")
     try:
         claimed = register.claim_start(
             attempt_id,
@@ -734,7 +747,17 @@ def evaluate_candidate_oos(
             started_at=started,
             inputs=input_payload,
         )
-    except (ValueError, RegistrationConflict) as exc:
+    except RegistrationConflict as exc:
+        # Old attempts stored the digest but omitted the bars. Compare the exact
+        # old bytes for read-only retries. Never execute an existing claim.
+        try:
+            old_payload = register.attempt_input(attempt_id)
+        except (KeyError, ValueError) as missing:
+            raise _reject("ATTEMPT_CONFLICT", str(exc)) from missing
+        if old_payload != _canonical(input_document).encode("utf-8"):
+            raise _reject("ATTEMPT_CONFLICT", str(exc)) from exc
+        claimed = False
+    except ValueError as exc:
         raise _reject("ATTEMPT_CONFLICT", str(exc)) from exc
     attempt = next(
         (
@@ -768,6 +791,13 @@ def evaluate_candidate_oos(
             or stored_result.get("ledger_digest") != stored_evidence.get("ledger_digest")
             or stored_result.get("summary") != stored_evidence.get("summary")
             or not isinstance(stored_result.get("rows"), list)
+            or _object_digest(stored_result["rows"]) != stored_result.get("ledger_digest")
+            or stored_evidence != {
+                **input_document,
+                "finished_at": attempt.outcome.finished_at.isoformat(timespec="microseconds"),
+                "ledger_digest": stored_result["ledger_digest"],
+                "summary": stored_result["summary"],
+            }
         ):
             raise _reject("ATTEMPT_CONFLICT", "stored attempt result differs from evidence")
         return {
@@ -779,35 +809,16 @@ def evaluate_candidate_oos(
     try:
         result = replay_strategy(
             compiled,
-            bars,
+            json.loads(input_payload)["bars"],
             replay_config,
             costs=costs,
             hypothesis=hypothesis,
             scope=scope,
         )
+        finished = fixed_finish or datetime.now(UTC)
         evidence_document = {
-            "candidate_id": candidate.candidate_id,
-            "protocol_id": candidate.protocol_id,
-            "strategy_id": candidate.strategy_id,
-            "artifact_version": candidate.artifact_version,
-            "hypothesis_ref": candidate.hypothesis_ref,
-            "search_scope_digest": candidate.search_scope_digest,
-            "artifact_digest": candidate.artifact_digest,
-            "parameters_digest": candidate.parameters_digest,
-            "costs_ref": candidate.costs_ref,
-            "costs_digest": candidate.costs_digest,
-            "train_data_digest": candidate.train_data_digest,
-            "benchmark_ref": candidate.benchmark_ref,
-            "engine_ref": candidate.engine_ref,
-            "compiler_version": candidate.compiler_version,
-            "tests_digest": candidate.tests_digest,
-            "sealed_at": candidate.sealed_at.isoformat(timespec="microseconds"),
-            "attempt_id": attempt_id,
-            "started_at": started.isoformat(timespec="microseconds"),
+            **input_document,
             "finished_at": finished.isoformat(timespec="microseconds"),
-            "replay_config": replay_config.document,
-            "replay_config_digest": replay_config.digest,
-            "bars_digest": bars_digest,
             "ledger_digest": result.ledger_digest,
             "summary": result.summary,
         }
@@ -839,7 +850,7 @@ def evaluate_candidate_oos(
         try:
             register.finish(
                 attempt_id,
-                AttemptOutcome(finished, OutcomeKind.FAILED, reason),
+                AttemptOutcome(fixed_finish or datetime.now(UTC), OutcomeKind.FAILED, reason),
                 diagnostic=diagnostic,
             )
         except (KeyError, ValueError, RegistrationConflict) as record_exc:
@@ -867,14 +878,12 @@ def evaluate_candidate_oos(
 def _validate_bars(bars: object, price_field: str) -> list[dict]:
     if isinstance(bars, (str, bytes, bytearray)) or not isinstance(bars, Sequence):
         raise _reject("NO_DATA", "bars must be a sequence")
-    items = list(bars)
-    if not items:
-        raise _reject("NO_DATA", "no bars")
     previous: int | None = None
     validated: list[dict] = []
-    for index, bar in enumerate(items):
-        if not isinstance(bar, Mapping):
+    for index, source in enumerate(bars):
+        if not isinstance(source, Mapping):
             raise _reject("INVALID_BAR", f"bar {index} is not a mapping")
+        bar = dict(source)
         session = bar.get("session")
         if not _is_int(session) or session < 0:
             raise _reject("INVALID_BAR", f"bar {index} session must be a nonnegative integer")
@@ -892,7 +901,9 @@ def _validate_bars(bars: object, price_field: str) -> list[dict]:
         price = bar.get(price_field)
         if not _is_int(price) or price <= 0:
             raise _reject("INVALID_BAR", f"bar {index} {price_field} must be a positive integer tick price")
-        validated.append(dict(bar))
+        validated.append(bar)
+    if not validated:
+        raise _reject("NO_DATA", "no bars")
     return validated
 
 
@@ -928,16 +939,15 @@ def replay_strategy(
     spec_holding = (
         declared_holding if declared_holding is not None else ss.MAX_HELD_SESSIONS
     )
-    holding_limits = [
-        config.max_holding_sessions
-        if config.max_holding_sessions is not None
-        else spec_holding
-    ]
+    holding_limits = [spec_holding]
+    if config.max_holding_sessions is not None:
+        holding_limits.append(config.max_holding_sessions)
     if hypothesis is not None:
         holding_limits.append(hypothesis.holding)
     if scope is not None:
         holding_limits.append(scope.max_holding_sessions)
     host_holding = min(holding_limits)
+    unit_cap = min(config.max_portfolio_units, config.max_single_units)
     overrides = dict(config.sellable_overrides)
     price_field = config.price_field
 
@@ -945,6 +955,7 @@ def replay_strategy(
     units = config.initial_units
     entry_session: int | None = validated[0]["session"] if units > 0 else None
     pending: tuple[int, str | None] | None = None
+    strategy_target: int | None = None
     rows: list[dict] = []
     total_fees = 0
     fills = 0
@@ -953,6 +964,7 @@ def replay_strategy(
         session = bar["session"]
         price = bar[price_field]
         fill: dict | None = None
+        order: dict | None = None
         if index > 0 and pending is not None:
             target, control = pending
             sellable = min(units, overrides.get(session, units))
@@ -975,6 +987,22 @@ def replay_strategy(
             cash = step.cash_after
             units = step.units_after
             total_fees += step.fees
+            # Preserve the intended side and quantity even if no whole lot is
+            # affordable, or the position cannot yet be sold. "fill" remains a
+            # compatibility view of actual executions only.
+            delta = min(target, unit_cap) - step.units_before
+            order = {
+                "signal_session": validated[index - 1]["session"],
+                "control": control,
+                "strategy_target_units": strategy_target,
+                "target_units": step.target_units,
+                "bounded_target_units": step.bounded_target_units,
+                "order_intent": "BUY" if delta > 0 else "SELL" if delta < 0 else "NONE",
+                "order_units": abs(delta),
+                "fill_units": step.fill_units,
+                "fees": step.fees,
+                "difference_reason": list(step.difference_reason),
+            }
             if step.fill_units != 0:
                 fills += 1
                 fill = {
@@ -991,26 +1019,31 @@ def replay_strategy(
             entry_session = session
         held = 0 if units == 0 or entry_session is None else session - entry_session
         evaluation = ss.evaluate_strategy(strategy, validated[: index + 1], held_sessions=held)
-        if not evaluation.available:
-            if "INSUFFICIENT_HISTORY" in evaluation.reason_codes:
-                pending = None
-            else:
-                raise _reject(
-                    "EVALUATION_UNAVAILABLE",
-                    ",".join(evaluation.reason_codes) or "UNAVAILABLE",
-                )
-        else:
-            risk_exit = units > 0 and held >= host_holding and not evaluation.exit_hit
-            if risk_exit:
-                pending = (0, "RISK_EXIT")
-            elif evaluation.exit_hit:
-                pending = (0, "EXIT_SIGNAL")
+        strategy_target = None
+        if evaluation.available:
+            if evaluation.exit_hit:
+                strategy_target = 0
             elif evaluation.entry_hit:
                 equity_now = cash + units * price
-                target_units = (equity_now * evaluation.target_weight_bps) // (10_000 * price)
-                pending = (target_units, "ENTRY_SIGNAL")
+                strategy_target = (equity_now * evaluation.target_weight_bps) // (10_000 * price)
             else:
-                pending = (units, None)
+                strategy_target = units
+        elif not set(evaluation.reason_codes) <= {"INSUFFICIENT_HISTORY", "DIV_ZERO"}:
+            raise _reject("EVALUATION_UNAVAILABLE", ",".join(evaluation.reason_codes))
+
+        # A carried position starts on day zero. Neither a blocked sale nor a
+        # partial fill resets its age. Retry at each next close until relieved.
+        risk_exit = units > 0 and held >= host_holding
+        if risk_exit:
+            pending = (0, "RISK_EXIT")
+        elif strategy_target is None:
+            pending = (units, "POSITION_CAP") if units > unit_cap else None
+        elif evaluation.exit_hit:
+            pending = (0, "EXIT_SIGNAL")
+        elif evaluation.entry_hit:
+            pending = (strategy_target, "ENTRY_SIGNAL")
+        else:
+            pending = (units, None)
         market_value = units * price
         rows.append(
             {
@@ -1027,6 +1060,9 @@ def replay_strategy(
                     "digest": evaluation.digest,
                 },
                 "fill": fill,
+                "order": order,
+                "pending_control": pending[1] if pending is not None else None,
+                "risk_unresolved": risk_exit or units > unit_cap,
                 "pending_target_units": pending[0] if pending is not None else None,
                 "cash": cash,
                 "units": units,
@@ -1054,3 +1090,26 @@ def replay_strategy(
         "ledger_digest": ledger_digest,
     }
     return ReplayResult(rows=tuple(rows), summary=summary, ledger_digest=ledger_digest)
+
+
+def legacy_replay_result(current: ReplayResult) -> ReplayResult:
+    """Project recomputed rows onto the original read-only ledger schema.
+
+    The old engine labelled simultaneous exits as ordinary exits. A difference
+    in actual holdings or cash is not adaptable and must fail archive matching.
+    """
+    rows: list[dict] = []
+    for row in current.rows:
+        old = {k: v for k, v in row.items() if k not in {"order", "pending_control", "risk_unresolved"}}
+        fill = old["fill"]
+        if rows and fill and rows[-1]["evaluation"]["exit_hit"]:
+            old["fill"] = {
+                **fill,
+                "difference_reason": [
+                    "EXIT_SIGNAL" if reason == "RISK_EXIT" else reason
+                    for reason in fill["difference_reason"]
+                ],
+            }
+        rows.append(old)
+    digest = _object_digest(rows)
+    return ReplayResult(tuple(rows), {**current.summary, "ledger_digest": digest}, digest)
