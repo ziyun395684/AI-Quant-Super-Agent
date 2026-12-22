@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import platform
+import subprocess
 import sys
 from pathlib import Path
 
@@ -16,10 +18,15 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from poc.data.local_daily_inventory import (
+    BASELINE_ID,
+    BASELINE_VERSION,
     DEFAULT_AUTHORIZATION_SCOPE,
     DEFAULT_SOURCE_ID,
     INITIAL_CASH,
+    INVENTORY_FORMAT,
+    LEDGER_FORMAT,
     MIN_WINDOW_SESSIONS,
+    SPLIT_RULE_ID,
     LocalDailyInventoryRejected,
     LocalDailySourceConfig,
     inventory_local_daily,
@@ -34,6 +41,47 @@ def _write_json(path: Path, payload: dict[str, object]) -> None:
         json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
     )
+
+
+def _reproduction_command(args: argparse.Namespace) -> str:
+    parts = [
+        sys.executable,
+        "-X",
+        "utf8",
+        str(Path(__file__).resolve()),
+        "--data-root",
+        str(args.data_root),
+        "--source-id",
+        args.source_id,
+        "--authorization-scope",
+        args.authorization_scope,
+        "--min-window-sessions",
+        str(args.min_window_sessions),
+    ]
+    if args.inventory_only:
+        parts.append("--inventory-only")
+    if args.out_dir is not None:
+        parts.extend(["--out-dir", str(args.out_dir)])
+    return subprocess.list2cmdline(parts)
+
+
+def _code_state() -> tuple[str, str]:
+    try:
+        head = subprocess.run(
+            ["git", "-C", str(ROOT), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        dirty = subprocess.run(
+            ["git", "-C", str(ROOT), "status", "--porcelain", "--untracked-files=no"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        return "UNKNOWN", "UNKNOWN"
+    return head or "UNKNOWN", "clean" if not dirty else "dirty"
 
 
 def main() -> int:
@@ -54,6 +102,20 @@ def main() -> int:
     except LocalDailyInventoryRejected as exc:
         print(f"错误：{exc}", file=sys.stderr)
         return 2
+    head, cleanliness = _code_state()
+    print(f"reproduction_command={_reproduction_command(args)}")
+    print(
+        f"python={sys.executable} python_version={platform.python_version()} "
+        f"code_head={head} code_worktree={cleanliness}"
+    )
+    print(
+        f"source_id={config.source_id} provider={config.provider} "
+        f"authorization_scope={config.authorization_scope} data_root={config.data_root}"
+    )
+    print(
+        f"rule_id={BASELINE_ID} rule_version={BASELINE_VERSION} split_rule={SPLIT_RULE_ID} "
+        f"inventory_format={INVENTORY_FORMAT} ledger_format={LEDGER_FORMAT}"
+    )
     try:
         inventory = inventory_local_daily(config)
     except LocalDailyInventoryRejected as exc:
@@ -112,6 +174,7 @@ def main() -> int:
     )
     print(
         "labels: data_kind=REAL_HISTORICAL execution_rules=SYNTHETIC "
+        f"authorization_scope={config.authorization_scope} "
         "model_source=NONE qualification=EXPLORATORY b05_status=OPEN"
     )
     if args.out_dir is not None:
