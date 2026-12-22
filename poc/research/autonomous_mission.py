@@ -32,6 +32,7 @@ from poc.model_gateway.research_roles_v2 import (
     read_role_calls,
     validate_decision,
 )
+from poc.research import strategy_runtime
 from poc.research.feature_ops import MARKET_FIELDS
 from poc.research.frozen_round_checks import (
     check_envelope,
@@ -65,7 +66,6 @@ from poc.research.strategy_runtime import (
     ReplayConfig,
     SearchScope,
     StrategyRuntimeRejected,
-    _compile_checked_spec,
     apply_position_limits,
     compile_strategy_artifact,
     evaluate_candidate_oos,
@@ -296,7 +296,7 @@ def revision_probe(parent_spec, parent_hypothesis, spec, hypothesis, bars, scope
 
     def checked(expression, raw):
         proposal = hypothesis_from_raw(raw, allowed_refs=AUTHORIZED_FEATURES)
-        return _compile_checked_spec(proposal, scope, expression), proposal
+        return strategy_runtime._compile_checked_spec(proposal, scope, expression), proposal
 
     def effective_target(rows, index):
         # For a consumed order the next position already reflects all actual
@@ -605,7 +605,7 @@ def _replay_frozen_round(archive, parent):
         if "A04" not in validated or validated["A04"] != spec:
             raise ValueError("frozen strategy spec disagrees with the A04 response")
         try:
-            compiled = _compile_checked_spec(hypothesis, scope, spec)
+            compiled = strategy_runtime._compile_checked_spec(hypothesis, scope, spec)
         except (StrategyRuntimeRejected, InvalidStrategySpec) as exc:
             raise ValueError(f"frozen strategy spec rejected: {exc.code}") from None
         if compiled.spec != spec:
