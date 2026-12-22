@@ -204,6 +204,16 @@ class SyntheticExperimentRegister:
                     kind TEXT NOT NULL,
                     detail TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS synthetic_attempt_inputs (
+                    attempt_id TEXT PRIMARY KEY NOT NULL REFERENCES synthetic_attempts(id),
+                    digest TEXT NOT NULL,
+                    payload BLOB NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS synthetic_attempt_results (
+                    attempt_id TEXT PRIMARY KEY NOT NULL REFERENCES synthetic_attempt_outcomes(attempt_id),
+                    digest TEXT NOT NULL,
+                    payload BLOB NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS synthetic_failure_diagnostics (
                     attempt_id TEXT PRIMARY KEY NOT NULL REFERENCES synthetic_attempt_outcomes(attempt_id),
                     digest TEXT NOT NULL REFERENCES synthetic_experiment_evidence(digest)
@@ -359,17 +369,20 @@ class SyntheticExperimentRegister:
         protocol_id: str,
         *,
         started_at: datetime,
+        inputs: bytes | None = None,
         connection: sqlite3.Connection | None = None,
     ) -> bool:
         """Allow execution only for the transaction that creates the attempt."""
         _identifier(attempt_id)
         _identifier(protocol_id)
         started = _timestamp(started_at)
+        if inputs is not None and type(inputs) is not bytes:
+            raise ValueError("attempt inputs must be bytes")
         with self._transaction(connection) as conn:
             protocol = self._protocol(conn, protocol_id)
             if started < protocol.frozen_at:
                 raise ValueError("attempt precedes frozen protocol")
-            return self._append(
+            inserted = self._append(
                 conn,
                 "INSERT INTO synthetic_attempts (id, protocol_id, started_at) VALUES (?, ?, ?) "
                 "ON CONFLICT (id) DO NOTHING",
@@ -377,6 +390,27 @@ class SyntheticExperimentRegister:
                 attempt_id,
                 (protocol_id, started.isoformat(timespec="microseconds")),
             )
+            if inputs is not None:
+                digest = sha256(inputs).hexdigest()
+                existing = conn.execute(
+                    "SELECT digest, payload FROM synthetic_attempt_inputs WHERE attempt_id = ?",
+                    (attempt_id,),
+                ).fetchone()
+                if existing is None:
+                    if not inserted:
+                        raise ValueError("existing attempt has no frozen inputs")
+                    self._append(
+                        conn,
+                        "INSERT INTO synthetic_attempt_inputs (attempt_id, digest, payload) "
+                        "VALUES (?, ?, ?) ON CONFLICT (attempt_id) DO NOTHING",
+                        "SELECT digest, payload FROM synthetic_attempt_inputs "
+                        "WHERE attempt_id = ?",
+                        attempt_id,
+                        (digest, inputs),
+                    )
+                elif existing != (digest, inputs):
+                    raise RegistrationConflict("existing attempt inputs differ")
+            return inserted
 
     def finish(
         self,
@@ -385,9 +419,20 @@ class SyntheticExperimentRegister:
         *,
         evidence: bytes | None = None,
         diagnostic: bytes | None = None,
+        result: bytes | None = None,
         connection: sqlite3.Connection | None = None,
     ) -> None:
         _identifier(attempt_id)
+        if diagnostic is not None:
+            if type(diagnostic) is not bytes:
+                raise ValueError("failure diagnostic must be bytes")
+            if outcome.kind is not OutcomeKind.FAILED:
+                raise ValueError("diagnostic requires a failed outcome")
+        if result is not None:
+            if type(result) is not bytes:
+                raise ValueError("attempt result must be bytes")
+            if outcome.kind is not OutcomeKind.COMPLETED:
+                raise ValueError("attempt result requires a completed outcome")
         with self._transaction(connection) as conn:
             row = conn.execute(
                 "SELECT started_at FROM synthetic_attempts WHERE id = ?", (attempt_id,)
@@ -396,20 +441,19 @@ class SyntheticExperimentRegister:
                 raise KeyError(attempt_id)
             if outcome.finished_at < datetime.fromisoformat(row[0]):
                 raise ValueError("outcome precedes attempt start")
-            if diagnostic is not None and (
-                outcome.kind is not OutcomeKind.FAILED
-                or outcome.detail != StopReason.RECONCILIATION_MISMATCH
-            ):
-                raise ValueError("diagnostic requires reconciliation failure")
             existing = conn.execute(
-                "SELECT o.attempt_id, d.digest FROM synthetic_attempt_outcomes o "
+                "SELECT o.attempt_id, d.digest, r.digest FROM synthetic_attempt_outcomes o "
                 "LEFT JOIN synthetic_failure_diagnostics d ON d.attempt_id = o.attempt_id "
+                "LEFT JOIN synthetic_attempt_results r ON r.attempt_id = o.attempt_id "
                 "WHERE o.attempt_id = ?",
                 (attempt_id,),
             ).fetchone()
             diagnostic_digest = sha256(diagnostic).hexdigest() if diagnostic is not None else None
+            result_digest = sha256(result).hexdigest() if result is not None else None
             if existing is not None and existing[1] != diagnostic_digest:
                 raise RegistrationConflict("existing failure diagnostic differs")
+            if existing is not None and existing[2] != result_digest:
+                raise RegistrationConflict("existing attempt result differs")
             if evidence is not None:
                 if outcome.kind is not OutcomeKind.COMPLETED:
                     raise ValueError("result evidence requires a completed outcome")
@@ -429,15 +473,23 @@ class SyntheticExperimentRegister:
             )
 
             if diagnostic is not None:
-                digest = diagnostic_digest
-                self._store_evidence(conn, digest, diagnostic)
+                self._store_evidence(conn, diagnostic_digest, diagnostic)
                 self._append(
                     conn,
                     "INSERT INTO synthetic_failure_diagnostics (attempt_id, digest) VALUES (?, ?) "
                     "ON CONFLICT (attempt_id) DO NOTHING",
                     "SELECT digest FROM synthetic_failure_diagnostics WHERE attempt_id = ?",
                     attempt_id,
-                    (digest,),
+                    (diagnostic_digest,),
+                )
+            if result is not None:
+                self._append(
+                    conn,
+                    "INSERT INTO synthetic_attempt_results (attempt_id, digest, payload) "
+                    "VALUES (?, ?, ?) ON CONFLICT (attempt_id) DO NOTHING",
+                    "SELECT digest, payload FROM synthetic_attempt_results WHERE attempt_id = ?",
+                    attempt_id,
+                    (result_digest, result),
                 )
 
     def failure_diagnostic(self, attempt_id: str) -> bytes:
@@ -446,12 +498,42 @@ class SyntheticExperimentRegister:
             row = conn.execute(
                 "SELECT d.digest FROM synthetic_failure_diagnostics d "
                 "JOIN synthetic_attempt_outcomes o ON o.attempt_id = d.attempt_id "
-                "WHERE d.attempt_id = ? AND o.kind = ? AND o.detail = ?",
-                (attempt_id, OutcomeKind.FAILED, StopReason.RECONCILIATION_MISMATCH),
+                "WHERE d.attempt_id = ? AND o.kind = ?",
+                (attempt_id, OutcomeKind.FAILED),
             ).fetchone()
         if row is None:
             raise KeyError(attempt_id)
         return self.evidence(row[0])
+
+    def attempt_input(self, attempt_id: str) -> bytes:
+        _identifier(attempt_id)
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT digest, payload FROM synthetic_attempt_inputs WHERE attempt_id = ?",
+                (attempt_id,),
+            ).fetchone()
+        if row is None:
+            raise KeyError(attempt_id)
+        digest, payload = row
+        _digest(digest)
+        if type(payload) is not bytes or sha256(payload).hexdigest() != digest:
+            raise ValueError("invalid synthetic attempt input")
+        return payload
+
+    def attempt_result(self, attempt_id: str) -> bytes:
+        _identifier(attempt_id)
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT digest, payload FROM synthetic_attempt_results WHERE attempt_id = ?",
+                (attempt_id,),
+            ).fetchone()
+        if row is None:
+            raise KeyError(attempt_id)
+        digest, payload = row
+        _digest(digest)
+        if type(payload) is not bytes or sha256(payload).hexdigest() != digest:
+            raise ValueError("invalid synthetic attempt result")
+        return payload
 
     def evidence(self, digest: str) -> bytes:
         _digest(digest)

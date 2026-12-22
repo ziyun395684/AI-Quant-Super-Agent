@@ -35,6 +35,7 @@ from poc.research.synthetic_experiment_register import (
     CandidateManifest,
     OutcomeKind,
     RegistrationConflict,
+    StopReason,
     SyntheticExperimentRegister,
 )
 
@@ -243,30 +244,30 @@ def apply_position_limits(
     fees = 0
     intent = "NONE"
     fill = 0
+    cap = min(limits.max_single_units, limits.max_portfolio_units)
+    if desired > limits.max_single_units:
+        reasons.append("SINGLE_NAME_CAP")
+    if desired > limits.max_portfolio_units:
+        reasons.append("PORTFOLIO_CAP")
+    bound = min(desired, cap)
 
-    if desired > current_units:
-        bound = min(desired, limits.max_single_units, limits.max_portfolio_units)
-        if limits.max_single_units < desired:
-            reasons.append("SINGLE_NAME_CAP")
-        if limits.max_portfolio_units < desired:
-            reasons.append("PORTFOLIO_CAP")
-        if bound > current_units:
-            delta = bound - current_units
-            unit_cost = limits.price_ticks + limits.buy_fee_ticks_per_unit
-            affordable = cash // unit_cost if unit_cost > 0 else 0
-            if affordable < delta:
-                delta = affordable
-                reasons.append("CASH_LIMIT")
-            fill = (delta // limits.lot_size) * limits.lot_size
-            if fill < delta:
-                reasons.append("LOT_SIZE")
-            if fill > 0:
-                intent = "BUY"
-                units = current_units + fill
-                fees = fill * limits.buy_fee_ticks_per_unit
-                cash = cash - fill * unit_cost
-    elif desired < current_units:
-        delta = current_units - desired
+    if bound > current_units:
+        delta = bound - current_units
+        unit_cost = limits.price_ticks + limits.buy_fee_ticks_per_unit
+        affordable = cash // unit_cost if unit_cost > 0 else 0
+        if affordable < delta:
+            delta = affordable
+            reasons.append("CASH_LIMIT")
+        fill = (delta // limits.lot_size) * limits.lot_size
+        if fill < delta:
+            reasons.append("LOT_SIZE")
+        if fill > 0:
+            intent = "BUY"
+            units = current_units + fill
+            fees = fill * limits.buy_fee_ticks_per_unit
+            cash = cash - fill * unit_cost
+    elif bound < current_units:
+        delta = current_units - bound
         sellable = min(limits.sellable_units, current_units)
         if delta > sellable:
             delta = sellable
@@ -481,6 +482,20 @@ def _compile_checked_spec(
     return compiled
 
 
+def _revalidate_artifact(
+    registry: LocalStrategyRegistry,
+    hypothesis: Hypothesis,
+    scope: SearchScope,
+    artifact: StrategyArtifactV2,
+) -> ss.CompiledStrategy:
+    """Check registry integrity and re-apply the frozen scope to the stored spec."""
+    compiled = _verify_stored_artifact(registry, artifact)
+    checked = _compile_checked_spec(hypothesis, scope, compiled.spec)
+    if checked.digest != compiled.digest or checked.compiler != compiled.compiler:
+        raise _reject("ARTIFACT_CHANGED", "checked artifact differs from the registered artifact")
+    return compiled
+
+
 def compile_strategy_artifact(
     *,
     register: SyntheticExperimentRegister,
@@ -563,7 +578,7 @@ def seal_candidate(
         raise _reject("ARTIFACT_PRECEDES_PROTOCOL", "artifact time precedes frozen protocol")
     if artifact_created > sealed:
         raise _reject("ARTIFACT_AFTER_SEAL", "artifact time is after candidate sealing")
-    _verify_stored_artifact(registry, artifact)
+    _revalidate_artifact(registry, hypothesis, scope, artifact)
     try:
         parameters_digest = _object_digest(parameters)
     except (TypeError, ValueError) as exc:
@@ -682,11 +697,12 @@ def evaluate_candidate_oos(
         or artifact.tests_digest != candidate.tests_digest
     ):
         raise _reject("ARTIFACT_CHANGED", "artifact differs from the sealed candidate")
-    compiled = _verify_stored_artifact(registry, artifact)
-
-    result = replay_strategy(compiled, bars, replay_config, costs=costs)
-    bars_digest = _object_digest(_validate_bars(bars, replay_config.price_field))
-    evidence_document = {
+    compiled = _revalidate_artifact(registry, hypothesis, scope, artifact)
+    if not isinstance(replay_config, ReplayConfig):
+        raise _reject("INVALID_CONFIG", "ReplayConfig required")
+    validated_bars = _validate_bars(bars, replay_config.price_field)
+    bars_digest = _object_digest(validated_bars)
+    input_document = {
         "candidate_id": candidate.candidate_id,
         "protocol_id": candidate.protocol_id,
         "strategy_id": candidate.strategy_id,
@@ -709,17 +725,132 @@ def evaluate_candidate_oos(
         "replay_config": replay_config.document,
         "replay_config_digest": replay_config.digest,
         "bars_digest": bars_digest,
-        "ledger_digest": result.ledger_digest,
-        "summary": result.summary,
     }
-    evidence = _canonical(evidence_document).encode("utf-8")
-    evidence_digest = sha256(evidence).hexdigest()
+    input_payload = _canonical(input_document).encode("utf-8")
     try:
-        register.claim_start(attempt_id, candidate.protocol_id, started_at=started)
+        register.claim_start(
+            attempt_id,
+            candidate.protocol_id,
+            started_at=started,
+            inputs=input_payload,
+        )
+    except (ValueError, RegistrationConflict) as exc:
+        raise _reject("ATTEMPT_CONFLICT", str(exc)) from exc
+    attempt = next(
+        (
+            record
+            for record in register.attempts(candidate.protocol_id)
+            if record.attempt_id == attempt_id
+        ),
+        None,
+    )
+    if attempt is None:
+        raise _reject("ATTEMPT_CONFLICT", "attempt was not registered")
+    if attempt.outcome is not None:
+        if attempt.outcome.kind is not OutcomeKind.COMPLETED:
+            raise _reject(
+                "ATTEMPT_FAILED",
+                f"attempt already ended {attempt.outcome.kind.value}: {attempt.outcome.detail}",
+            )
+        try:
+            stored_result = json.loads(
+                register.attempt_result(attempt_id).decode("utf-8")
+            )
+            stored_evidence = json.loads(
+                register.evidence(attempt.outcome.detail).decode("utf-8")
+            )
+        except (KeyError, ValueError, UnicodeDecodeError) as exc:
+            raise _reject("ATTEMPT_CONFLICT", "completed attempt result is unavailable") from exc
+        if (
+            stored_result.get("evidence_digest") != attempt.outcome.detail
+            or stored_result.get("ledger_digest") != stored_evidence.get("ledger_digest")
+            or stored_result.get("summary") != stored_evidence.get("summary")
+            or not isinstance(stored_result.get("rows"), list)
+        ):
+            raise _reject("ATTEMPT_CONFLICT", "stored attempt result differs from evidence")
+        return {
+            "evidence_digest": attempt.outcome.detail,
+            "ledger_digest": stored_result["ledger_digest"],
+            "summary": stored_result["summary"],
+            "rows": tuple(stored_result["rows"]),
+        }
+    try:
+        result = replay_strategy(
+            compiled,
+            bars,
+            replay_config,
+            costs=costs,
+            hypothesis=hypothesis,
+            scope=scope,
+        )
+        evidence_document = {
+            "candidate_id": candidate.candidate_id,
+            "protocol_id": candidate.protocol_id,
+            "strategy_id": candidate.strategy_id,
+            "artifact_version": candidate.artifact_version,
+            "hypothesis_ref": candidate.hypothesis_ref,
+            "search_scope_digest": candidate.search_scope_digest,
+            "artifact_digest": candidate.artifact_digest,
+            "parameters_digest": candidate.parameters_digest,
+            "costs_ref": candidate.costs_ref,
+            "costs_digest": candidate.costs_digest,
+            "train_data_digest": candidate.train_data_digest,
+            "benchmark_ref": candidate.benchmark_ref,
+            "engine_ref": candidate.engine_ref,
+            "compiler_version": candidate.compiler_version,
+            "tests_digest": candidate.tests_digest,
+            "sealed_at": candidate.sealed_at.isoformat(timespec="microseconds"),
+            "attempt_id": attempt_id,
+            "started_at": started.isoformat(timespec="microseconds"),
+            "finished_at": finished.isoformat(timespec="microseconds"),
+            "replay_config": replay_config.document,
+            "replay_config_digest": replay_config.digest,
+            "bars_digest": bars_digest,
+            "ledger_digest": result.ledger_digest,
+            "summary": result.summary,
+        }
+        evidence = _canonical(evidence_document).encode("utf-8")
+        evidence_digest = sha256(evidence).hexdigest()
+        result_payload = _canonical(
+            {
+                "evidence_digest": evidence_digest,
+                "ledger_digest": result.ledger_digest,
+                "summary": result.summary,
+                "rows": list(result.rows),
+            }
+        ).encode("utf-8")
+    except Exception as exc:
+        reason = (
+            StopReason.INVALID_INPUT
+            if isinstance(exc, StrategyRuntimeRejected)
+            else StopReason.FIXTURE_ERROR
+        )
+        diagnostic = _canonical(
+            {
+                "schema": 1,
+                "kind": reason.value,
+                "error_type": type(exc).__name__,
+                "code": getattr(exc, "code", None),
+                "message": str(exc),
+            }
+        ).encode("utf-8")
+        try:
+            register.finish(
+                attempt_id,
+                AttemptOutcome(finished, OutcomeKind.FAILED, reason),
+                diagnostic=diagnostic,
+            )
+        except (KeyError, ValueError, RegistrationConflict) as record_exc:
+            raise _reject(
+                "ATTEMPT_CONFLICT", f"could not record failed attempt: {record_exc}"
+            ) from record_exc
+        raise
+    try:
         register.finish(
             attempt_id,
             AttemptOutcome(finished, OutcomeKind.COMPLETED, evidence_digest),
             evidence=evidence,
+            result=result_payload,
         )
     except (ValueError, RegistrationConflict) as exc:
         raise _reject("ATTEMPT_CONFLICT", str(exc)) from exc
@@ -769,6 +900,8 @@ def replay_strategy(
     config: ReplayConfig,
     *,
     costs: CostModel | None = None,
+    hypothesis: Hypothesis | None = None,
+    scope: SearchScope | None = None,
 ) -> ReplayResult:
     """Next-close replay with host-side sizing; returns daily ledger and digest."""
     if not isinstance(config, ReplayConfig):
@@ -776,6 +909,10 @@ def replay_strategy(
     charge = CostModel() if costs is None else costs
     if not isinstance(charge, CostModel):
         raise _reject("INVALID_COSTS", "CostModel required")
+    if hypothesis is not None and not isinstance(hypothesis, Hypothesis):
+        raise _reject("HYPOTHESIS_NOT_FROZEN", "Hypothesis required")
+    if scope is not None and not isinstance(scope, SearchScope):
+        raise _reject("SEARCH_SCOPE_NOT_FROZEN", "SearchScope required")
     if isinstance(compiled, ss.CompiledStrategy):
         strategy = compiled
     else:
@@ -785,11 +922,20 @@ def replay_strategy(
             raise _reject("INVALID_SPEC", f"{exc.code}: {exc.message}") from exc
     validated = _validate_bars(bars, config.price_field)
     spec = strategy.spec
-    host_holding = (
+    declared_holding = spec.get("max_holding_sessions")
+    spec_holding = (
+        declared_holding if declared_holding is not None else ss.MAX_HELD_SESSIONS
+    )
+    holding_limits = [
         config.max_holding_sessions
         if config.max_holding_sessions is not None
-        else spec.get("max_holding_sessions", ss.MAX_HELD_SESSIONS)
-    )
+        else spec_holding
+    ]
+    if hypothesis is not None:
+        holding_limits.append(hypothesis.holding)
+    if scope is not None:
+        holding_limits.append(scope.max_holding_sessions)
+    host_holding = min(holding_limits)
     overrides = dict(config.sellable_overrides)
     price_field = config.price_field
 
@@ -852,7 +998,7 @@ def replay_strategy(
                     ",".join(evaluation.reason_codes) or "UNAVAILABLE",
                 )
         else:
-            risk_exit = units > 0 and held >= host_holding
+            risk_exit = units > 0 and held >= host_holding and not evaluation.exit_hit
             if risk_exit:
                 pending = (0, "RISK_EXIT")
             elif evaluation.exit_hit:
