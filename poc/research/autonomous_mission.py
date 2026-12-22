@@ -319,10 +319,18 @@ def replay_frozen_round(archive: Mapping[str, object]) -> dict[str, object]:
 
     Current archives carry ``schema == ARCHIVE_SCHEMA`` and must contain
     ``feedback``, recomputed here from the replayed summary.  A legacy archive
-    with no ``schema`` key is read-only compatible only when it has no
-    ``feedback`` field; its digest still binds every other frozen field, but
-    legacy packages never verified the feedback diagnostic.  Unknown schemas
-    are rejected rather than guessed at.
+    with no ``schema`` key is read-only compatible with both the 59d2ce1 shape
+    (``feedback`` present) and earlier pre-feedback packages (``feedback``
+    absent).  When legacy feedback is present it is recomputed and compared;
+    when absent it is skipped.  The legacy digest is the old canonical digest
+    of every field except ``replay``; compatibility is limited because the
+    original legacy run never attested the feedback diagnostic.  Pre-48b23a8
+    T15 archives may also use older holding semantics and are not guaranteed to
+    replay consistently.  Failed-round archives without an evaluation (for
+    example ``hypothesis is None``) have no strategy replay; only their frozen
+    envelope and digest are checked (an evaluation-bearing archive with no
+    hypothesis is rejected).  Unknown schemas are rejected rather than guessed
+    at.
     """
     if not isinstance(archive, Mapping):
         raise ValueError("frozen round archive must be a mapping")  # noqa: TRY004
@@ -337,13 +345,11 @@ def replay_frozen_round(archive: Mapping[str, object]) -> dict[str, object]:
     elif type(previous) is not str or len(previous) != 64:
         raise ValueError("round 2 archive lacks a parent digest")
     legacy = "schema" not in archive
-    if legacy:
-        if "feedback" in archive:
-            raise ValueError("legacy frozen archive must not carry feedback")
-    elif archive.get("schema") != ARCHIVE_SCHEMA:
-        raise ValueError(f"unsupported frozen archive schema: {archive.get('schema')!r}")
-    elif "feedback" not in archive:
-        raise ValueError("frozen archive missing feedback")
+    if not legacy:
+        if archive.get("schema") != ARCHIVE_SCHEMA:
+            raise ValueError(f"unsupported frozen archive schema: {archive.get('schema')!r}")
+        if "feedback" not in archive:
+            raise ValueError("frozen archive missing feedback")
     calls = archive.get("role_calls") or []
     if not isinstance(calls, list):
         raise ValueError("frozen role calls must be a list")  # noqa: TRY004
@@ -538,7 +544,7 @@ def replay_frozen_round(archive: Mapping[str, object]) -> dict[str, object]:
             or result.summary != evaluation.get("summary")
         ):
             raise ValueError("frozen replay evaluation mismatch")
-        if not legacy:
+        if not legacy or "feedback" in archive:
             expected_feedback = round_feedback(
                 result.summary,
                 benchmark_ref=str(archive.get("benchmark_ref", BENCHMARK_REF)),
@@ -582,8 +588,11 @@ def replay_frozen_round(archive: Mapping[str, object]) -> dict[str, object]:
     else:
         if archive.get("strategy") is not None:
             raise ValueError("frozen strategy without an evaluation")
-    # Legacy (pre-schema) archives use the same canonical field digest, but
-    # they never covered the feedback diagnostic; new archives bind both.
+        if archive.get("feedback") is not None:
+            raise ValueError("frozen archive without an evaluation cannot carry feedback")
+    # New and legacy archives use the same canonical digest of every field
+    # except replay.  Legacy archives never attested the feedback diagnostic;
+    # present legacy feedback is checked during replay, absent feedback cannot.
     digest = _frozen_replay_digest(archive)
     stored = archive.get("replay")
     if not isinstance(stored, Mapping) or stored.get("digest") != digest:

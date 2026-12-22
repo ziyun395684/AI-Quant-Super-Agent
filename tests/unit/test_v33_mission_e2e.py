@@ -168,7 +168,9 @@ def _role_body(variant: str, role: str, refs, context: dict) -> dict:
         return _decision_context(context)
     if role == "A02":
         holding = 3 if (
-            context.get("require_material_change") or context.get("round_no", 1) > 1
+            variant == "scope_holding"
+            or context.get("require_material_change")
+            or context.get("round_no", 1) > 1
         ) else 2
         return {
             "mechanism": "Volume expansion predicts next-close strength.",
@@ -194,8 +196,8 @@ def _role_body(variant: str, role: str, refs, context: dict) -> dict:
             ["ge", ["held_sessions"], ["int", 1]],
             ["lt", ["field", "close"], ["int", 1]],
         ]
-        if variant == "hypothesis_holding":
-            # Never exits on its own; only the frozen hypothesis holding limit can.
+        if variant in ("hypothesis_holding", "scope_holding"):
+            # Never exits on its own; only the frozen holding limit can.
             exit_rule = ["lt", ["field", "close"], ["int", 1]]
         return {
             "schema": "StrategySpec.v2",
@@ -761,6 +763,16 @@ def _legacy_archive(archive: dict) -> dict:
     return legacy
 
 
+def _legacy_feedback_archive(archive: dict) -> dict:
+    """Derive the 59d2ce1 shape: no schema yet, feedback present."""
+    import copy
+
+    legacy = copy.deepcopy(archive)
+    legacy.pop("schema", None)
+    legacy["replay"] = {"digest": _replay_digest(legacy)}
+    return legacy
+
+
 def test_v33_t17_round_two_parent_version_chain():
     env = _env("parent_chain", variant="normal", rounds=2)
     result = env["service"].run(env["spec"])
@@ -978,6 +990,47 @@ def test_v33_t17_replay_honors_frozen_hypothesis_holding():
     assert env["seen"] == seen_before
 
 
+def test_v33_t17_replay_honors_frozen_scope_holding(monkeypatch):
+    from poc.research import strategy_runtime
+
+    # Normal validation rejects holding > scope.max_holding_sessions, so this
+    # fixture relaxes only that gate to create a real Mission archive whose
+    # frozen scope is stricter than the frozen hypothesis/config holding.
+    monkeypatch.setattr(autonomous_mission, "MAX_HELD_SESSIONS", 2)
+    original = strategy_runtime._compile_checked_spec
+
+    def relaxed(hypothesis, scope, spec):
+        if hypothesis.holding > scope.max_holding_sessions:
+            hypothesis = replace(hypothesis, holding=scope.max_holding_sessions)
+        return original(hypothesis, scope, spec)
+
+    monkeypatch.setattr(strategy_runtime, "_compile_checked_spec", relaxed)
+    env = _env("scope_holding", variant="scope_holding", evaluation_config=True)
+    result = env["service"].run(env["spec"])
+    assert result["state"] == "COMPLETED"
+    archive = result["archives"][0]["archive"]
+    assert archive["search_scope"]["max_holding_sessions"] == 2
+    assert archive["hypothesis"]["holding"] == 3
+    assert archive["evaluation"]["replay_config"]["max_holding_sessions"] is None
+    assert "max_holding_sessions" not in archive["strategy"]["spec"]
+    rows = archive["evaluation"]["rows"]
+    assert not any(row["evaluation"]["exit_hit"] for row in rows)
+    assert any(
+        row["held_sessions"] == 2 and row["units"] > 0 and row["pending_target_units"] == 0
+        for row in rows
+    )
+    assert any(
+        row["fill"] and "RISK_EXIT" in row["fill"]["difference_reason"] for row in rows
+    )
+    seen_before = list(env["seen"])
+    replayed = replay_frozen_round(archive)
+    assert replayed["digest"] == archive["replay"]["digest"]
+    assert replayed["evaluation"]["summary"] == archive["evaluation"]["summary"]
+    assert replayed["evaluation"]["ledger_digest"] == archive["evaluation"]["ledger_digest"]
+    assert replayed["evaluation"]["evidence_digest"] == archive["evaluation"]["evidence_digest"]
+    assert env["seen"] == seen_before
+
+
 def test_v33_t17_archive_schema_and_legacy_replay():
     import copy
 
@@ -1009,11 +1062,24 @@ def test_v33_t17_archive_schema_and_legacy_replay():
     with pytest.raises(ValueError, match="frozen replay digest mismatch"):
         replay_frozen_round(tampered)
 
-    legacy_with_feedback = copy.deepcopy(legacy_first)
-    legacy_with_feedback["feedback"] = first["feedback"]
-    legacy_with_feedback["replay"] = {"digest": _replay_digest(legacy_with_feedback)}
-    with pytest.raises(ValueError, match="legacy frozen archive must not carry feedback"):
-        replay_frozen_round(legacy_with_feedback)
+    legacy_feedback_first = _legacy_feedback_archive(first)
+    legacy_feedback_second = _legacy_feedback_archive(second)
+    for legacy, source in (
+        (legacy_feedback_first, first),
+        (legacy_feedback_second, second),
+    ):
+        assert "schema" not in legacy and "feedback" in legacy
+        replayed = replay_frozen_round(legacy)
+        assert replayed["digest"] == legacy["replay"]["digest"]
+        assert replayed["evaluation"]["summary"] == source["evaluation"]["summary"]
+        assert replayed["evaluation"]["ledger_digest"] == source["evaluation"]["ledger_digest"]
+        assert replayed["evaluation"]["evidence_digest"] == source["evaluation"]["evidence_digest"]
+
+    legacy_wrong_feedback = copy.deepcopy(legacy_feedback_first)
+    legacy_wrong_feedback["feedback"] = {**first["feedback"], "fills": 0}
+    legacy_wrong_feedback["replay"] = {"digest": _replay_digest(legacy_wrong_feedback)}
+    with pytest.raises(ValueError, match="frozen round feedback mismatch"):
+        replay_frozen_round(legacy_wrong_feedback)
 
     legacy_tampered_parent = copy.deepcopy(legacy_second)
     legacy_tampered_parent["previous_archive_digest"] = "0" * 64
