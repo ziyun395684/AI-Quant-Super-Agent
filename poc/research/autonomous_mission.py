@@ -131,6 +131,7 @@ _ROUNDS_DDL = """CREATE TABLE IF NOT EXISTS aqs_v33_rounds (
  PRIMARY KEY(mission, round_no))"""
 _ARCHIVES_DDL = """CREATE TABLE IF NOT EXISTS aqs_lab_archives (
  mission TEXT PRIMARY KEY, digest TEXT NOT NULL, payload BLOB NOT NULL)"""
+ARCHIVE_SCHEMA = "AutonomousRoundArchive.v2"
 
 
 def _canon(value: object) -> str:
@@ -314,7 +315,15 @@ def _evidence_document(
 
 
 def replay_frozen_round(archive: Mapping[str, object]) -> dict[str, object]:
-    """Replay a stored round from frozen responses only; no transport is touched."""
+    """Replay a stored round from frozen responses only; no transport is touched.
+
+    Current archives carry ``schema == ARCHIVE_SCHEMA`` and must contain
+    ``feedback``, recomputed here from the replayed summary.  A legacy archive
+    with no ``schema`` key is read-only compatible only when it has no
+    ``feedback`` field; its digest still binds every other frozen field, but
+    legacy packages never verified the feedback diagnostic.  Unknown schemas
+    are rejected rather than guessed at.
+    """
     if not isinstance(archive, Mapping):
         raise ValueError("frozen round archive must be a mapping")  # noqa: TRY004
     round_no = archive.get("round_no")
@@ -327,6 +336,14 @@ def replay_frozen_round(archive: Mapping[str, object]) -> dict[str, object]:
             raise ValueError("round 1 archive cannot carry a parent digest")
     elif type(previous) is not str or len(previous) != 64:
         raise ValueError("round 2 archive lacks a parent digest")
+    legacy = "schema" not in archive
+    if legacy:
+        if "feedback" in archive:
+            raise ValueError("legacy frozen archive must not carry feedback")
+    elif archive.get("schema") != ARCHIVE_SCHEMA:
+        raise ValueError(f"unsupported frozen archive schema: {archive.get('schema')!r}")
+    elif "feedback" not in archive:
+        raise ValueError("frozen archive missing feedback")
     calls = archive.get("role_calls") or []
     if not isinstance(calls, list):
         raise ValueError("frozen role calls must be a list")  # noqa: TRY004
@@ -508,18 +525,26 @@ def replay_frozen_round(archive: Mapping[str, object]) -> dict[str, object]:
         bars_digest = _hex(_canon(bars))
         if bars_digest != evaluation.get("bars_digest"):
             raise ValueError("frozen bars digest mismatch")
-        result = replay_strategy(compiled, bars, config, costs=cost_model)
+        result = replay_strategy(
+            compiled,
+            bars,
+            config,
+            costs=cost_model,
+            hypothesis=hypothesis,
+            scope=scope,
+        )
         if (
             result.ledger_digest != evaluation.get("ledger_digest")
             or result.summary != evaluation.get("summary")
         ):
             raise ValueError("frozen replay evaluation mismatch")
-        expected_feedback = round_feedback(
-            result.summary,
-            benchmark_ref=str(archive.get("benchmark_ref", BENCHMARK_REF)),
-        )
-        if archive.get("feedback") != expected_feedback:
-            raise ValueError("frozen round feedback mismatch")
+        if not legacy:
+            expected_feedback = round_feedback(
+                result.summary,
+                benchmark_ref=str(archive.get("benchmark_ref", BENCHMARK_REF)),
+            )
+            if archive.get("feedback") != expected_feedback:
+                raise ValueError("frozen round feedback mismatch")
         expected_doc = _evidence_document(
             candidate,
             attempt_id=str(evaluation.get("attempt_id")),
@@ -557,6 +582,8 @@ def replay_frozen_round(archive: Mapping[str, object]) -> dict[str, object]:
     else:
         if archive.get("strategy") is not None:
             raise ValueError("frozen strategy without an evaluation")
+    # Legacy (pre-schema) archives use the same canonical field digest, but
+    # they never covered the feedback diagnostic; new archives bind both.
     digest = _frozen_replay_digest(archive)
     stored = archive.get("replay")
     if not isinstance(stored, Mapping) or stored.get("digest") != digest:
@@ -1727,6 +1754,7 @@ class AutonomousMission:
             }
         hkey = stage.get("hypothesis_key")
         archive: dict[str, object] = {
+            "schema": ARCHIVE_SCHEMA,
             "mission_id": self._mission_id,
             "round_no": round_no,
             "scope": "LAB_OFFLINE",
