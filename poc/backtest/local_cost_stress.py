@@ -1,7 +1,8 @@
 """Transaction-cost stress tests of the local close fixture.
 
-Each scenario reruns ``run_local_close_backtest`` on the same local daily export with a
-different fee multiplier, including the zero-fee counterfactual when requested.  The
+The stock_stress entry point separately runs T22 training-only execution diagnostics.
+Each legacy scenario reruns ``run_local_close_backtest`` on the same local daily export
+with a different fee multiplier, including zero fees when requested. The legacy
 result is local mechanism evidence only: it covers the single fee dimension and does not
 represent slippage, market impact or formal DEL-006/BT-010 acceptance.
 """
@@ -16,6 +17,7 @@ from hashlib import sha256
 from pathlib import Path
 
 from poc.backtest.local_daily_close import run_local_close_backtest
+from poc.backtest.stock_stress import STOCK_STRESS_CASES, STOCK_STRESS_VERSION, stock_stress_case
 from poc.backtest.synthetic_close_accounting import FixedThreshold
 
 COST_STRESS_FORMAT = "aqs-local-cost-stress-v1"
@@ -198,3 +200,26 @@ def render_cost_stress_markdown(result: CostStressResult) -> str:
         )
     lines.append("")
     return "\n".join(lines)
+
+
+def stock_stress(prices: tuple[int, ...], *, threshold: int, holding: int, cost_bps: int) -> dict:
+    """Run the complete fixed training grid. Summaries exclude unavailable scenarios."""
+    cases = {
+        key: stock_stress_case(key, prices, threshold=threshold, holding=holding, cost_bps=cost_bps)
+        for key in STOCK_STRESS_CASES
+    }
+    returns = {
+        key: Fraction(item["net_return"])
+        for key, item in cases.items()
+        if item["status"] == "EVALUATED"
+    }
+    return {
+        "version": STOCK_STRESS_VERSION,
+        "cases": cases,
+        "summary": {
+            "evaluated": len(returns),
+            "worst_net_return": str(min(returns.values())) if returns else None,
+            "loss_cases": [key for key, value in returns.items() if value < 0],
+            "unavailable": [key for key in cases if key not in returns],
+        },
+    }

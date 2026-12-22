@@ -423,3 +423,40 @@ def render_provisional_defaults_markdown(config: EvaluationConfig = DEFAULT_CONF
             f"- 生效配置摘要：`{config_digest(config)}`（版本 {DEFAULTS_VERSION}）。",
         ]
     )
+
+
+def stock_assessment_policy(
+    stress_version: str, cases: tuple[str, ...], metric_version: str
+) -> dict:
+    """PRD §10 stock strategy ranking. Separate from data-quality weighting."""
+    return {
+        "version": "LAB_STOCK_8D_V1",
+        "market": "STOCK",
+        "frequency": "1d",
+        "status": "PROVISIONAL",
+        "ranking_only": True,
+        "periods_per_year": 252,
+        "annual_rf_bps": 0,
+        "compound": "SYNTHETIC_CLOSE",
+        "metric_version": metric_version,
+        "serial_correlation": "DESCRIPTIVE_UNADJUSTED",
+        "stress_cases": list(cases),
+        "stress_version": stress_version,
+        "stress_sample": "TRAIN",
+        "thresholds": config_manifest()["TBD-006"],
+        "normalization": config_manifest()["TBD-016"],
+        "require_positive_oos": True,
+        "weights": {
+            "return": 10,
+            "risk_adjusted": 20,
+            "risk": 15,
+            "trading": 5,
+            "robustness": 15,
+            "oos": 15,
+            "feasibility": 10,
+            "statistical": 10,
+        },
+        "stop": "ANY_HARD_FAILURE_OR_INCOMPLETE_OR_FAMILY_LIMIT",
+        "inference": "NO_VALIDATED_NULL_OR_INDEPENDENCE",
+        "research_qualified": False,
+    }

@@ -12,6 +12,8 @@ from pathlib import Path
 from statistics import NormalDist, mean, stdev
 
 from poc.backtest.outer_window import score_paired_accounts
+from poc.backtest.stock_assessment import read_stock_assessment as _read_stock_assessment
+from poc.backtest.stock_assessment import run_assessment
 from poc.research.provisional_evaluation_defaults import (
     StrategyEvaluationThresholds,
     config_digest,
@@ -907,3 +909,17 @@ def _summarize_v2(
             },
         },
     }
+
+
+def run_stock_assessment(study, *, ledger_path: Path, execution_path: Path) -> dict:
+    """Freeze the daily stock policy before training, then evaluate the reconciled book."""
+    return run_assessment(
+        study, ledger_path=ledger_path, execution_path=execution_path, score=score_window
+    )
+
+
+def read_stock_assessment(protocol_id: str, *, ledger_path: Path, execution_path: Path) -> dict:
+    """Recheck the frozen study without consuming another scoring attempt."""
+    return _read_stock_assessment(
+        protocol_id, ledger_path=ledger_path, execution_path=execution_path
+    )

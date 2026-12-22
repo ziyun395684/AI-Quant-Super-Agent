@@ -9,8 +9,16 @@ from fractions import Fraction
 from hashlib import sha256
 from pathlib import Path
 
+from poc.backtest.local_cost_stress import (
+    STOCK_STRESS_CASES,
+    STOCK_STRESS_VERSION,
+    stock_stress_case,
+)
 from poc.backtest.outer_window import ENGINE
+from poc.backtest.stock_metric_dictionary import VERSION as METRIC_VERSION
 from poc.data.research_windows import outer_windows
+from poc.research.feedback_semantics import normalize_feedback
+from poc.research.provisional_evaluation_defaults import stock_assessment_policy
 from poc.research.synthetic_experiment_register import TrialLedger
 
 
@@ -35,6 +43,7 @@ class OuterStudy:
     compute_limit: int
     comparison: tuple[datetime, ...] = ()
     g6: tuple[datetime, ...] = ()
+    assessment: bool = False
 
 
 def _encode(obj):
@@ -47,6 +56,8 @@ def _digest(obj):
 
 def _inputs(spec):
     values = asdict(spec)
+    if not spec.assessment:
+        del values["assessment"]
     for key in ("comparison", "g6"):
         # The host supplies exclusions only. Retain the bounds, never any reserved samples.
         if len(values[key]) > 2:
@@ -66,6 +77,8 @@ def _restore(raw):
 
 
 def _plan(spec):
+    if type(spec.assessment) is not bool:
+        raise ValueError("invalid assessment flag")
     windows = outer_windows(
         spec.calendar,
         train=spec.train,
@@ -135,6 +148,10 @@ def _plan(spec):
             for w in windows
         ],
     }
+    if spec.assessment:
+        manifest["assessment"] = stock_assessment_policy(
+            STOCK_STRESS_VERSION, STOCK_STRESS_CASES, METRIC_VERSION
+        )
     return windows, manifest
 
 
@@ -171,11 +188,16 @@ def _drive(spec, windows, manifest, record):
         winner = min(validations, key=_rank)
         version = winner["version"]
         threshold = winner["threshold"]
+        diagnostics = {
+            case: record(i, "DIAGNOSTIC", version, threshold, winner["attempt_id"], train, case)
+            for case in manifest.get("assessment", {}).get("stress_cases", [])
+        }
         sealed = record(i, "SEAL", version, threshold, winner["attempt_id"], ())
         outer = tuple(prices[d] for d in window["outer"])
         score = record(i, "OUTER", version, threshold, sealed["attempt_id"], outer)
         reports.append(
             {
+                **({"diagnostics": diagnostics} if diagnostics else {}),
                 "fold": i,
                 "fit_digest": fit_digest,
                 "fits": fits,
@@ -268,7 +290,7 @@ def execute_study(spec: OuterStudy, *, ledger_path: Path, execution_path: Path, 
             raise ValueError("already registered; reconcile instead")
         db.execute("INSERT INTO outer_inputs VALUES(?,?)", (pid, _inputs(spec)))
 
-        def record(i, role, version, threshold, parent, prices):
+        def record(i, role, version, threshold, parent, prices, case=None):
             bounds = manifest["folds"][i]["outer"]
             aid = ledger.begin(
                 pid,
@@ -281,7 +303,15 @@ def execute_study(spec: OuterStudy, *, ledger_path: Path, execution_path: Path, 
             evidence = {"threshold": threshold}
             state = "FAILED"
             try:
-                if role == "SEAL":
+                if role == "DIAGNOSTIC":
+                    evidence["result"] = stock_stress_case(
+                        case,
+                        prices,
+                        threshold=threshold,
+                        holding=spec.holding,
+                        cost_bps=spec.cost_bps,
+                    )
+                elif role == "SEAL":
                     evidence.update(window=bounds, benchmark=manifest["benchmark"])
                 else:
                     evidence["result"] = score(
@@ -290,6 +320,13 @@ def execute_study(spec: OuterStudy, *, ledger_path: Path, execution_path: Path, 
                 state = "COMPLETED"
             except Exception as exc:
                 evidence["error"] = type(exc).__name__
+                if spec.assessment:
+                    evidence["feedback"] = normalize_feedback(
+                        None,
+                        ["INVALID_EVIDENCE"],
+                        "INVALID",
+                        context={"evidence_refs": [aid], "source_digest": version},
+                    )
                 raise
             finally:
                 event = _event(pid, aid, i, role, version, parent, bounds, state, evidence)
@@ -316,14 +353,23 @@ def reconcile_study(protocol_id: str, *, ledger_path: Path, execution_path: Path
             raise ValueError("manifest mismatch")
         events = iter(book["attempts"])
 
-        def record(i, role, version, threshold, parent, prices):
+        def record(i, role, version, threshold, parent, prices, case=None):
             row = next(events, None)
             if not row or row["state"] != "COMPLETED":
                 raise ValueError("incomplete study")
             bounds = manifest["folds"][i]["outer"]
             aid = row["attempt_id"]
             evidence = {"threshold": threshold}
-            if role == "SEAL":
+            if role == "DIAGNOSTIC":
+                result = row["evidence"].get("result")
+                if (
+                    not result
+                    or result["case"] != case
+                    or result["version"] != manifest["assessment"]["stress_version"]
+                ):
+                    raise ValueError("wrong diagnostic or version")
+                evidence["result"] = result
+            elif role == "SEAL":
                 evidence.update(window=bounds, benchmark=manifest["benchmark"])
             else:
                 result = row["evidence"].get("result")

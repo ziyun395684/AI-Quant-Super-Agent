@@ -949,3 +949,202 @@ def test_review_minimum_trade_count_cannot_pool_folds_with_oos(tmp_path):
     assert summary["sample_sufficiency"]["oos_completed_trades"] == 2
     assert summary["sample_sufficiency"]["valid_rolling_folds"] == 0
     assert summary["sample_sufficiency"]["status"] == "INSUFFICIENT"
+
+
+def evaluation_fixture(*, outcome=(100, 100, 100, 110, 100, 120, 98), shift=0):
+    from datetime import UTC, datetime, timedelta
+
+    from poc.backtest.local_daily_walk_forward import OuterStudy
+
+    days = tuple(datetime(2024, 1, 1, 7, tzinfo=UTC) + timedelta(days=i + shift) for i in range(76))
+    clean = (100, 110, 100, 120, 100, 99, 98)
+    prices = (clean + (90, 90) + clean[:6] + (90, 90) + outcome + (90, 90)) * 3
+    return OuterStudy(
+        mission=f"M-{shift}",
+        symbol="LAB",
+        calendar=days,
+        days=days,
+        visible_at=days,
+        prices=prices[:76],
+        search_bps=(50, 200, 400),
+        train=7,
+        validation=6,
+        outer=7,
+        holding=1,
+        embargo=1,
+        cost_bps=1,
+        trial_limit=36,
+        compute_limit=156,
+    )
+
+
+def assessment_stores(folder):
+    return {"ledger_path": folder / "L.db", "execution_path": folder / "E.db"}
+
+
+def test_v33_t22_real_registered_dimensions_and_readback(tmp_path):
+    from poc.backtest import lab_stock_evaluation as api
+
+    paths = assessment_stores(tmp_path)
+    result = api.run_stock_assessment(evaluation_fixture(), **paths)
+    assert result["status"] == "EXPLORATORY_PASS" and not result["research_qualified"]
+    assert result["risk"]["status"] == "PASS"
+    assert result["policy"]["market"] == "STOCK" and result["policy"]["status"] == "PROVISIONAL"
+    assert result["compute_runs"] == 39 and result["statistical_trials"] == 9
+    assert len(result["folds"]) == 3
+    for fold in result["folds"]:
+        assert len(fold["stress"]) == 7
+        assert len(fold["dimensions"]) == 8
+        assert fold["metrics"]["completed_trades"]["value"] == 1
+        assert fold["metrics"]["net_return"]["value"] == pytest.approx(18 / 10000)
+        assert fold["metrics"]["capacity"]["value"] is None
+        assert fold["feedback"]["schema"] == "FeedbackV2"
+        assert fold["feedback"]["evidence_refs"] == [fold["outer_id"]]
+        for name in (
+            "dsr",
+            "pbo",
+            "confidence_interval",
+            "effective_sample_size",
+            "multiplicity",
+            "dependent_bootstrap",
+        ):
+            assert fold["metrics"][name]["value"] is None and fold["metrics"][name]["reason"]
+        assert fold["composite"] is None
+    before = [p.read_bytes() for p in paths.values()]
+    assert api.read_stock_assessment(result["protocol_id"], **paths) == result
+    assert before == [p.read_bytes() for p in paths.values()]
+
+
+@pytest.mark.parametrize(
+    "outcome,cause,status",
+    [
+        ((100, 100, 100, 110, 100, 101, 98), "COST_SENSITIVE", "HARD_LINE_FAILED"),
+        ((100, 110, 100, 70, 70, 69, 68), "BELOW_OR_EQUAL_CASH", "HARD_LINE_FAILED"),
+        ((100, 110, 5000, 2500, 140, 139, 120), "RISK_LIMIT", "HARD_LINE_FAILED"),
+        ((100,) * 7, "NO_FILL", "NOT_EVALUATED"),
+    ],
+)
+def test_v33_t22_no_false_success(tmp_path, outcome, cause, status):
+    from poc.backtest import lab_stock_evaluation as api
+
+    result = api.run_stock_assessment(
+        evaluation_fixture(outcome=outcome), **assessment_stores(tmp_path)
+    )
+    assert result["status"] == status and result["stop"]
+    for fold in result["folds"]:
+        assert cause in fold["feedback"]["causes"]
+        assert fold["metrics"]["return_decay"]["value"] > 0
+        if status == "HARD_LINE_FAILED":
+            assert result["risk"]["status"] == "REJECT"
+            assert "SELECT_NEW_OPPORTUNITY" not in fold["feedback"]["allowed_actions"]
+
+
+def test_v33_t22_limit_is_a_stop_without_new_side_effects(tmp_path):
+    from dataclasses import replace
+
+    from poc.backtest import lab_stock_evaluation as api
+
+    paths = assessment_stores(tmp_path)
+
+    def limited(n):
+        return replace(evaluation_fixture(shift=n), trial_limit=9)
+
+    first = api.run_stock_assessment(limited(0), **paths)
+    assert first["status"] == "STOP_LIMIT" and first["stop"]
+    before = [p.read_bytes() for p in paths.values()]
+    second = api.run_stock_assessment(limited(100), **paths)
+    assert second["status"] == "STOP_LIMIT" and second["stop"] and not second["folds"]
+    assert second["feedback"]["evidence_refs"] == [first["protocol_id"]]
+    assert "STOP_NEW_SIDE_EFFECTS" in second["feedback"]["allowed_actions"]
+    assert before == [p.read_bytes() for p in paths.values()]
+
+
+def test_v33_t22_high_profit_does_not_cancel_one_bad_drawdown(tmp_path):
+    from poc.backtest import lab_stock_evaluation as api
+
+    # Buy 8000, sell 5000, buy 5001, sell 17001. Positive net and large drawdown.
+    result = api.run_stock_assessment(
+        evaluation_fixture(outcome=(100, 110, 8000, 5000, 5100, 5001, 17001)),
+        **assessment_stores(tmp_path),
+    )
+    assert result["status"] == "HARD_LINE_FAILED"
+    assert all(f["metrics"]["net_return"]["value"] > 0.85 for f in result["folds"])
+    assert "DRAWDOWN_HARD_LINE" in result["risk"]["reason_codes"]
+    assert not result["research_qualified"]
+
+
+def test_v33_t22_rejects_non_preregistered_evaluation(tmp_path):
+    from poc.backtest import lab_stock_evaluation as api
+    from poc.backtest.local_daily_walk_forward import run_outer_study
+
+    paths = assessment_stores(tmp_path)
+    prior = run_outer_study(evaluation_fixture(), **paths)
+    with pytest.raises(ValueError):
+        api.read_stock_assessment(prior["protocol_id"], **paths)
+
+
+@pytest.mark.parametrize("exit_price,gross,net", [(120, 19, 15), (101, 0, -4)])
+def test_v33_t22_reentry_on_exit_is_also_charged(tmp_path, exit_price, gross, net):
+    from poc.backtest import lab_stock_evaluation as api
+
+    result = api.run_stock_assessment(
+        evaluation_fixture(outcome=(100, 110, 100, exit_price, 100, 99, 98)),
+        **assessment_stores(tmp_path),
+    )
+    for fold in result["folds"]:
+        m = fold["metrics"]
+        assert m["completed_trades"]["value"] == 2 and m["fees"]["value"] == 4
+        assert m["gross_return"]["value"] == pytest.approx(gross / 10000)
+        assert m["net_return"]["value"] == pytest.approx(net / 10000)
+        if gross == 0:
+            assert "COST_SENSITIVE" not in fold["feedback"]["causes"]
+
+
+def test_v33_t22_policy_immutable_and_bound_to_score(tmp_path):
+    from poc.backtest import lab_stock_evaluation as api
+    from poc.research.hypothesis_contract import assess_stock_risk
+    from poc.research.trial_ledger import TrialLedger
+
+    paths = assessment_stores(tmp_path)
+    result = api.run_stock_assessment(evaluation_fixture(), **paths)
+    policy = result["policy"]
+    assert sum(policy["weights"].values()) == 100
+    policy["thresholds"]["max_drawdown_pct"] = "100"
+    assert (
+        api.read_stock_assessment(result["protocol_id"], **paths)["policy"]["thresholds"][
+            "max_drawdown_pct"
+        ]
+        == "20"
+    )
+    records = TrialLedger(paths["ledger_path"]).export(result["protocol_id"])
+    assert len([a for a in records["attempts"] if a["stage"] == "DIAGNOSTIC"]) == 21
+    for dd, expected in ((2000, "PASS"), (2001, "REJECT")):
+        risk = assess_stock_risk(
+            net_return=Fraction(1, 2), max_drawdown=Fraction(dd, 10000), completed_trades=7
+        )
+        assert risk.status.value == expected
+
+
+def test_v33_t22_diagnostic_failure_cannot_be_evidence(tmp_path, monkeypatch):
+    from poc.backtest import lab_stock_evaluation as api
+    from poc.backtest import outer_study
+    from poc.research.trial_ledger import TrialLedger
+
+    paths = assessment_stores(tmp_path)
+
+    def fail(*args, **kw):
+        raise ArithmeticError("diagnostic fault")
+
+    monkeypatch.setattr(outer_study, "stock_stress_case", fail)
+    with pytest.raises(ArithmeticError, match="diagnostic fault"):
+        api.run_stock_assessment(evaluation_fixture(), **paths)
+    ledger = TrialLedger(paths["ledger_path"])
+    (pid,) = ledger.protocol_ids()
+    book = ledger.export(pid)
+    last = book["attempts"][-1]
+    assert last["stage"] == "DIAGNOSTIC" and last["state"] == "FAILED"
+    assert book["compute_runs"] == 6
+    assert last["evidence"]["feedback"]["causes"] == ["INVALID_EVIDENCE"]
+    assert last["evidence"]["feedback"]["evidence_refs"] == [last["attempt_id"]]
+    with pytest.raises(ValueError):
+        api.read_stock_assessment(pid, **paths)

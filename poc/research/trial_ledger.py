@@ -117,6 +117,14 @@ def _check_lineage(rows, stage, version, parent, window, outer):
         raise ValueError("outer window mismatch")
 
 
+class TrialLimit(ValueError):
+    """No new reservation. Link the refusal to the previous family registration."""
+
+    def __init__(self, previous: str | None):
+        super().__init__("family limit insufficient for plan")
+        self.previous = previous
+
+
 class TrialLedger:
     """Reservations precede work. Interrupted attempts stay charged on restart."""
 
@@ -206,13 +214,17 @@ class TrialLedger:
             # Actual reservations still recheck the shared budget inside begin().
             folds = len(manifest["folds"])
             trials = len(manifest["search_bps"]) * folds
-            runs = trials + 3 * folds
+            runs = (
+                trials + (3 + len(manifest.get("assessment", {}).get("stress_cases", []))) * folds
+            )
+            previous = None
             for row in self._rows(conn):
                 if protocols[row["protocol_id"]][1]["family_id"] == manifest["family_id"]:
+                    previous = row["protocol_id"]
                     trials += row["statistical_trials"]
                     runs += row["compute_runs"]
             if trials > manifest["trial_limit"] or runs > manifest["compute_limit"]:
-                raise ValueError("family limit insufficient for plan")
+                raise TrialLimit(previous)
             conn.execute(
                 "INSERT INTO trial_protocols VALUES(?,?,?)", (pid, mission, _encode(manifest))
             )

@@ -15,11 +15,13 @@ from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
+from fractions import Fraction
 from hashlib import sha256
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
+from poc.research.provisional_evaluation_defaults import DEFAULT_STRATEGY_THRESHOLDS
 from poc.scheduler.agent_roster import AgentId
 from poc.scheduler.discussion import SyntheticDiscussion
 
@@ -826,6 +828,29 @@ def assess_policy_risk(
         codes.append("RESTRICTED_BLIND_WINDOW")
     unique = tuple(dict.fromkeys(codes))
     return RiskReview(RiskStatus.REJECT if unique else RiskStatus.PASS, unique)
+
+
+def assess_stock_risk(
+    *, net_return: Fraction, max_drawdown: Fraction, completed_trades: int
+) -> RiskReview:
+    """A07 after a sealed synthetic score. Apply per-window rules before ranking."""
+    if (
+        type(net_return) is not Fraction
+        or type(max_drawdown) is not Fraction
+        or not 0 <= max_drawdown <= 1
+        or type(completed_trades) is not int
+        or completed_trades < 0
+    ):
+        return RiskReview(RiskStatus.REJECT, ("INVALID_EVIDENCE",))
+    limits = DEFAULT_STRATEGY_THRESHOLDS
+    codes = []
+    if max_drawdown * 100 > Fraction(limits.max_drawdown_pct):
+        codes.append("DRAWDOWN_HARD_LINE")
+    if completed_trades and net_return <= 0:
+        codes.append("CASH_BASELINE_NOT_EXCEEDED")
+    if completed_trades and net_return * 100 < Fraction(limits.min_total_return_pct):
+        codes.append("RETURN_HARD_LINE")
+    return RiskReview(RiskStatus.REJECT if codes else RiskStatus.PASS, tuple(codes))
 
 
 # -- A00 ranking ---------------------------------------------------------------
