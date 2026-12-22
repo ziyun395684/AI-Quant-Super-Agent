@@ -4,6 +4,63 @@ from datetime import datetime
 from itertools import pairwise
 
 
+def outer_windows(
+    days: tuple[datetime, ...],
+    *,
+    train: int,
+    validation: int,
+    outer: int,
+    holding: int,
+    embargo: int,
+    comparison: tuple[datetime, ...] = (),
+    g6: tuple[datetime, ...] = (),
+) -> tuple[dict[str, tuple[datetime, ...]], ...]:
+    """Partition a trusted synthetic stock calendar without recycling an exposed day.
+
+    The host supplies complete development sessions. Optional comparison and G6
+    bounds are exclusion metadata only, ordered after development. Neither their
+    observations nor their timestamps enter the returned plan. Count gaps in
+    trading sessions, including between the last score and the next refit.
+    """
+    if (
+        any(type(value) is not int for value in (train, validation, outer, holding, embargo))
+        or holding < 1
+        or embargo < 0
+        or min(train, validation, outer) < 2 + 1 + holding
+    ):
+        raise ValueError("invalid split or insufficient room for next-close holding")
+    prior = None
+    for block in (days, comparison, g6):
+        if type(block) is not tuple:
+            raise ValueError("frozen sessions must be a tuple")
+        for day in block:
+            if type(day) is not datetime or day.utcoffset() is None:
+                raise ValueError("daily close must be timezone-aware")
+            if prior is not None and (
+                day.tzinfo != prior.tzinfo
+                or day.time() != prior.time()
+                or day.date() <= prior.date()
+                or day <= prior
+            ):
+                raise ValueError("daily sessions are misaligned or overlap reserved windows")
+            prior = day
+
+    gap = holding + embargo
+    span = train + validation + outer + 2 * gap
+    result = []
+    for start in range(0, len(days) - span + 1, span + gap):
+        valid_start = start + train + gap
+        score_start = valid_start + validation + gap
+        result.append(
+            {
+                "train": days[start : start + train],
+                "validation": days[valid_start : valid_start + validation],
+                "outer": days[score_start : score_start + outer],
+            }
+        )
+    return tuple(result)
+
+
 def validate_research_windows(
     calendar: tuple[datetime, ...],
     train: tuple[datetime, ...],

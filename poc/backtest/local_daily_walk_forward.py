@@ -15,7 +15,10 @@ from fractions import Fraction
 from hashlib import sha256
 from pathlib import Path
 
+from poc.backtest.lab_stock_evaluation import score_window
 from poc.backtest.local_daily_close import build_close_version, run_local_close_backtest
+from poc.backtest.outer_study import OuterStudy, execute_study
+from poc.backtest.outer_study import reconcile_study as _reconcile
 from poc.backtest.synthetic_close_accounting import FixedThreshold
 
 
@@ -207,3 +210,15 @@ def render_walk_forward_markdown(result: WalkForwardResult) -> str:
         ]
     )
     return "\n".join(lines)
+
+
+def reconcile_study(protocol_id: str, *, ledger_path: Path, execution_path: Path) -> dict:
+    """Verify the registered study without another scoring run."""
+    return _reconcile(protocol_id, ledger_path=ledger_path, execution_path=execution_path)
+
+
+def run_outer_study(study: OuterStudy, *, ledger_path: Path, execution_path: Path) -> dict:
+    """Register, fit, seal and score disjoint synthetic stock folds under one trial budget."""
+    return execute_study(
+        study, ledger_path=ledger_path, execution_path=execution_path, score=score_window
+    )

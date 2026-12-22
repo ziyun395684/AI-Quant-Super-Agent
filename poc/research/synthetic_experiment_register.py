@@ -14,6 +14,19 @@ from pathlib import Path
 
 from poc.data.synthetic_ohlcv import FrozenOHLCVStore
 from poc.data.synthetic_snapshot_store import SyntheticSnapshotStore
+from poc.research.trial_ledger import TrialLedger
+
+__all__ = [
+    "AttemptOutcome",
+    "AttemptRecord",
+    "CandidateManifest",
+    "FrozenProtocol",
+    "OutcomeKind",
+    "RegistrationConflict",
+    "StopReason",
+    "SyntheticExperimentRegister",
+    "TrialLedger",
+]
 
 
 class RegistrationConflict(ValueError):

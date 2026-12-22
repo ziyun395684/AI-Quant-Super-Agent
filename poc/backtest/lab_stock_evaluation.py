@@ -11,6 +11,7 @@ from math import e, isfinite, sqrt
 from pathlib import Path
 from statistics import NormalDist, mean, stdev
 
+from poc.backtest.outer_window import score_paired_accounts
 from poc.research.provisional_evaluation_defaults import (
     StrategyEvaluationThresholds,
     config_digest,
@@ -57,6 +58,19 @@ EXECUTION_MODEL = {
     "cooldown": 0,
     "terminal_policy": "MARK_TO_MARKET_LAST_CLOSE",
 }
+
+
+def score_window(prices: tuple[int, ...], *, threshold: int, holding: int, cost_bps: int) -> dict:
+    """One sealed block with paired controls. Holding spans do not prove independence."""
+    result = score_paired_accounts(prices, threshold=threshold, holding=holding, cost_bps=cost_bps)
+    result["sample"] = {
+        "daily_intervals": len(prices) - 1,
+        "nonoverlapping_holding_intervals": (len(prices) - 3) // holding,
+        "window_count": 1,
+        "independent_observations": None,
+        "dependence": "NOT_EVALUATED",
+    }
+    return result
 
 
 def freeze_evaluation_policy(path: Path) -> dict:
