@@ -252,3 +252,28 @@ def test_v33_t17_legacy_stop_cannot_acquire_training_snapshots(tmp_path_factory,
     legacy["snapshot_manifests"] = revisions[0]["snapshot_manifests"]
     with pytest.raises(ValueError):
         _replay(legacy)
+
+
+@pytest.mark.parametrize("field", ["role_output", "refs", "context", "result_digest", "summary"])
+def test_v33_t17_failed_backtest_rejects_successful_node_evidence(missing, field):
+    parent, child = missing
+    archive = deepcopy(child)
+    assert archive["nodes"][6]["terminal_reason"] == "DATA_UNAVAILABLE"
+    archive["nodes"][6][field] = parent["nodes"][6][field]
+    with pytest.raises(ValueError):
+        _replay(archive, parent)
+
+
+@pytest.mark.parametrize("case", ["no_op", "unchanged", "empty_pool"])
+def test_v33_t17_stopped_node_rejects_foreign_references(tmp_path_factory, revisions, case):
+    options = {
+        "no_op": {"variant": "no_op"},
+        "unchanged": {"rounds": 2, "unchanged": True, "prices": e2e._LOSS_PRICES},
+        "empty_pool": {"volume": 0},
+    }
+    rounds = _run(tmp_path_factory, case, **options[case])
+    archive = deepcopy(rounds[-1])
+    (stop,) = [n for n in archive["nodes"] if n["state"] == "SUCCEEDED" and n["terminal_reason"]]
+    stop["refs"] = revisions[0]["evaluation"]["oos_refs"]
+    with pytest.raises(ValueError):
+        _replay(archive, rounds[0] if len(rounds) > 1 else None)

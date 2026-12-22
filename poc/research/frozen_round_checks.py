@@ -170,10 +170,14 @@ def check_snapshots(archive, *, historical):
     return bars
 
 
+def _strategy_compared(node):
+    return node["state"] == "SUCCEEDED" or "failed_write" in node
+
+
 def needs_revision_probe(archive):
     """Successful revisions compare an existing version, even if OOS never started."""
     nodes = {n["key"]: n for n in archive["nodes"]}
-    if nodes["strategy"]["state"] != "SUCCEEDED":
+    if not _strategy_compared(nodes["strategy"]):
         return False
     calls = {c["role"]: c for c in archive["role_calls"]}
     return (
@@ -265,7 +269,7 @@ def _check_stage_evidence(archive, nodes, calls):
     else:
         _require(not revising and context["parent_topic"] is None, "first proposal")
     prior = second and reason != "STRATEGY_REJECTED"
-    fields(prior and "strategy" in done, "parent_artifact_digest")
+    fields(prior and ("strategy" in done or probe), "parent_artifact_digest")
     if "A04" in calls:
         request = calls["A04"]
         proposal = request["context"]
@@ -319,6 +323,82 @@ def _check_limits(archive):
     )
 
 
+def _check_write_failure(archive, node):
+    detail = node["failed_write"]
+    stage = {
+        "hypothesis": "HYPOTHESIS",
+        "split": "PROTOCOL",
+        "strategy": "STRATEGY_PARAMS",
+        "backtest": "RESULT",
+    }[node["key"]]
+    code = detail["code"]
+    expected = {"stage": stage, "code": code}
+    if stage == "RESULT":
+        tag = sha256(archive["mission_id"].encode()).hexdigest()[:10].upper()
+        expected["attempt_id"] = f"SYNTH-V33-{tag}-{archive['round_no']}"
+        for name in ("ledger_digest", "evidence_digest"):
+            _require(re.fullmatch("[0-9a-f]{64}", detail[name]), "unpublished result")
+            expected[name] = detail[name]
+    if node["owner"] in ("A02", "A04"):
+        (call,) = [c for c in archive["role_calls"] if c["role"] == node["owner"]]
+        _require(call["status"] == "SETTLED", "proposal before failed write")
+    summary = f"UNKNOWN_FAULT:{code}"
+    _require(
+        archive.get("schema") == "AutonomousRoundArchive.v4"
+        and archive["reason"] == "UNKNOWN_FAULT"
+        and archive["failure_codes"] == [code]
+        and code
+        in {
+            "DUPLICATE_STAGE",
+            "EXECUTION_CONFLICT",
+            "LINEAGE_STORAGE_ERROR",
+            "LINEAGE_LINK_MISMATCH",
+            "UNKNOWN_EXECUTION",
+            "STAGE_ORDER_INVALID",
+            "TAMPERED",
+            "INVALID_PAYLOAD",
+            "INVALID_DIGEST",
+            "DIGEST_MISMATCH",
+            "INVALID_CONTRACT",
+        }
+        and detail == expected
+        and node["summary"] == summary
+        and node["result_digest"] == failure_result(f"{summary}:{_digest(detail)}").digest,
+        "lineage write failure",
+    )
+
+
+def _check_failed_task(archive, node):
+    reason = node["terminal_reason"]
+    output = None
+    if reason == "DATA_UNAVAILABLE":
+        _require(
+            node["key"] in ("pool", "backtest")
+            and node["summary"] == reason
+            and node["result_digest"] == failure_result(f"{reason}:{reason}").digest,
+            "missing data failure",
+        )
+        if node["key"] == "pool":
+            window = archive["window"]
+            output = {
+                "ref": f"WINDOW-R{archive['round_no']}",
+                "status": "REJECT",
+                "quality_flags": [],
+                "reason_codes": [reason],
+                "window": {
+                    "as_of": window["cutoff"],
+                    "train_end": window["cutoff"],
+                    "oos_end": window["oos"][-1],
+                },
+            }
+    _require(
+        node.get("role_output") == output
+        and node.get("context") is None
+        and node.get("refs") in (None, []),
+        "failed task evidence",
+    )
+
+
 def _check_terminal(archive):
     nodes = archive["nodes"]
     status = archive["terminal_status"]
@@ -332,6 +412,10 @@ def _check_terminal(archive):
         "node transitions",
     )
     last = active[-1]
+    for node in nodes:
+        if "failed_write" in node:
+            _require(node is last and node["state"] == "FAILED", "failed write stage")
+            _check_write_failure(archive, node)
     _require(
         (archive["evaluation"] is not None) == (nodes[6]["state"] == "SUCCEEDED"), "backtest state"
     )
@@ -361,6 +445,15 @@ def _check_terminal(archive):
             },
             "failed node",
         )
+        _check_failed_task(archive, last)
+        if "failed_write" in last:
+            return
+        if reason == "UNKNOWN_FAULT":
+            _require(
+                last["summary"].startswith("UNKNOWN_FAULT:")
+                and last["result_digest"] == failure_result(last["summary"]).digest,
+                "unknown fault digest",
+            )
         if reason in ("STRATEGY_REJECTED", "STRATEGY_RUNTIME_ERROR", "ROLE_REJECTED"):
             _require(last["summary"] == f"{reason}:{codes[0]}" and len(codes) == 1, "failure code")
         else:
@@ -368,6 +461,15 @@ def _check_terminal(archive):
         return
     _require(last["state"] == "SUCCEEDED", "terminal state")
     key = last["key"]
+    if key in ("decision", "pool", "hypothesis", "strategy"):
+        _require(
+            last["refs"] == [] and last["context"] is None and last["summary"] == reason,
+            "stopped task evidence",
+        )
+        if key == "pool":
+            _require(
+                last["result_digest"] == failure_result(f"{reason}:{reason}").digest, "empty pool"
+            )
     if key == "decision":
         action = archive["decision"]["action"]
         expected = {
@@ -491,12 +593,6 @@ def _check_failed_call(archive, node, calls):
     role = node["owner"]
     reason = node["terminal_reason"]
     call = calls.get(role)
-    _require(
-        node.get("role_output") is None
-        and node.get("context") is None
-        and node.get("refs") in (None, []),
-        "failed role output",
-    )
     if reason in (
         "ROLE_REJECTED",
         "STRATEGY_REJECTED",
@@ -846,7 +942,7 @@ def check_lineage(archive, parent, *, historical):
     proposal = nodes["strategy"]
     parent_digest = archive.get("parent_artifact_digest")
     parent_version = None
-    if proposal["state"] == "SUCCEEDED":
+    if proposal["state"] == "SUCCEEDED" or needs_revision_probe(archive):
         call = calls["A04"]
         parent_version = (
             strategy["parent_version"] if strategy else call["context"].get("parent_version")

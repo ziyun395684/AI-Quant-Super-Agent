@@ -12,7 +12,10 @@ from __future__ import annotations
 
 import csv
 import json
+import re
+import sqlite3
 from collections.abc import Callable, Mapping
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from decimal import DecimalException
 from fractions import Fraction
@@ -41,13 +44,17 @@ from poc.research.frozen_round_checks import (
     check_parent,
     check_snapshots,
     check_window,
+    needs_revision_probe,
     snapshot_bar,
 )
 from poc.research.hypothesis_contract import (
     HypothesisContractRejected,
+    LineageConflict,
+    LineageRejected,
     LineageStage,
     ResourceLimits,
     assess_policy_risk,
+    begin_lineage,
     hypothesis_from_raw,
     hypothesis_key,
     load_lineage,
@@ -145,7 +152,7 @@ _ROUNDS_DDL = """CREATE TABLE IF NOT EXISTS aqs_v33_rounds (
  PRIMARY KEY(mission, round_no))"""
 _ARCHIVES_DDL = """CREATE TABLE IF NOT EXISTS aqs_lab_archives (
  mission TEXT PRIMARY KEY, digest TEXT NOT NULL, payload BLOB NOT NULL)"""
-ARCHIVE_SCHEMA = "AutonomousRoundArchive.v3"
+ARCHIVE_SCHEMA = "AutonomousRoundArchive.v4"
 
 
 def _canon(value: object) -> str:
@@ -165,6 +172,59 @@ def _iso(moment: datetime) -> str:
 def _iso_us(moment: datetime) -> str:
     """Microsecond ISO form used by T15 register/evidence documents."""
     return moment.astimezone(UTC).isoformat(timespec="microseconds")
+
+
+def _execution_id(mission_id: str, round_no: int) -> str:
+    """Own the attempt even before A05 assigns a backtest attempt ID."""
+    return _hex(_canon([PIPELINE, mission_id, round_no]))
+
+
+def _verify_lineage_owner(archive, parent):
+    """Check scientific evidence separately from the owner of this execution."""
+    if archive.get("schema") != ARCHIVE_SCHEMA and "lineage_binding" not in archive:
+        return
+    owner = archive["lineage_binding"]
+    if archive["hypothesis_key"] is None:
+        if owner is not None:
+            raise ValueError("unexpected lineage owner")
+        return
+    execution_id = _execution_id(archive["mission_id"], archive["round_no"])
+    context = next(c["context"] for c in archive["role_calls"] if c["role"] == "A02")
+    topic = "TOPIC-" + context["symbol"]
+    evidence = archive["pool_digests"][topic]
+    parent_id = owner["parent_execution_id"]
+    if parent_id is not None and (
+        not isinstance(parent_id, str) or not re.fullmatch("[0-9a-f]{64}", parent_id)
+        or parent_id == execution_id
+    ):
+        raise ValueError("invalid research parent")
+    reason = archive["reason"]
+    if reason in ("NO_NEW_EVIDENCE", "LEGACY_EVIDENCE_UNKNOWN"):
+        if (reason == "NO_NEW_EVIDENCE") != (parent_id is not None):
+            raise ValueError("missing or unexpected duplicate reference")
+        change = reason
+    else:
+        change = "NEW_TRAINING_EVIDENCE" if parent_id else None
+    if owner != {
+        "execution_id": execution_id, "evidence_digest": evidence,
+        "parent_execution_id": parent_id, "change_reason": change,
+    }:
+        raise ValueError("frozen lineage ownership mismatch")
+    if not isinstance(evidence, str) or not re.fullmatch("[0-9a-f]{64}", evidence):
+        raise ValueError("invalid evidence reference")
+    if parent is not None and parent.get("lineage_binding"):
+        prior = parent["lineage_binding"]
+        same_key = archive["hypothesis_key"] == parent["hypothesis_key"]
+        if same_key and not parent_id:
+            raise ValueError("missing research predecessor")
+        if prior["execution_id"] == parent_id:
+            same_data = prior["evidence_digest"] == evidence
+            if not same_key or same_data != (reason == "NO_NEW_EVIDENCE"):
+                raise ValueError("inconsistent research predecessor")
+    binding_digest = _hex(_canon([archive["hypothesis_key"], owner]))
+    for row in archive["lineage"]:
+        if row["execution_id"] != execution_id or row["binding_digest"] != binding_digest:
+            raise ValueError("foreign research stage")
 
 
 def _payload(stage: LineageStage, value: object) -> dict[str, object]:
@@ -466,8 +526,10 @@ def _replay_frozen_round(archive, parent):
     if not isinstance(stored, Mapping) or stored.get("digest") != digest:
         raise ValueError("frozen replay digest mismatch")
     legacy = "schema" not in archive
-    historical = archive.get("schema") != ARCHIVE_SCHEMA
+    historical = archive.get("schema") not in (ARCHIVE_SCHEMA, "AutonomousRoundArchive.v3")
     limitations = []
+    if archive.get("schema") != ARCHIVE_SCHEMA:
+        limitations.append("EXECUTION_OWNERSHIP_NOT_ATTESTED")
     if historical:
         limitations.append("HISTORICAL_SCHEMA")
         if "snapshot_manifests" not in archive:
@@ -481,7 +543,7 @@ def _replay_frozen_round(archive, parent):
     elif round_no == 2:
         limitations.append("PARENT_NOT_SUPPLIED")
     if not legacy:
-        if archive.get("schema") not in (ARCHIVE_SCHEMA, "AutonomousRoundArchive.v2"):
+        if archive.get("schema") not in (ARCHIVE_SCHEMA, "AutonomousRoundArchive.v3", "AutonomousRoundArchive.v2"):
             raise ValueError(f"unsupported frozen archive schema: {archive.get('schema')!r}")
         if "feedback" not in archive:
             raise ValueError("frozen archive missing feedback")
@@ -536,6 +598,13 @@ def _replay_frozen_round(archive, parent):
             if role in validated:
                 # A settled model reply can still be rejected by the host. Never
                 # promote the rejected proposal into a frozen hypothesis.
+                if role == "A02" and archive["nodes"][3].get("failed_write"):
+                    proposal = validated[role]
+                    if (proposal["direction"] == "SHORT"
+                            or set(proposal["permitted_features"]) - set(AUTHORIZED_FEATURES)):
+                        raise ValueError("invalid proposal cannot reach registration")
+                    limitations.append("UNREGISTERED_PROPOSAL_ONLY")
+                    continue
                 if not (
                     role == "A02" and archive["evaluation"] is None
                     and archive["terminal_status"] == "FAILED"
@@ -587,6 +656,7 @@ def _replay_frozen_round(archive, parent):
             raise ValueError("frozen protocol evaluation ref mismatch")
         if protocol.get("strategy_ref") != _hex(f"v33-strategy:{expected_protocol_id}"):
             raise ValueError("frozen protocol strategy ref mismatch")
+    _verify_lineage_owner(archive, parent)
     check_lineage(archive, parent, historical=historical)
     recomputed: dict[str, object] | None = None
     if isinstance(evaluation, Mapping):
@@ -762,7 +832,7 @@ def _replay_frozen_round(archive, parent):
             raise ValueError("frozen evaluation lacks the A04 strategy response")
     elif evaluation is not None:
         raise ValueError("frozen evaluation must be a mapping")
-    elif archive["reason"] == "INEFFECTIVE_REVISION" or archive.get("revision_probe") is not None:
+    elif needs_revision_probe(archive):
         train_bars = check_snapshots(archive, historical=False)
         _verify_revision(archive, train_bars, validated["A04"], scope)
     return {
@@ -790,6 +860,7 @@ class _NodeAbort(Exception):
         summary: str = "",
         role_output: Mapping[str, object] | None = None,
         top_task: str | None = None,
+        failed_write: dict | None = None,
     ) -> None:
         super().__init__(reason)
         self.status = status
@@ -800,6 +871,27 @@ class _NodeAbort(Exception):
         self.summary = summary
         self.role_output = dict(role_output) if role_output is not None else None
         self.top_task = top_task
+        self.failed_write = failed_write
+
+
+@contextmanager
+def _lineage_write(stage: str, **references):
+    """Distinguish a failed append from a rejected proposal or an unrun task."""
+    try:
+        yield
+    except (LineageRejected, sqlite3.Error) as exc:
+        if isinstance(exc, LineageConflict) and exc.code in (
+            "NO_NEW_EVIDENCE", "LEGACY_EVIDENCE_UNKNOWN",
+        ):
+            raise
+        code = exc.code if isinstance(exc, LineageRejected) else "LINEAGE_STORAGE_ERROR"
+        receipt = {"stage": stage, "code": code, **references}
+        summary = f"UNKNOWN_FAULT:{code}"
+        raise _NodeAbort(
+            status="FAILED", reason="UNKNOWN_FAULT", codes=(code,), ok=False,
+            summary=summary, digest=failure_result(f"{summary}:{_hex(_canon(receipt))}").digest,
+            failed_write=receipt,
+        ) from exc
 
 
 class AutonomousMission:
@@ -1127,6 +1219,8 @@ class AutonomousMission:
                     refs=list(getattr(exc, "refs", ()) or ()),
                     context=getattr(exc, "context", None),
                 )
+                if exc.failed_write is not None:
+                    node_record["failed_write"] = exc.failed_write
                 aborted = (exc.status, exc.reason, exc.codes, top_task)
                 nodes.append(node_record)
                 prev_id, prev_digest = task_id, digest
@@ -1330,6 +1424,7 @@ class AutonomousMission:
         self,
         db: Path,
         *,
+        execution_id: str,
         hypothesis_id: str,
         decision_id: str,
         opportunity_id: str,
@@ -1337,15 +1432,21 @@ class AutonomousMission:
         value: object,
     ) -> None:
         stored = _payload(stage, value)
-        record_lineage(
-            db,
-            hypothesis_id=hypothesis_id,
-            decision_id=decision_id,
-            opportunity_id=opportunity_id,
-            stage=stage,
-            payload_digest=_hex(_canon(stored)),
-            payload=stored,
-        )
+        references = {}
+        if stage == LineageStage.RESULT:
+            # The register has consumed this attempt even if RESULT cannot be appended.
+            references = {k: stored[k] for k in ("attempt_id", "ledger_digest", "evidence_digest")}
+        with _lineage_write(stage.value, **references):
+            record_lineage(
+                db,
+                execution_id=execution_id,
+                hypothesis_id=hypothesis_id,
+                decision_id=decision_id,
+                opportunity_id=opportunity_id,
+                stage=stage,
+                payload_digest=_hex(_canon(stored)),
+                payload=stored,
+            )
 
     def _execute_node(
         self,
@@ -1578,22 +1679,44 @@ class AutonomousMission:
                 "HYPOTHESIS_NOT_ALLOWED",
             )
         key_value = hypothesis_key(h)
-        stage.update(hypothesis_raw=dict(body), hypothesis=h, hypothesis_key=key_value)
-        self._record_lineage(
-            lineage_db, hypothesis_id=key_value, decision_id=decision.decision_id,
-            opportunity_id=opportunity.opportunity_id, stage=LineageStage.TOPIC_SELECTION,
-            value={"decision_id": decision.decision_id,
-                   "selected_ref": decision.selected_ref,
-                   "opportunity_id": opportunity.opportunity_id,
-                   "decision": stage["decision"]},
-        )
-        self._record_lineage(
-            lineage_db, hypothesis_id=key_value, decision_id=decision.decision_id,
-            opportunity_id=opportunity.opportunity_id, stage=LineageStage.HYPOTHESIS,
-            value={"hypothesis_id": key_value, "hypothesis_key": key_value,
-                   "hypothesis": dict(body)},
-        )
         digest = _hex(_canon(body))
+        # Snapshot IDs cover the full chronological training window, not just
+        # the evidence excerpts shown to A01. They contain no mission ID.
+        evidence = stage["candidate"].data_digest
+        execution = _execution_id(self._mission_id, round_no)
+        try:
+            with _lineage_write("HYPOTHESIS"):
+                binding = begin_lineage(
+                    lineage_db, execution_id=execution, hypothesis_id=key_value,
+                    evidence_digest=evidence, require_new=True,
+                    topic_payload={
+                        "decision_id": decision.decision_id, "selected_ref": decision.selected_ref,
+                        "opportunity_id": opportunity.opportunity_id, "decision": stage["decision"],
+                    },
+                    hypothesis_payload={
+                        "hypothesis_id": key_value, "hypothesis_key": key_value,
+                        "hypothesis": dict(body),
+                    },
+                )
+        except LineageConflict as exc:
+            if exc.code not in ("NO_NEW_EVIDENCE", "LEGACY_EVIDENCE_UNKNOWN"):
+                raise
+            # A02 proposed a valid hypothesis. The host did not register a trial.
+            stage.update(
+                hypothesis_raw=dict(body), hypothesis=h, hypothesis_key=key_value,
+                lineage_binding={
+                    "execution_id": execution, "evidence_digest": evidence,
+                    "parent_execution_id": exc.prior_execution_id, "change_reason": exc.code,
+                },
+            )
+            raise _NodeAbort(
+                status="NO_OP", reason=exc.code, codes=(exc.code,), ok=True,
+                digest=digest, summary=exc.code, role_output=body,
+            ) from exc
+        stage.update(
+            hypothesis_raw=dict(body), hypothesis=h, hypothesis_key=key_value,
+            lineage_binding=binding, registered_execution=execution,
+        )
         return digest, f"HYPOTHESIS:{key_value[:12]}", body, refs, context
 
     def _node_split(self, round_no, task_id, train, stage, lineage_db):
@@ -1623,9 +1746,6 @@ class AutonomousMission:
                 connection=conn.connection.driver_connection,
             )
         registry = LocalStrategyRegistry(self._db)
-        stage.update(
-            protocol=protocol, register=register, registry=registry, search_scope=scope
-        )
         window = stage["window"]
         ref = protocol_id
         refs = (ref,)
@@ -1636,7 +1756,8 @@ class AutonomousMission:
         }
         validate_decision(AgentId.A03, body, refs, context)
         self._record_lineage(
-            lineage_db, hypothesis_id=hkey, decision_id=stage["decision_obj"].decision_id,
+            lineage_db, execution_id=stage["registered_execution"],
+            hypothesis_id=hkey, decision_id=stage["decision_obj"].decision_id,
             opportunity_id=stage["opportunity_obj"].opportunity_id,
             stage=LineageStage.PROTOCOL,
             value={
@@ -1651,6 +1772,9 @@ class AutonomousMission:
                 "parameters_ref": protocol.parameters_ref,
                 "snapshot_ids": list(protocol.snapshot_ids),
             },
+        )
+        stage.update(
+            protocol=protocol, register=register, registry=registry, search_scope=scope
         )
         digest = _hex(_canon({
             "protocol_id": protocol.protocol_id, "frozen_at": _iso(protocol.frozen_at),
@@ -1729,14 +1853,9 @@ class AutonomousMission:
                     codes=("INEFFECTIVE_REVISION",), ok=True, digest=digest,
                     summary="INEFFECTIVE_REVISION", role_output=spec,
                 )
-        stage.update(
-            spec=spec, spec_json=canonical_json(spec), spec_digest=digest,
-            compiled=compiled, model_call_ref=reply.artifact_ref,
-            strategy_id=strategy_id, parent_version=parent_version,
-            parent_artifact_digest=parent_artifact_digest, strategy_message=message,
-        )
         self._record_lineage(
-            lineage_db, hypothesis_id=hkey, decision_id=stage["decision_obj"].decision_id,
+            lineage_db, execution_id=stage["registered_execution"],
+            hypothesis_id=hkey, decision_id=stage["decision_obj"].decision_id,
             opportunity_id=stage["opportunity_obj"].opportunity_id,
             stage=LineageStage.STRATEGY_PARAMS,
             value={
@@ -1749,6 +1868,12 @@ class AutonomousMission:
                 "parent_version": parent_version if parent_version is not None else 0,
                 "parent_artifact_digest": parent_artifact_digest or "",
             },
+        )
+        stage.update(
+            spec=spec, spec_json=canonical_json(spec), spec_digest=digest,
+            compiled=compiled, model_call_ref=reply.artifact_ref,
+            strategy_id=strategy_id, parent_version=parent_version,
+            parent_artifact_digest=parent_artifact_digest, strategy_message=message,
         )
         return digest, f"STRATEGY_SPEC_V2:{digest[:12]}", reply.decision, refs, context
 
@@ -1826,7 +1951,8 @@ class AutonomousMission:
         }
         validate_decision(AgentId.A05, body, refs, context)
         self._record_lineage(
-            lineage_db, hypothesis_id=hkey, decision_id=stage["decision_obj"].decision_id,
+            lineage_db, execution_id=stage["registered_execution"],
+            hypothesis_id=hkey, decision_id=stage["decision_obj"].decision_id,
             opportunity_id=stage["opportunity_obj"].opportunity_id,
             stage=LineageStage.RESULT,
             value={
@@ -1963,6 +2089,9 @@ class AutonomousMission:
                 "oos_dates": oos_dates,
             }
         hkey = stage.get("hypothesis_key")
+        execution = stage.get("registered_execution")
+        binding = stage.get("lineage_binding")
+        chain = load_lineage(lineage_db, hkey, execution_id=execution) if execution else ()
         archive: dict[str, object] = {
             "schema": ARCHIVE_SCHEMA,
             "mission_id": self._mission_id,
@@ -2080,11 +2209,11 @@ class AutonomousMission:
             "disposition": stage.get("disposition"),
             "role_calls": calls,
             "nodes": nodes,
+            "lineage_binding": binding,
             "lineage": [
-                {"stage": str(record.stage), "payload_digest": record.payload_digest}
-                for record in (
-                    load_lineage(lineage_db, str(hkey)) if hkey else ()
-                )
+                {"stage": str(record.stage), "payload_digest": record.payload_digest,
+                 "execution_id": execution, "binding_digest": _hex(_canon([hkey, binding]))}
+                for record in chain
             ],
             "gates": {"G6": "NOT_RUN", "G7": "NOT_RUN"},
             "admitted_count": 0,
