@@ -1,6 +1,15 @@
 # AI Quant Super Agent — 开发接管检查点
 
-## 最新接管检查点（2026-12-22 W02 专项修复复核闭环 PASS）
+## 最新接管检查点（2026-12-22 W02 第二次专项修复）
+
+**停在 W02，等待主审查。** 本地开发基线 `67bc6f7314242957b3e9f095fb3c5f9783bc6f8e`，业务代码 `3ef153eb7a03a7b0db6c7f1f7c647d48c82eab38`。本次覆盖 T13 选题、T14 单位契约、T15 冻结与风控、T17 双轮与回放。T16 只跑离线护栏，原 HOST 证据不变。未推送、未合并 main，未运行 T12/T18 REAL 或启动 T19。
+
+1. 先核对 [独立复核](../artifacts/v33/W02FIX4/E/review-3ef153eb.md) 和 [最终全量 JUnit](../artifacts/v33/W02FIX4/integration/full-release.xml)。最终独立复核覆盖 10 个探针和 5 项入口测试，额外 140 个变异全部拒绝，全量 2159 通过。Ruff check 通过，额外格式预检有 9 个基线文件待处理。测试阶段及早期失败均保留在 [验证明细](../artifacts/v33/W02FIX4/integration/verification.json)。
+2. 对照 [双轮轨迹](../artifacts/v33/W02FIX4/integration/actual-release/trace.json) 同目录的 r1.json、r2.json。进入 A05 的标的是第 3 个候选 000003。对照同一批训练数据上第 3 个时点的退出信号及受限目标，再查第 4 个时点的实际持仓。收益率来自不同窗口。用 `replay_frozen_round(second, parent=first)` 核对跨轮关系，单独回放第二轮不证明父档真伪，外部摘要另行比对。
+3. 复核整手抹平微小变更时的 INEFFECTIVE_REVISION、未授权特征在训练前拒绝、未回测时只允许实际完成的阶段、零成交原因及旧档限制。实际命令与环境见 [开发进度](../DEVELOPMENT_PROGRESS.md) 和 [专项交接](../artifacts/v33/W02FIX4/integration/HANDOFF.md)。收据仅本地存放，缺失时不可宣称已独立核验。
+4. 本地机制通过。无真实订单、真实模型、生产、盲测、正式审计、真实双轮、研究级资格或有效市场结论。计划检查器的就绪提示不授予开发权限。
+
+## 历史接管检查点（2026-12-22 W02 专项修复复核闭环 PASS）
 
 本地 develop 代码已合入到 `e083245e0bc321ed127299b480f8ceecb68d7636`（W02 专项修复 T15/T16/T17；本记录文档另提交）；未 push。用户暂停 W03 后授权专项修复：T15 仓位超限减持、封存/OOS 重验冻结假设与搜索范围、OOS 输入冻结与先认领试验/失败登记、持有期最严格上限、`claim_start` 防在途重复（`48b23a8`、`cdda328`；T15 定向 19）；T16 共同交易日不足拒绝反例并保留原 HOST 证据（`f2fed55`；定向 9、整文件 17，B05 仍 OPEN）；T17 一键临时环境 CLI/workspace、实际回测亏损 `BACKTEST_LOSS` 驱动第二轮、仅改反馈原因反事实、mission binding 持久化 pipeline、冻结回放传 `hypothesis`/`scope`、archive schema v2 与 pre-feedback/`59d2ce1` 形状 legacy 兼容（`77a692c`、`17414d5`、`59d2ce1`、`636f160`、`e083245`；T17 定向 26）。最终受影响 5 文件 85 passed/73.42s，完整 `tests/unit` **2026 passed/468.88s**（p311/3.11.17，[日志](../artifacts/v33/W02FIX3/integration/full-unit.log) 与 XML），Ruff check 通过（未做批量 format）。独立只读复核 `review-t13-t16` 最终 **PASS，无 BLOCKER/MAJOR**；3 项 MINOR/兼容边界已记录：无 evaluation 的失败轮仍校验角色输出且无归档输出的已结算 A02 旧档案不支持回放、scope 持有期 E2E 为 monkeypatch 防御性回归、无 evaluation+非 None feedback 拒绝仅有探针验证。证据见 `artifacts/v33/W02FIX{,2,3}/`；仅合成/授权只读数据、MOCK/TEST_TRANSPORT，零真实付费模型/实盘/外发/下载；T12/T18 未启动，W03 保持暂停，完成后停止等待用户复核；用户未跟踪 `接手文档.md` 始终保留。
 

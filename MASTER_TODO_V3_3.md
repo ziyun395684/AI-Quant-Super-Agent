@@ -96,7 +96,7 @@ if (Test-Path .\tools\aqs_v33\check_plan.py) { python .\tools\aqs_v33\check_plan
 | T14 | DEV | T13 | PASS | W02FIX4 | [让 A04 在安全语法中组合因子和交易条件](#v33-t14) |
 | T15 | DEV | T11 T14 | PASS | W02FIX4 | [策略版本、仓位与协议真实绑定](#v33-t15) |
 | T16 | HOST | T10 T11 | PASS | T16-20261222 | [用本机腾讯日线验证真实数据路径](#v33-t16) |
-| T17 | DEV | T05 T09 T13 T15 | PASS | T17-20261222 | [把新假设与策略贯通到首个可重放的自主实验](#v33-t17) |
+| T17 | DEV | T05 T09 T13 T15 | PASS | W02FIX4 | [把新假设与策略贯通到首个可重放的自主实验](#v33-t17) |
 | T18 | REAL | T12 T16 T17 | PENDING | - | [完成首次真实股票两轮探索 X-03](#v33-t18) |
 | T19 | DEV | T17 | PENDING | - | [扩大研究空间并主动寻找反例](#v33-t19) |
 | T20 | DEV | T17 | PENDING | - | [记住研究结论及其适用边界](#v33-t20) |

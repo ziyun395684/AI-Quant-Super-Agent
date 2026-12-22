@@ -19,3 +19,4 @@
 - [x] 2.8 T07 专项复核（a7f2e88）：独立紧停不依赖研究配置，归档损坏统一拒绝，实际双轮 NO_OP/CANCELLED 完整归档与幂等，115 回归及 24 最终定向通过。[复核证据](../../../artifacts/v33/REVIEW-a7f2e88/T07/result.json)。
 - [x] 2.7 V3.3 T07：严格 MissionSpec、独立注册宿主、只读计划、持久范围与限额、统一 CLI 和独立控制；132 定向、19 旧 CLI 回归、5 最终控制复验（含于定向）。[收据](../../../artifacts/v33/T07/T07-20261221/result.json)。仅预置 MOCK/SYNTHETIC DEV；完整模式、三轮和一键宿主及真实路径仍待 T17/T23/T31/T34 等，不归档本变更。
 - [x] 2.6 T01–T05 专项复核（535e8c1）：原生多失败原因硬阻断与模型越权拒绝、正收益未达标语义、独立充分性/实际持有期及声明绑定、旧错误样本只读重验；51 项专项、228 项受影响回归及 16 项会计验证通过。[实测证据](../../../artifacts/v33/REVIEW-535e8c1/actual-missions.json)、[重新验收收据](../../../artifacts/v33/T05/T05-RECHECK-535e8c1/result.json)。原证据保留，B11 OPEN，T06 暂停，正式验收未扩大。
+- [x] 2.10 V3.3 T17 联验（W02 第二次专项修复，`3ef153eb`）。同一 Mission 从 3 个合法候选选择非首位，在首轮亏损后基于冻结训练窗判定有效修订，核对交易约束、跨轮协议及已到达阶段的归档。见[双轮证据](../../../artifacts/v33/W02FIX4/integration/actual-release/trace.json)与[复核报告](../../../artifacts/v33/W02FIX4/E/review-3ef153eb.md)。仅限本地合成机制，正式审计、盲测与真实传输仍未验证，变更保持开放。
