@@ -1,6 +1,10 @@
 # AI Quant Super Agent — 开发接管检查点
 
-## 最新接管检查点（2026-12-22 W02 完成）
+## 最新接管检查点（2026-12-22 W02 专项修复复核闭环 PASS）
+
+本地 develop 代码已合入到 `e083245e0bc321ed127299b480f8ceecb68d7636`（W02 专项修复 T15/T16/T17；本记录文档另提交）；未 push。用户暂停 W03 后授权专项修复：T15 仓位超限减持、封存/OOS 重验冻结假设与搜索范围、OOS 输入冻结与先认领试验/失败登记、持有期最严格上限、`claim_start` 防在途重复（`48b23a8`、`cdda328`；T15 定向 19）；T16 共同交易日不足拒绝反例并保留原 HOST 证据（`f2fed55`；定向 9、整文件 17，B05 仍 OPEN）；T17 一键临时环境 CLI/workspace、实际回测亏损 `BACKTEST_LOSS` 驱动第二轮、仅改反馈原因反事实、mission binding 持久化 pipeline、冻结回放传 `hypothesis`/`scope`、archive schema v2 与 pre-feedback/`59d2ce1` 形状 legacy 兼容（`77a692c`、`17414d5`、`59d2ce1`、`636f160`、`e083245`；T17 定向 26）。最终受影响 5 文件 85 passed/73.42s，完整 `tests/unit` **2026 passed/468.88s**（p311/3.11.17，[日志](../artifacts/v33/W02FIX3/integration/full-unit.log) 与 XML），Ruff check 通过（未做批量 format）。独立只读复核 `review-t13-t16` 最终 **PASS，无 BLOCKER/MAJOR**；3 项 MINOR/兼容边界已记录：无 evaluation 的失败轮仍校验角色输出且无归档输出的已结算 A02 旧档案不支持回放、scope 持有期 E2E 为 monkeypatch 防御性回归、无 evaluation+非 None feedback 拒绝仅有探针验证。证据见 `artifacts/v33/W02FIX{,2,3}/`；仅合成/授权只读数据、MOCK/TEST_TRANSPORT，零真实付费模型/实盘/外发/下载；T12/T18 未启动，W03 保持暂停，完成后停止等待用户复核；用户未跟踪 `接手文档.md` 始终保留。
+
+## 历史接管检查点（2026-12-22 W02 完成）
 
 本地 develop 已合入 W02 全部已验证成果（HEAD `1712d64`；T17 修复 `004f6f3`、T15 `4c5ff8e`、T14 `47e9ccf`、T13 `5696461`、T16 `d0c4321`）；未 push。W02 完成 T13→T14→T15→T17 DEV 与 T16 HOST：T13 假设契约与五阶段关联（78 定向）、T14 受限 StrategySpec.v2 与注册算子（56 定向）、T15 封存策略工件/独立宿主仓位限制/账本与绑定防复用（14 定向）、T16 本机授权腾讯日线只读盘点与固定基准（32/37 接受、全局统一 2023-10-09 切分、离线 8/整文件 16 通过、B05 仍 OPEN/EXPLORATORY/NONE）、T17 显式 `AUTONOMOUS_V2` 9 节点自主实验链/轮二修复/冻结重放零传输（20 定向、任务服务 15）。独立审查发现的问题均已修复；最终树独立复核 `review-t13-t16` 结论 **PASS，无遗留 BLOCKER/MAJOR/MINOR**；最终完整 `tests/unit` 2010 passed（419.56s，p311/3.11.17）、OpenSpec strict 29 passed、Ruff check 19 文件通过、`check_plan.py --receipts` exit 0（DEV 15/32、HOST 1/4，建议 T19）。证据见 `artifacts/v33/W02/integration/` 与各 T13–T17 收据；仅本地合成/已授权本机数据、MOCK/TEST_TRANSPORT，零真实付费模型/实盘/外发/下载，G6/G7/独立复核/盲测 NOT_RUN/INELIGIBLE。下一步 T19 等待用户指令；不自动进入 W03，未 push/PR/CI/merge main；用户未跟踪 `接手文档.md` 始终保留。
 
