@@ -1,6 +1,23 @@
 # AI Quant Super Agent — 开发接管检查点
 
-## 最新接管检查点（2026-12-22 W02 第二次专项修复）
+## 最新接管检查点（2026-12-22 W02 第四次专项修复）
+
+**T17 本地 DEV 已通过主审，当前停在 W02。** [验收收据](../artifacts/v33/T17/W02FIX6/result.json) · [主审报告](../artifacts/v33/REVIEW-6bdd9a4/REVIEW.md) · [开发交接原件](../artifacts/v33/W02FIX6/HANDOFF.md)
+
+1. 本地 `develop` 已快进集成 `codex/w02fix6` 的业务提交 `6bdd9a4ad225f0151bad2395d8a651027d96cc15`，直接父提交为 `495b3cb`。第三次专项主审通过 F07，本次关闭 F08。开发交接中待复验的 Windows 用例和待集成事项已完成。未推送。
+2. [7 个原反例与 6 组双轮复验](../artifacts/v33/T17/W02FIX6/receipts.json)覆盖 A05 失败摘要、A02/A04 拒绝响应和预算分支。历史归档已丢失的原始字节或用量无法追补。原始全量 2287 通过、4 失败。4 项 Windows 测试在同一提交的本机环境全部通过，见[分批对账](../artifacts/v33/T17/W02FIX6/batches.json)。9 个基线文件仍待格式整理。
+3. 在项目根以 p311 运行 `python tools/aqs_v33/check_plan.py --receipts` 核对排程和本地工件。证据保存在 Git 忽略目录，其他工作树缺失原件时需注明无法独立核验。W01、W02 共 16 项本地通过，其中 DEV 15 项、HOST 1 项。W03 首项 T19 等待项目负责人授权。T12/T18 REAL 须另行授权，未开展正式盲测或审计。
+
+## 历史接管检查点（2026-12-22 W02 第三次专项修复）
+
+**第三次专项主审通过 F07，F08 转入第四次专项。** [第二次专项主审](../artifacts/v33/REVIEW-79835ff/REVIEW.md) 对 `79835ff43fc0775e420ad7bbb787d9d161c6bf83` 给出 RECHECK。本次业务提交 `495b3cb4347baad23447c3fdea1331e49ced7d88`，仅修 F07、F08 和直接关联问题。T13、T17 当时使用 `W02FIX5-20261222-193713` 的本地 DEV 收据。W03 继续暂停，未启动 T19，T12/T18 REAL 未执行。
+
+1. 从[本次交接](../artifacts/v33/W02FIX5/20261222-193713/HANDOFF.md)和[独立复核](../artifacts/v33/W02FIX5/20261222-193713/release/independent/REVIEW.md)进入。[全量 JUnit](../artifacts/v33/W02FIX5/20261222-193713/release/integration/full.xml) 共 2229 项通过。[命令与摘要](../artifacts/v33/W02FIX5/20261222-193713/release/verification.json)保留红测、重测与限制。旧证据保持只读。
+2. 核对[同题两次执行及 SQLite](../artifacts/v33/W02FIX5/20261222-193713/release/integration/business.log)。完整训练摘要相同则 A02 停止，摘要不同才带前次执行引用和原因复验。去重停止记录无阶段，单包的外部来源另需对账。旧 v3 不补造归属，历史串档 beta 保持拒绝。
+3. 复核有效修订后缺 OOS、无效修订、主动停止、主机拒绝和预算中止。用 [主审原脚本副本](../artifacts/v33/W02FIX5/20261222-193713/release/review/verify.py) 和 [70 项专项 JUnit](../artifacts/v33/W02FIX5/20261222-193713/release/integration/targeted.xml) 核对必要及禁止证据，检查失败回执、父工件和快照。
+4. 仅 LAB_OFFLINE 合成 STOCK、隔离 SQLite、MOCK 和受控 TEST_TRANSPORT。未运行真实模型、实盘、盲测、正式审计或研究级验收。九个既有格式问题保留。无 push、PR 或 main 合并。
+
+## 历史接管检查点（2026-12-22 W02 第二次专项修复，后续主审 RECHECK）
 
 **停在 W02，等待主审查。** 本地开发基线 `67bc6f7314242957b3e9f095fb3c5f9783bc6f8e`，业务代码 `3ef153eb7a03a7b0db6c7f1f7c647d48c82eab38`。本次覆盖 T13 选题、T14 单位契约、T15 冻结与风控、T17 双轮与回放。T16 只跑离线护栏，原 HOST 证据不变。未推送、未合并 main，未运行 T12/T18 REAL 或启动 T19。
 

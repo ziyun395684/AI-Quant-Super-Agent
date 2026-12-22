@@ -1,4 +1,31 @@
-## 2026-12-22 — W02 第二次专项修复，本地 DEV 通过，等待主审查
+## 2026-12-22 — W02 第四次专项修复，T17 本地 DEV 主审通过
+
+本地 `develop` 已从 `495b3cb` 快进至业务提交 `6bdd9a4ad225f0151bad2395d8a651027d96cc15`。T17 依据[主审报告](artifacts/v33/REVIEW-6bdd9a4/REVIEW.md)和[W02FIX6 收据](artifacts/v33/T17/W02FIX6/result.json)转为 PASS。T13 保留第三次专项的 [W02FIX5 收据](artifacts/v33/T13/W02FIX5-20261222-193713/result.json)。
+
+[第三次专项主审](artifacts/v33/REVIEW-495b3cb/REVIEW.md)在 `495b3cb` 发现两类失败回执校验遗漏。[修复前](artifacts/v33/W02FIX6/red/additional-20261222T124740271525/observations.json)回放接受了 7 个证据互相矛盾的归档副本，[修复后](artifacts/v33/W02FIX6/final/additional-20261222T130351227411/observations.json)全部拒绝。原审目录的 166 份文件摘要未变。
+
+A05 核对失败类别、错误码、节点说明和结果摘要，并重算冻结策略可判定的编译拒绝。模型拒绝按请求预留、受控配额、无响应、解析失败及已结算后主机拒绝分支核对。原始无效字节与拒绝用量单独留证，回放不触发调用。
+
+- [固定版本独审](artifacts/v33/W02FIX6/audit/commit-6bdd9a4ad/REVIEW.md)的 41 个正例、62 个反例符合预期。[双轮 CLI](artifacts/v33/T17/W02FIX6/mission.json)从 3 个候选中选中第 3 个标的 000003，首轮亏损后更改策略，第二轮验证了父轮引用。
+- 主审独立复跑 [62 项专项测试](artifacts/v33/REVIEW-6bdd9a4/targeted.xml)与 [19 项历史探针](artifacts/v33/REVIEW-6bdd9a4/probes-20261222T134227597222/results.xml)，全部通过。[6 组双轮复验](artifacts/v33/T17/W02FIX6/receipts.json)均能带父轮回放原始失败档，拒绝错误副本，重复运行没有追加调用。
+- [全量原批次](artifacts/v33/W02FIX6/final/full.xml) 2287 通过、4 失败，[受影响回归](artifacts/v33/W02FIX6/final/recheck.xml) 757 通过、1 失败，均无跳过。主审复现沙箱内的 Windows 硬链接、目录联接与本地 Git 浅克隆限制，同一提交的 [4 项本机补测](artifacts/v33/REVIEW-6bdd9a4/fixtures-host.xml)全部通过。[按完整用例名核对](artifacts/v33/T17/W02FIX6/batches.json)后，全量 2291 项和受影响 758 项均有通过记录，两个批次有重叠。
+- [交接与重放](artifacts/v33/W02FIX6/HANDOFF.md)保留主审前的结果。9 个基线文件的格式预检仍未通过。本次仅验证 LAB_OFFLINE 合成机制，无真实发送或费用。当前停在 W02，W03 首项 T19 等待项目负责人授权，T12/T18 REAL 未执行。
+
+## 2026-12-22 — W02 第三次专项修复，主审通过 F07，F08 转入第四次专项
+
+[主审 RECHECK](artifacts/v33/REVIEW-79835ff/REVIEW.md) 的基线为 `79835ff43fc0775e420ad7bbb787d9d161c6bf83`，修复后的业务 SHA 为 `495b3cb4347baad23447c3fdea1331e49ced7d88`。旧脚本按文件摘要核对后从新目录运行。基线 19 个探针中 3 项失败，补充脚本列出 4 项失败，两组反例有重叠。最终 19 项通过，补充失败清单为空。未更改原测试预期或历史归档。
+
+| 范围 | 修复与复验 | 本地收据 |
+|---|---|---|
+| F07 · T13 | 假设键保留科学含义。SQLite 事务同时登记执行、训练摘要和最初两阶段。并发同证据只准一次，失败回滚不占名额。旧库没有可比较摘要时保守停止。 | [T13](artifacts/v33/T13/W02FIX5-20261222-193713/result.json) |
+| F07 · T17 | v4 归档按任务和轮次隔离。重复请求沿用原日志，空白日志无法接管已有执行。有效新证据带来源与复验理由。写入失败只导出已提交阶段，已消耗的试验保留引用。独立初审发现空链停止包的前次引用可换，追加 A02 停止摘要绑定和正式反例后复核通过。 | [T17](artifacts/v33/T17/W02FIX5-20261222-193713/result.json) |
+| F08 · T17 | 从实际节点、动作和父版本推导要求。有效修订后缺 OOS 仍要重算训练对照，拒绝未执行阶段的快照、结果和引用。v3 保留严格校验且标明归属限制。 | [独立复核](artifacts/v33/W02FIX5/20261222-193713/release/independent/REVIEW.md) |
+
+最终业务 SHA 的[专项](artifacts/v33/W02FIX5/20261222-193713/release/integration/targeted.xml) 70 项、[受影响回归逐项核对](artifacts/v33/W02FIX5/20261222-193713/release/integration/affected_verified.json) 555 项和[全量单测](artifacts/v33/W02FIX5/20261222-193713/release/integration/full.xml) 2229 项通过，范围有重叠。沙箱内首跑 554 项通过，1 项在 os.link 建立夹具时报 WinError 5。原失败日志保留，按用例名从最终独立工作树全量 JUnit 核对 553 个单元用例（含该硬链接用例），另两项环境检查取自专项 JUnit。主审原定向脚本 208 项通过。Ruff check 与 OpenSpec strict 通过，format --check 仍报告相同 9 个基线文件。详见[专项交接](artifacts/v33/W02FIX5/20261222-193713/HANDOFF.md)和[复核命令](artifacts/v33/W02FIX5/20261222-193713/release/verification.json)。
+
+仅在 LAB_OFFLINE 验证合成机制，T16 保留既有 HOST 收据。未接触真实模型、真实交易、费用、外发、远端、盲测或正式审计。未启动 W03 或 T19。
+
+## 2026-12-22 — W02 第二次专项修复，本地 DEV 通过，后续主审 RECHECK
 
 从 develop `67bc6f7314242957b3e9f095fb3c5f9783bc6f8e` 集成到业务代码 `3ef153eb7a03a7b0db6c7f1f7c647d48c82eab38`。本轮只验证 STOCK、合成行情、隔离 SQLite、MOCK 与受控 TEST_TRANSPORT。四份 DEV 收据使用 W02FIX4，T16 保留原 HOST 收据，本次仅复验离线护栏。此前所有证据保留。
 
