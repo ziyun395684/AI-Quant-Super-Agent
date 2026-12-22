@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 
@@ -11,6 +11,14 @@ from poc.data.local_daily import (
     evaluate_local_daily,
     freeze_local_daily,
     read_daily_csv,
+)
+from poc.data.local_daily_inventory import (
+    BASELINE_ID,
+    INVENTORY_FORMAT,
+    LocalDailyInventoryRejected,
+    LocalDailySourceConfig,
+    inventory_local_daily,
+    run_local_baseline,
 )
 from poc.data.synthetic_ohlcv import FrozenOHLCV
 
@@ -119,3 +127,220 @@ def test_real_tencent_export_passes_local_quality_engine():
     report = evaluate_local_daily(REAL_CSV, as_of=as_of)
     assert report.disposition == "ADMISSION_CANDIDATE"
     assert report.formal_use_allowed is False
+
+
+def _t16_rows(count: int, code: str, *, base: Decimal) -> str:
+    lines = ["日期,股票代码,开盘,收盘,最高,最低,成交量\n"]
+    day = date(2021, 1, 4)
+    for index in range(count):
+        while day.weekday() >= 5:
+            day += timedelta(days=1)
+        close = base + Decimal(index % 7) * Decimal("0.10")
+        opened = close
+        high = close + Decimal("0.10")
+        low = close - Decimal("0.05")
+        lines.append(f"{day.isoformat()},{code},{opened},{close},{high},{low},{1000 + index}\n")
+        day += timedelta(days=1)
+    return "".join(lines)
+
+
+def _t16_write_daily(
+    root: Path, code: str, *, rows: int = 130, base: Decimal = Decimal("10.00")
+) -> Path:
+    path = root / f"{code}.csv"
+    path.write_text(_t16_rows(rows, code, base=base), encoding="utf-8")
+    return path
+
+
+def _t16_reference_files(root: Path) -> None:
+    (root / "coverage.csv").write_text("code,last,first,n\n000001,2026-12-14,1991-04-03,1\n")
+    (root / "universe.csv").write_text("code,name,status\n000001,平安银行,上市\n")
+    (root / "calib_q.csv").write_text("code,date,peak,bottom,q\n000001,2025-12-22,1,0.9,0.1\n")
+    (root / "fetch_failed.csv").write_text("code,reason\n900949,fail\n")
+    (root / "raw_300534.csv").write_text("date,open,close,high,low,volume\n2021-01-04,1,1,1,1,1\n")
+
+
+def _t16_config(root: Path, **overrides: object) -> LocalDailySourceConfig:
+    return LocalDailySourceConfig(source_id="HOST_TENCENT_DAILY", data_root=root, **overrides)
+
+
+def test_v33_t16_inventory_discovers_root_six_digit_csv_and_rejects_non_market(tmp_path):
+    root = tmp_path / "data"
+    root.mkdir()
+    _t16_write_daily(root, "600000")
+    _t16_write_daily(root, "600001", base=Decimal("20.00"))
+    (root / "600002.csv").write_text(
+        "日期,股票代码,开盘,收盘,最高,最低,成交量\n2021-01-04,600002,7.28,7.33,7.10,7.19,1000\n",
+        encoding="utf-8",
+    )
+    _t16_reference_files(root)
+    nested = root / "daily"
+    nested.mkdir()
+    (nested / "600003.pkl").write_bytes(b"must never be deserialized")
+    config = _t16_config(root, authorization_scope="LOCAL_READ_ONLY_TEST")
+
+    report = inventory_local_daily(config)
+
+    assert report["format"] == INVENTORY_FORMAT
+    assert report["source"]["source_id"] == "HOST_TENCENT_DAILY"
+    assert report["source"]["data_root"] == str(root)
+    assert report["counts"] == {
+        "root_csv_files": 8,
+        "accepted_files": 2,
+        "accepted_symbols": 2,
+        "rejected_files": 6,
+    }
+    assert report["valid_symbols"] == ["600000", "600001"]
+    reasons = {item["name"]: item["reason"] for item in report["rejected"]}
+    assert reasons["coverage.csv"] == "NON_MARKET_REFERENCE:coverage"
+    assert reasons["universe.csv"] == "NON_MARKET_REFERENCE:universe"
+    assert reasons["calib_q.csv"] == "NON_MARKET_CALIBRATION_RESULT:calib_q"
+    assert reasons["fetch_failed.csv"] == "NON_MARKET_FAILURE_LIST:fetch_failed"
+    assert reasons["raw_300534.csv"] == "FILENAME_NOT_SIX_DIGIT_CODE"
+    assert reasons["600002.csv"].startswith("PARSE_REJECTED:")
+    assert all(item["name"] != "600003.pkl" for item in report["files"])
+    assert (nested / "600003.pkl").read_bytes() == b"must never be deserialized"
+    assert report["snapshot"]["version"].startswith("sha256:")
+    assert report["snapshot"]["accepted_files"] == 2
+    assert report["coverage"]["first_date"] == "2021-01-04"
+    assert report["coverage"]["per_symbol"]["600000"]["rows"] == 130
+    with pytest.raises(LocalDailyInventoryRejected, match="source_id"):
+        LocalDailySourceConfig(source_id="bad id", data_root=root)
+    with pytest.raises(LocalDailyInventoryRejected, match="not a directory"):
+        inventory_local_daily(LocalDailySourceConfig(data_root=root / "missing"))
+
+
+def test_v33_t16_quality_report_fields_and_separation_labels(tmp_path):
+    root = tmp_path / "data"
+    root.mkdir()
+    _t16_write_daily(root, "600000")
+    _t16_write_daily(root, "600001", base=Decimal("20.00"))
+    _t16_reference_files(root)
+
+    report = inventory_local_daily(_t16_config(root, authorization_scope="HOST_LOCAL_READ"))
+    assert report["counts"]["root_csv_files"] == 7
+    assert report["counts"]["accepted_symbols"] == 2
+    assert report["rejected"]
+    assert report["coverage"]["first_date"] <= report["coverage"]["last_date"]
+    assert report["pit"]["strict_pit"] is False
+    assert "no publication timestamp" in report["pit"]["availability_assumption"].lower()
+    assert len(report["pit"]["limitations"]) >= 2
+    labels = report["labels"]
+    assert labels == {
+        "real_historical_data": True,
+        "synthetic_execution_rules": True,
+        "data_kind": "REAL_HISTORICAL",
+        "execution_rules": "SYNTHETIC",
+        "authorization_scope": "HOST_LOCAL_READ",
+        "model_source": "NONE",
+        "qualification": "EXPLORATORY",
+        "formal_use_allowed": False,
+        "research_eligible": False,
+        "b05_status": "OPEN",
+        "b05_satisfied": False,
+    }
+
+
+def test_v33_t16_baseline_rule_and_disjoint_windows_pass(tmp_path):
+    root = tmp_path / "data"
+    root.mkdir()
+    _t16_write_daily(root, "600000")
+    _t16_write_daily(root, "600001", base=Decimal("20.00"))
+    config = _t16_config(root)
+    inventory = inventory_local_daily(config)
+
+    result = run_local_baseline(config, inventory=inventory, min_window_sessions=60)
+
+    assert result["verdict"] == "PASS"
+    assert result["verdict_reasons"] == []
+    assert result["rule"]["id"] == BASELINE_ID
+    assert result["rule"]["candidate_pool"] == "ALL_ACCEPTED_ROOT_SIX_DIGIT_CSV_SORTED_BY_CODE"
+    assert "no performance-based screening" in result["rule"]["selection"]
+    assert result["rule"]["min_window_sessions"] == 60
+    assert result["pool"]["codes"] == ["600000", "600001"]
+    train = result["windows"]["train"]
+    validation = result["windows"]["validation"]
+    assert train["sufficient"] is True and validation["sufficient"] is True
+    for code in ("600000", "600001"):
+        assert train["symbols"][code]["sessions"] == 65
+        assert validation["symbols"][code]["sessions"] == 65
+    assert train["last_date"] < validation["first_date"]
+    for window in ("train", "validation"):
+        ledger = result["ledger"][window]
+        assert ledger["trade_count"] == 2
+        assert Decimal(ledger["total_fees"]) > 0
+        assert {trade["code"] for trade in ledger["trades"]} == {"600000", "600001"}
+        assert len({trade["entry_close"] for trade in ledger["trades"]}) == 2
+        for trade in ledger["trades"]:
+            assert trade["status"] == "FILLED"
+            assert trade["entry_date"] < trade["exit_date"]
+            assert Decimal(trade["units"]) > 0
+    assert result["ledger_digest"].startswith("sha256:")
+
+
+def test_v33_t16_baseline_waits_when_pool_or_windows_are_insufficient(tmp_path):
+    one = tmp_path / "one"
+    one.mkdir()
+    _t16_write_daily(one, "600000")
+    (one / "coverage.csv").write_text("code,last,first,n\n")
+    single = run_local_baseline(_t16_config(one), initial_cash=Decimal("1000000.00"))
+    assert single["verdict"] == "WAIT_EXT"
+    assert single["verdict_reasons"] == ["INSUFFICIENT_POOL:1"]
+    assert single["ledger"] is None
+    assert single["ledger_digest"] is None
+
+    short = tmp_path / "short"
+    short.mkdir()
+    _t16_write_daily(short, "600000", rows=80)
+    _t16_write_daily(short, "600001", rows=80, base=Decimal("20.00"))
+    incomplete = run_local_baseline(_t16_config(short), min_window_sessions=60)
+    assert incomplete["verdict"] == "WAIT_EXT"
+    assert "INSUFFICIENT_TRAIN_WINDOW" in incomplete["verdict_reasons"]
+    assert "INSUFFICIENT_VALIDATION_WINDOW" in incomplete["verdict_reasons"]
+    assert incomplete["windows"]["train"]["symbols"]["600000"]["sessions"] == 40
+    assert incomplete["ledger"] is None
+    assert incomplete["ledger_digest"] is None
+
+
+def test_v33_t16_baseline_ledger_digest_reproducible_on_same_snapshot(tmp_path):
+    root = tmp_path / "data"
+    root.mkdir()
+    _t16_write_daily(root, "600000")
+    _t16_write_daily(root, "600001", base=Decimal("20.00"))
+    config = _t16_config(root)
+
+    first_inventory = inventory_local_daily(config)
+    first = run_local_baseline(config, inventory=first_inventory)
+    second_inventory = inventory_local_daily(config)
+    second = run_local_baseline(config, inventory=second_inventory)
+
+    assert first["verdict"] == second["verdict"] == "PASS"
+    assert first == second
+    assert first["snapshot"] == second_inventory["snapshot"]
+    assert first["ledger_digest"] == second["ledger_digest"]
+
+    changed = _t16_write_daily(root, "600000", base=Decimal("11.00"))
+    assert changed.is_file()
+    third = run_local_baseline(config, inventory=inventory_local_daily(config))
+    assert third["snapshot"]["version"] != first["snapshot"]["version"]
+    assert third["ledger_digest"] != first["ledger_digest"]
+
+
+def test_v33_t16_b05_open_keeps_result_exploratory(tmp_path):
+    root = tmp_path / "data"
+    root.mkdir()
+    _t16_write_daily(root, "600000")
+    _t16_write_daily(root, "600001", base=Decimal("20.00"))
+    result = run_local_baseline(_t16_config(root, authorization_scope="HOST_LOCAL_READ_ONLY"))
+
+    assert result["verdict"] == "PASS"
+    labels = result["labels"]
+    assert labels["data_kind"] == "REAL_HISTORICAL"
+    assert labels["execution_rules"] == "SYNTHETIC"
+    assert labels["authorization_scope"] == "HOST_LOCAL_READ_ONLY"
+    assert labels["model_source"] == "NONE"
+    assert labels["qualification"] == "EXPLORATORY"
+    assert labels["formal_use_allowed"] is False
+    assert labels["research_eligible"] is False
+    assert labels["b05_status"] == "OPEN"
+    assert labels["b05_satisfied"] is False
