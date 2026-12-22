@@ -7,11 +7,14 @@ Externally retained digests must be checked by the caller at the trust boundary.
 import json
 import re
 from datetime import UTC, datetime
+from fractions import Fraction
 from hashlib import sha256
 from itertools import pairwise
 
 from poc.data.synthetic_ohlcv import FrozenOHLCV
 from poc.model_gateway.research_roles_v2 import RoleRequestV2
+from poc.research.hypothesis_contract import nominated_opportunities
+from poc.research.mission_spec import MissionLimits
 from poc.scheduler.agent_roster import AgentId
 
 
@@ -150,10 +153,208 @@ def check_snapshots(archive, *, historical):
         _require(_digest(bars) == _digest(evaluation["bars"]), "snapshot prices")
     else:
         _require(manifests["oos"] == [], "unconsumed OOS")
-    return _project(manifests["train"], symbol, refs, _dates(window["train"]))
+    bars = _project(manifests["train"], symbol, refs, _dates(window["train"]))
+    if not historical:
+        (quote,) = [c for c in calls["A01"]["context"]["candidates"] if c["symbol"] == symbol]
+        _require(
+            quote["snapshot_refs"] == refs[-3:]
+            and archive["pool_digests"][quote["topic_ref"]]
+            == sha256(":".join(refs).encode()).hexdigest()
+            and quote["close_change"] == str(Fraction(bars[-1]["close"], bars[0]["close"]) - 1)
+            and bars[0]["volume_lots"] > 0
+            and quote["volume_change"]
+            == str(Fraction(bars[-1]["volume_lots"], bars[0]["volume_lots"]) - 1),
+            "selected training evidence",
+        )
+    return bars
 
 
-def check_envelope(archive, node_specs):
+def _check_limits(archive):
+    limits = MissionLimits(**archive["limits"])
+    required_runs = limits.rounds + (2 if archive.get("revision_probe") is not None else 0)
+    _require(
+        archive["round_no"] <= limits.rounds <= 2
+        and limits.concurrency == 1
+        and limits.wall_seconds >= 60 * limits.rounds
+        and limits.max_compute_runs >= required_runs,
+        "resource limits",
+    )
+    tokens = cost = count = 0
+    for call in archive["role_calls"]:
+        if call["status"] == "SETTLED":
+            count += 1
+            for field in ("input_tokens", "output_tokens"):
+                value = call[field]
+                _require(type(value) is int and value >= 0, "token usage")
+                tokens += value
+        value = call["cost_minor"]
+        _require(type(value) is int and value >= 0, "role cost")
+        cost += value
+    _require(
+        count <= limits.model_calls_per_round
+        and tokens <= limits.tokens_per_round
+        and cost <= limits.cost_minor,
+        "role budget",
+    )
+
+
+def _check_terminal(archive):
+    nodes = archive["nodes"]
+    status = archive["terminal_status"]
+    reason = archive["reason"]
+    codes = archive["failure_codes"]
+    active = [n for n in nodes if n["state"] != "CANCELLED"]
+    _require(active and active == nodes[: len(active)], "node order")
+    _require(
+        all(n["state"] == "SUCCEEDED" and not n["terminal_reason"] for n in active[:-1])
+        and all(n["terminal_reason"] == "UPSTREAM_NOT_EXECUTED" for n in nodes[len(active) :]),
+        "node transitions",
+    )
+    last = active[-1]
+    _require(
+        (archive["evaluation"] is not None) == (nodes[6]["state"] == "SUCCEEDED"), "backtest state"
+    )
+    if status == "BACKTESTED":
+        _require(
+            last["key"] == "archive"
+            and last["state"] == "SUCCEEDED"
+            and not last["terminal_reason"]
+            and archive["task_id"] == last["task_id"],
+            "completed round",
+        )
+        return
+    _require(reason and last["terminal_reason"] == reason and codes, "terminal reason")
+    expected_task = last["task_id"] if status == "FAILED" else None
+    _require(archive["task_id"] == expected_task, "terminal task")
+    if last["state"] == "FAILED":
+        _require(
+            status == "FAILED"
+            and reason
+            in {
+                "DATA_UNAVAILABLE",
+                "BUDGET_EXHAUSTED",
+                "STRATEGY_RUNTIME_ERROR",
+                "STRATEGY_REJECTED",
+                "ROLE_REJECTED",
+                "UNKNOWN_FAULT",
+            },
+            "failed node",
+        )
+        if reason in ("STRATEGY_REJECTED", "STRATEGY_RUNTIME_ERROR", "ROLE_REJECTED"):
+            _require(last["summary"] == f"{reason}:{codes[0]}" and len(codes) == 1, "failure code")
+        else:
+            _require(codes == [reason], "failure code")
+        return
+    _require(last["state"] == "SUCCEEDED", "terminal state")
+    key = last["key"]
+    if key == "decision":
+        action = archive["decision"]["action"]
+        expected = {
+            "NO_OP": "NO_OP",
+            "WAIT_NEW_DATA": "NO_OP",
+            "PAUSE": "CANCELLED",
+            "STOP": "CANCELLED",
+        }
+        _require(
+            status == expected[action] and reason == f"A00_{action}" and codes == [action],
+            "decision stop",
+        )
+    elif key == "risk":
+        risk = archive["risk"]
+        _require(
+            status == "FAILED"
+            and reason == "RISK_REJECTED"
+            and risk["status"] != "PASS"
+            and codes == (risk["reason_codes"] or [reason]),
+            "risk rejection",
+        )
+    else:
+        expected = {
+            "pool": ("NO_OP", "NO_OPPORTUNITY"),
+            "strategy": ("NO_OP", "INEFFECTIVE_REVISION"),
+            "archive": ("FAILED", "A09_REJECTED"),
+        }
+        _require(expected.get(key) == (status, reason) and codes == [reason], "terminal node")
+
+
+def _check_windows(archive):
+    declared = archive["window"]
+    window = {
+        "as_of": declared["cutoff"],
+        "train_end": declared["cutoff"],
+        "oos_end": declared["oos"][-1],
+    }
+    for node in (archive["nodes"][0], archive["nodes"][4]):
+        if node["state"] != "SUCCEEDED":
+            continue
+        ref = (
+            f"WINDOW-R{archive['round_no']}"
+            if node["key"] == "pool"
+            else archive["protocol"]["protocol_id"]
+        )
+        empty = node["terminal_reason"] == "NO_OPPORTUNITY"
+        expected = {
+            "window": window,
+            "ref": ref,
+            "status": "REJECT" if empty else "AVAILABLE",
+            "quality_flags": [],
+            "reason_codes": ["NO_OPPORTUNITY"] if empty else [],
+        }
+        _require(node["role_output"] == expected, "A03 window")
+        if not empty:
+            _require(node["context"] == {"window": window} and node["refs"] == [ref], "A03 request")
+
+
+def _check_offers(archive):
+    calls = {c["role"]: c for c in archive["role_calls"]}
+    discovery = calls.get("A01", {})
+    context = discovery.get("context", {})
+    if "candidates" not in context:
+        return
+    candidates = context["candidates"]
+    _require(
+        0 < len(candidates) <= min(3, archive["limits"]["candidate_count"])
+        and context["decision_time"] == archive["window"]["cutoff"]
+        and context["pool_ref"] == archive["pool_ref"],
+        "discovery scope",
+    )
+    if "A00" not in calls:
+        return
+    nominations = nominated_opportunities(
+        discovery["decision"],
+        candidates=candidates,
+        allowed_refs=tuple(discovery["refs"]),
+        pool_ref=archive["pool_ref"],
+        decision_time=context["decision_time"],
+    )
+    decision = calls["A00"]["context"]
+    _require(decision["decision_time"] == context["decision_time"], "decision cutoff")
+    for item, offer in zip(candidates, decision["opportunities"], strict=True):
+        nominee = nominations[item["topic_ref"]]
+        _require(
+            all(
+                item[k] == offer[k]
+                for k in ("topic_ref", "symbol", "close_change", "volume_change")
+            )
+            and item["topic_ref"] == "TOPIC-" + item["symbol"]
+            and nominee.opportunity_id == offer["opportunity_id"]
+            and list(nominee.feature_refs) == offer["features"]
+            and nominee.observed_facts[0].evidence_refs[0] == offer["evidence_ref"]
+            and nominee.observed_facts[0].text == offer["fact"],
+            "A01/A00 evidence",
+        )
+    for role in ("A02", "A04"):
+        if role in calls:
+            downstream = calls[role]["context"]
+            _require(
+                downstream["parent_reason"] == decision.get("parent_reason")
+                and downstream["action"] == archive["decision"]["action"]
+                and downstream["change_from_parent"] == archive["decision"]["change_from_parent"],
+                "decision diagnosis",
+            )
+
+
+def check_envelope(archive, node_specs, *, historical):
     _require(
         archive["scope"] == "LAB_OFFLINE" and archive["pipeline"] == "AUTONOMOUS_V2",
         "mission scope",
@@ -185,12 +386,41 @@ def check_envelope(archive, node_specs):
             and node["task_id"] == f"v33-{tag}-r{number}-{i}-{key}",
             "task identity",
         )
-    for call in archive["role_calls"]:
+    if not historical:
+        pool = nodes[0]
+        digests = archive["pool_digests"]
+        if pool["state"] == "SUCCEEDED" and not pool["terminal_reason"]:
+            _require(
+                digests
+                and pool["result_digest"]
+                == _digest({"pool_ref": archive["pool_ref"], "data_digests": digests}),
+                "pool digest",
+            )
+            if archive["role_calls"]:
+                choices = archive["role_calls"][0]["context"]["candidates"]
+                _require(set(digests) == {c["topic_ref"] for c in choices}, "pool topics")
+        else:
+            _require(digests is None, "unavailable pool")
+    _check_limits(archive)
+    _check_terminal(archive)
+    _check_windows(archive)
+    _check_offers(archive)
+    roles = [n["owner"] for n in nodes if n["owner"] in ("A01", "A00", "A02", "A04", "A09")]
+    calls = archive["role_calls"]
+    _require([call["role"] for call in calls] == roles[: len(calls)], "role order")
+    for n in nodes:
+        if n["owner"] in roles and n["state"] == "SUCCEEDED":
+            _require(
+                any(c["task_id"] == n["task_id"] and c["status"] == "SETTLED" for c in calls),
+                "missing settled role",
+            )
+    for call in calls:
         (node,) = [n for n in nodes if n["task_id"] == call["task_id"]]
         role = call["role"]
         _require(
             call["model_source"] == archive["model_source"]
             and call["round_no"] == number
+            and node["state"] != "CANCELLED"
             and role == node["owner"]
             and call["call_id"] == f"v2-r{number}-{node['seq']}-{role}",
             "role binding",
@@ -207,22 +437,17 @@ def check_envelope(archive, node_specs):
         _require(request.digest == call["request_digest"], "role request")
         if call["status"] == "SETTLED":
             _require(call["call_ref"].endswith(":" + call["response_digest"]), "role receipt")
-            if node.get("role_output") is not None:
-                _require(call["decision"] == node["role_output"], "node decision")
+            if node["state"] == "SUCCEEDED":
+                _require(
+                    call["decision"] == node["role_output"]
+                    and node["result_digest"] == _digest(call["decision"]),
+                    "node decision",
+                )
             if node.get("context") is not None:
                 _require(
                     node["context"] == call["context"] and node["refs"] == call["refs"],
                     "node request",
                 )
-    if archive["terminal_status"] == "BACKTESTED":
-        _require(
-            archive["evaluation"] is not None
-            and archive["task_id"] == nodes[-1]["task_id"]
-            and all(n["state"] == "SUCCEEDED" for n in nodes),
-            "completed round",
-        )
-    elif archive["terminal_status"] not in ("FAILED", "NO_OP", "CANCELLED"):
-        raise ValueError("invalid frozen terminal status")
 
 
 def check_parent(archive, parent):
@@ -325,7 +550,9 @@ def check_execution(archive, parent, *, historical):
     risk = archive["risk"]
     if risk is not None:
         _require(
-            risk["ref"] == candidate and nodes["risk"]["result_digest"] == _digest(risk),
+            risk["ref"] == candidate
+            and nodes["risk"]["result_digest"] == _digest(risk)
+            and nodes["risk"]["role_output"] == risk,
             "risk node",
         )
     if archive["terminal_status"] == "BACKTESTED":

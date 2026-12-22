@@ -206,3 +206,114 @@ def test_v33_t17_no_op_after_diagnosed_loss(monkeypatch):
     assert second["reason"] == "A00_NO_OP" and second["evaluation"] is None
     assert second["decision"]["rejected_reasons"]
     assert mission.replay_frozen_round(second, parent=first)["parent_check"] == "VERIFIED"
+
+
+@pytest.mark.parametrize(
+    ("status", "reason", "code"),
+    [
+        ("NO_OP", "A00_NO_OP", "NO_OP"),
+        ("CANCELLED", "A00_STOP", "STOP"),
+        ("FAILED", "STRATEGY_REJECTED", "INVALID_FIELD"),
+    ],
+)
+def test_review_completed_execution_cannot_change_terminal(loss_rounds, status, reason, code):
+    first, second = loss_rounds
+    archive = deepcopy(second)
+    archive.update(terminal_status=status, reason=reason, failure_codes=[code])
+    with pytest.raises(ValueError):
+        mission.replay_frozen_round(_resign(archive), parent=first)
+
+
+@pytest.mark.parametrize("field", ["cost", "compute", "tokens", "node", "session"])
+def test_review_reject_contradictory_node_or_budget(loss_rounds, field):
+    archive = deepcopy(loss_rounds[0])
+    if field == "cost":
+        archive["role_calls"][0]["cost_minor"] = 4500
+    elif field == "tokens":
+        archive["role_calls"][0]["input_tokens"] = archive["limits"]["tokens_per_round"]
+    elif field == "compute":
+        archive["limits"]["max_compute_runs"] = 0
+    elif field == "session":
+        archive["nodes"][0]["role_output"]["window"]["as_of"] = archive["window"]["oos"][0]
+    else:
+        archive["nodes"][3]["result_digest"] = "a" * 64
+    with pytest.raises(ValueError):
+        mission.replay_frozen_round(_resign(archive))
+
+
+@pytest.mark.parametrize("role", ["A00", "A02", "A04"])
+def test_review_reject_rehashed_context_contradictions(loss_rounds, role):
+    first, second = loss_rounds
+    archive = deepcopy(second)
+    call = next(c for c in archive["role_calls"] if c["role"] == role)
+    node = next(n for n in archive["nodes"] if n["task_id"] == call["task_id"])
+    if role == "A00":
+        call["context"]["opportunities"][0]["close_change"] = "9000"
+    else:
+        call["context"]["parent_reason"] = "UNKNOWN_FAULT"
+    node["context"] = deepcopy(call["context"])
+    call["request_digest"] = mission.RoleRequestV2(
+        archive["mission_id"],
+        2,
+        node["task_id"],
+        call["call_id"],
+        mission.AgentId(role),
+        tuple(call["refs"]),
+        call["context"],
+    ).digest
+    with pytest.raises(ValueError):
+        mission.replay_frozen_round(_resign(archive), parent=first)
+
+
+def test_review_outside_hypothesis_never_runs_on_training_probe(monkeypatch):
+    from . import test_v33_mission_e2e as e2e
+
+    original = e2e._role_body
+    actual = mission.replay_strategy
+    observed = []
+
+    def disallowed(variant, role, refs, context):
+        body = original(variant, role, refs, context)
+        if role == "A04" and context.get("action") == "CHANGE_METHOD":
+            body["entry"] = ["gt", ["field", "high"], ["int", 0]]
+        return body
+
+    def record(compiled, *args, **kwargs):
+        observed.append(compiled.spec["entry"])
+        return actual(compiled, *args, **kwargs)
+
+    monkeypatch.setattr(e2e, "_role_body", disallowed)
+    monkeypatch.setattr(mission, "replay_strategy", record)
+    first, second = _run("probe_scope", rounds=2, prices=_LOSS_PRICES)
+    assert second["failure_codes"] == ["FEATURE_NOT_PERMITTED"]
+    assert second["evaluation"] is None
+    assert mission.replay_frozen_round(second, parent=first)["parent_check"] == "VERIFIED"
+    assert ["gt", ["field", "high"], ["int", 0]] not in observed
+
+
+@pytest.mark.parametrize("field", ["pool_digest", "order", "double_reject", "price"])
+def test_review_pool_and_call_integrity(loss_rounds, field):
+    archive = deepcopy(loss_rounds[0])
+    calls = archive["role_calls"]
+    if field == "pool_digest":
+        archive["nodes"][0]["result_digest"] = "1" * 64
+    elif field == "order":
+        calls.reverse()
+    elif field == "double_reject":
+        calls.insert(0, dict(calls[0], status="REJECTED"))
+    else:
+        for call, name in zip(calls[:2], ["candidates", "opportunities"], strict=True):
+            call["context"][name][0]["close_change"] = "9000"
+            node = next(n for n in archive["nodes"] if n["task_id"] == call["task_id"])
+            node["context"] = deepcopy(call["context"])
+            call["request_digest"] = mission.RoleRequestV2(
+                archive["mission_id"],
+                1,
+                node["task_id"],
+                call["call_id"],
+                mission.AgentId(call["role"]),
+                tuple(call["refs"]),
+                call["context"],
+            ).digest
+    with pytest.raises(ValueError):
+        mission.replay_frozen_round(_resign(archive))

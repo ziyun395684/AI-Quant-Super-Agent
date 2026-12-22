@@ -80,13 +80,8 @@ def test_multi_candidate_mission(monkeypatch, symbol, reverse, mode):
     train = a["train_data"]
     assert train["symbol"] == symbol
     assert sorted(train["snapshot_refs"]) == a["protocol"]["snapshot_ids"]
-    assert (
-        train["snapshot_refs"]
-        == next(
-            item["snapshot_refs"]
-            for item in a01["context"]["candidates"]
-            if item["symbol"] == symbol
-        )
+    assert train["snapshot_refs"] == next(
+        item["snapshot_refs"] for item in a01["context"]["candidates"] if item["symbol"] == symbol
     )
     assert a["evaluation"]["bars"][0]["volume_lots"] == (90 if symbol == "000002" else 80)
     before = len(env["seen"]), len(env["sent"])
@@ -218,3 +213,30 @@ def test_cli_revises_on_actual_loss_once(tmp_path, monkeypatch):
     assert second["window"]["train"][0] > first["window"]["oos"][-1]
     for a in archives:
         assert replay_frozen_round(a)["digest"] == a["replay"]["digest"]
+
+
+def test_review_lot_masked_revision_stops_before_oos(monkeypatch):
+    original = e2e._role_body
+
+    def masked(variant, role, refs, context):
+        if role == "A04":
+            proposal = original("normal", role, refs, {})
+            if context["action"] == "CHANGE_METHOD":
+                proposal["sizing"]["value"] += 1
+            return proposal
+        return original(variant, role, refs, context)
+
+    monkeypatch.setattr(e2e, "_role_body", masked)
+    prices = list(e2e._LOSS_PRICES)
+    prices[8:11] = [10, 10, 10]
+    env = e2e._env("masked", rounds=2, prices=prices)
+    result = env["service"].run(env["spec"])
+    first, second = (entry["archive"] for entry in result["archives"])
+    assert first["feedback"]["reason"] == "BACKTEST_LOSS"
+    probe = second["revision_probe"]
+    assert probe["parent_spec_digest"] != probe["spec_digest"]
+    assert probe["parent"][0]["target"] != probe["revision"][0]["target"]
+    assert not probe["changed"]
+    assert second["reason"] == "INEFFECTIVE_REVISION"
+    assert second["evaluation"] is None and second["snapshot_manifests"]["oos"] == []
+    assert replay_frozen_round(second, parent=first)["parent_check"] == "VERIFIED"

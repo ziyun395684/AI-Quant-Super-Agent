@@ -60,9 +60,12 @@ from poc.research.mission_spec import MissionLimits
 from poc.research.strategy_runtime import (
     ENGINE_REF,
     CostModel,
+    PositionLimits,
     ReplayConfig,
     SearchScope,
     StrategyRuntimeRejected,
+    _compile_checked_spec,
+    apply_position_limits,
     compile_strategy_artifact,
     evaluate_candidate_oos,
     legacy_replay_result,
@@ -288,12 +291,36 @@ def revision_probe(parent_spec, parent_hypothesis, spec, hypothesis, bars, scope
     Compare positions and next-close targets from one fixed training window
     before OOS access. Keep the normalized spec digests and signals for audit.
     """
-    def trace(expression, raw):
-        compiled = compile_strategy_spec(expression)
+    config = _mission_config()
+
+    def checked(expression, raw):
+        proposal = hypothesis_from_raw(raw, allowed_refs=AUTHORIZED_FEATURES)
+        return _compile_checked_spec(proposal, scope, expression), proposal
+
+    def effective_target(rows, index):
+        # For a consumed order the next position already reflects all actual
+        # fills. Mark the final intent at the last *training* close, keeping
+        # the OOS open, prices and volumes entirely out of this comparison.
+        if index + 1 < len(rows):
+            return rows[index + 1]["units"]
+        last = rows[index]
+        target = last["pending_target_units"]
+        if target is None:
+            return last["units"]
+        return apply_position_limits(
+            PositionLimits(
+                cash=last["cash"], sellable_units=last["units"], price_ticks=last["price"],
+                lot_size=config.lot_size, max_portfolio_units=config.max_portfolio_units,
+                max_single_units=config.max_single_units,
+            ),
+            current_units=last["units"], target_units=target,
+            risk_exit=last["pending_control"] == "RISK_EXIT",
+            exit_signal=last["pending_control"] == "EXIT_SIGNAL",
+        ).bounded_target_units
+
+    def trace(compiled, proposal):
         result = replay_strategy(
-            compiled, bars, _mission_config(), costs=CostModel(0, 0),
-            hypothesis=hypothesis_from_raw(raw, allowed_refs=AUTHORIZED_FEATURES),
-            scope=scope,
+            compiled, bars, config, costs=CostModel(0, 0), hypothesis=proposal, scope=scope,
         )
         return [
             {
@@ -301,19 +328,23 @@ def revision_probe(parent_spec, parent_hypothesis, spec, hypothesis, bars, scope
                 "exit": row["evaluation"]["exit_hit"],
                 "units": row["units"],
                 "target": row["pending_target_units"],
+                "effective_target": effective_target(result.rows, index),
             }
-            for row in result.rows
+            for index, row in enumerate(result.rows)
         ]
 
-    before = trace(parent_spec, parent_hypothesis)
-    after = trace(spec, hypothesis)
+    prior = checked(parent_spec, parent_hypothesis)
+    proposed = checked(spec, hypothesis)
+    before = trace(*prior)
+    after = trace(*proposed)
     return {
         "parent_spec_digest": strategy_digest(parent_spec),
         "spec_digest": strategy_digest(spec),
         "train_bars_digest": _hex(_canon(bars)),
         "parent": before, "revision": after,
         "changed": any(
-            (left["units"], left["target"]) != (right["units"], right["target"])
+            (left["units"], left["effective_target"])
+            != (right["units"], right["effective_target"])
             for left, right in zip(before, after, strict=True)
         ),
     }
@@ -454,7 +485,7 @@ def _replay_frozen_round(archive, parent):
         if "feedback" not in archive:
             raise ValueError("frozen archive missing feedback")
     check_window(archive, parent)
-    check_envelope(archive, _NODES)
+    check_envelope(archive, _NODES, historical=historical)
     check_parent(archive, parent)
     calls = archive.get("role_calls") or []
     if not isinstance(calls, list):
@@ -553,8 +584,8 @@ def _replay_frozen_round(archive, parent):
         if "A04" not in validated or validated["A04"] != spec:
             raise ValueError("frozen strategy spec disagrees with the A04 response")
         try:
-            compiled = compile_strategy_spec(spec)
-        except InvalidStrategySpec as exc:
+            compiled = _compile_checked_spec(hypothesis, scope, spec)
+        except (StrategyRuntimeRejected, InvalidStrategySpec) as exc:
             raise ValueError(f"frozen strategy spec rejected: {exc.code}") from None
         if compiled.spec != spec:
             raise ValueError("frozen strategy spec is not canonical")
@@ -1405,9 +1436,9 @@ class AutonomousMission:
             window_context=context, window_ref=ref,
             train_sessions=train, oos_sessions=oos,
         )
+        stage["pool_digests"] = {key: item.data_digest for key, item in candidates.items()}
         digest = _hex(_canon({
-            "pool_ref": self._pool_ref,
-            "data_digests": {key: item.data_digest for key, item in candidates.items()},
+            "pool_ref": self._pool_ref, "data_digests": stage["pool_digests"],
         }))
         return digest, f"POOL_AVAILABLE:{len(candidates)}", body, refs, context
 
@@ -1983,6 +2014,7 @@ class AutonomousMission:
             "pool_ref": self._pool_ref,
             "execution_ref": self._execution_ref,
             "evaluation_scope_ref": self._evaluation_ref,
+            "pool_digests": stage.get("pool_digests"),
             "opportunity": stage.get("opportunity"),
             "decision": stage.get("decision"),
             "hypothesis": stage.get("hypothesis_raw"),
