@@ -486,6 +486,87 @@ def research_decision_from_raw(
     return decision
 
 
+def nominated_opportunities(
+    raw: object, *, candidates: list[dict], allowed_refs: tuple[str, ...],
+    pool_ref: str, decision_time: str,
+) -> dict[str, Opportunity]:
+    """Expand bounded nominations using only the host's authorized observations."""
+    by_topic = {item["topic_ref"]: item for item in candidates}
+    if not by_topic or len(by_topic) != len(candidates):
+        _fail("INVALID_OPPORTUNITIES", "distinct host candidates are required")
+    if len(by_topic) == 1:
+        topic = next(iter(by_topic))
+        parsed = {topic: opportunity_from_raw(
+            raw, allowed_refs=allowed_refs, decision_time=decision_time
+        )}
+    else:
+        body = _load_mapping(raw, "nominations")
+        _exact_fields(body, {"opportunities"}, "nominations")
+        entries = body["opportunities"]
+        if not isinstance(entries, list) or len(entries) != len(candidates):
+            _fail("INVALID_OPPORTUNITIES", "nominate every host topic exactly once")
+        parsed = {}
+        for entry in entries:
+            if not isinstance(entry, dict):
+                _fail("INVALID_OPPORTUNITY", "nomination must be a mapping")
+            _exact_fields(entry, {"topic_ref", "evidence_ref", "feature", "fact"}, "nomination")
+            topic = _ref(entry["topic_ref"], "topic_ref")
+            if topic not in by_topic or topic in parsed:
+                _fail("INVALID_OPPORTUNITY", "unknown or duplicate nomination")
+            evidence = _ref(entry["evidence_ref"], "evidence_ref")
+            detail = {
+                "opportunity_id": "OPP-" + by_topic[topic]["symbol"],
+                "market": "STOCK", "period": "1d", "pool_ref": pool_ref,
+                "candidate_refs": [evidence], "as_of": decision_time,
+                "feature_refs": [entry["feature"]], "regime": "SYNTH", "quality_flags": [],
+                "observed_facts": [{"text": entry["fact"], "evidence_refs": [evidence]}],
+            }
+            parsed[topic] = opportunity_from_raw(
+                detail, allowed_refs=allowed_refs, decision_time=decision_time
+            )
+    features = set(allowed_refs) - {pool_ref} - {
+        ref for item in candidates for ref in item["snapshot_refs"]
+    }
+    for topic, opportunity in parsed.items():
+        snapshots = set(by_topic[topic]["snapshot_refs"])
+        if (
+            opportunity.market != "STOCK" or opportunity.pool_ref != pool_ref
+            or not set(opportunity.candidate_refs) <= snapshots
+            or any(not set(fact.evidence_refs) <= snapshots for fact in opportunity.observed_facts)
+            or not set(opportunity.feature_refs) <= features
+            or opportunity.quality_flags
+        ):
+            _fail("INVALID_OPPORTUNITY", "nomination differs from its authorized evidence")
+    return parsed
+
+
+def validate_topic_choice(
+    decision: ResearchDecision, topics: tuple[str, ...], *, parent_topic: str | None = None
+) -> str | None:
+    """Bind selection to a nomination. A method change retains its parent instrument."""
+    selected = decision.selected_ref
+    offered = set(topics)
+    if not offered or len(offered) != len(topics):
+        _fail("INVALID_OPPORTUNITIES", "require distinct nominations")
+    if decision.action in ("NO_OP", "WAIT_NEW_DATA", "PAUSE", "STOP") and selected is None:
+        topic = None
+    elif decision.action == "CHANGE_METHOD" and parent_topic in offered and selected != parent_topic:
+        if selected != "METHOD-VOLUME-FILTER":
+            _fail("INVALID_METHOD", "unapproved research method")
+        offered.add(selected)
+        topic = parent_topic
+    elif selected in offered and (
+        decision.action in ("NEW_TOPIC", "REPLICATE")
+        or (decision.action in ("REVISE", "CHANGE_METHOD") and selected == parent_topic)
+    ):
+        topic = selected
+    else:
+        _fail("INVALID_SELECTION", "action requires a nominated topic")
+    if set(decision.alternatives) != offered:
+        _fail("MISSING_ALTERNATIVE", "all offered topics must be accounted for")
+    return topic
+
+
 # -- hypotheses (A02) ----------------------------------------------------------
 
 HYPOTHESIS_DIRECTIONS = ("LONG", "SHORT", "LONG_OR_FLAT")
@@ -1463,6 +1544,7 @@ __all__ = [
     "hypothesis_key",
     "load_lineage",
     "material_change",
+    "nominated_opportunities",
     "opportunity_from_raw",
     "rank_opportunities",
     "record_lineage",
@@ -1470,4 +1552,5 @@ __all__ = [
     "score_opportunity",
     "validate_hypothesis",
     "validate_opportunity",
+    "validate_topic_choice",
 ]

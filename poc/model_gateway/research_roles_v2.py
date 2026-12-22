@@ -40,8 +40,10 @@ from poc.research.hypothesis_contract import (
     HypothesisContractRejected,
     ResourceLimits,
     hypothesis_from_raw,
+    nominated_opportunities,
     opportunity_from_raw,
     research_decision_from_raw,
+    validate_topic_choice,
 )
 from poc.research.mission_spec import MissionLimits
 from poc.research.strategy_spec_v2 import (
@@ -75,13 +77,17 @@ _PROMPTS = {
         "Return a ResearchDecision JSON object (decision_id, action, selected_ref, "
         "alternatives, rejected_reasons, memory_refs, expected_information, "
         "cost_ceiling, change_from_parent). Follow refs and context only. "
-        "In round 2 cite the parent archive ref in memory_refs and change one "
+        "Include all offered topics in alternatives and explain every rejection. "
+        "Select the topic ref or abstain with NO_OP. For a diagnosed repair "
+        "keep the parent topic and cite the parent archive in memory_refs. Change one "
         "explainable assumption via action REVISE or CHANGE_METHOD."
     ),
     AgentId.A01: (
         "Return an Opportunity JSON object (opportunity_id, market, pool_ref, "
         "candidate_refs, as_of, period, feature_refs, observed_facts, regime, "
-        "quality_flags). Evidence refs must exist in allowed refs."
+        "quality_flags). For multiple candidates instead return {opportunities: "
+        "[{topic_ref, evidence_ref, feature, fact}]} with one entry per candidate. "
+        "Cite only that candidate's snapshots and authorized features."
     ),
     AgentId.A02: (
         "Return a Hypothesis JSON object (mechanism, alternative, domain, "
@@ -228,6 +234,12 @@ def validate_decision(
         return _validate_host(role, dict(body) if isinstance(body, Mapping) else body, refs, context)
     if role is AgentId.A01:
         decision_time = _context_value(context, "decision_time")
+        if "candidates" in context:
+            nominated_opportunities(
+                body, candidates=context["candidates"], allowed_refs=refs,
+                pool_ref=context["pool_ref"], decision_time=decision_time,
+            )
+            return body
         opportunity = opportunity_from_raw(body, allowed_refs=refs, decision_time=decision_time)
         for key in ("market", "period"):
             expected = context.get(key)
@@ -253,6 +265,11 @@ def validate_decision(
         decision = research_decision_from_raw(
             body, allowed_refs=refs, resource_limits=limits
         )
+        if "opportunities" in context:
+            validate_topic_choice(
+                decision, tuple(item["topic_ref"] for item in context["opportunities"]),
+                parent_topic=context.get("parent_topic"),
+            )
         required = context.get("required_actions")
         if required and (
             not isinstance(required, list) or decision.action not in required
