@@ -1,0 +1,1196 @@
+"""Versioned opportunity, research-decision and hypothesis contracts (T13, §6.1).
+
+Deterministic local contract only: it validates and links research structures, ranks
+opportunities, bounds evidence-triggered discussion and records append-only lineage.
+It never calls a model, executes a strategy, grants a permission or runs a backtest.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import sqlite3
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, fields
+from datetime import UTC, datetime
+from enum import StrEnum
+from hashlib import sha256
+from pathlib import Path
+from types import MappingProxyType
+from typing import Any
+
+from poc.scheduler.agent_roster import AgentId
+from poc.scheduler.discussion import SyntheticDiscussion
+
+
+class HypothesisContractRejected(ValueError):
+    """A T13 structure is malformed, out of scope or violates a contract rule."""
+
+    def __init__(self, message: str, *, code: str = "INVALID_CONTRACT") -> None:
+        super().__init__(message)
+        self.code = code
+
+
+class LineageRejected(HypothesisContractRejected):
+    """Lineage input cannot be recorded or loaded."""
+
+
+class LineageConflict(LineageRejected):
+    """The same hypothesis stage is already recorded."""
+
+
+class LineageTampered(LineageRejected):
+    """Stored lineage payload or digest does not match its recorded digest."""
+
+
+def _fail(code: str, message: str) -> None:
+    raise HypothesisContractRejected(message, code=code)
+
+
+def _reject_constant(value: str) -> None:
+    _fail("INVALID_JSON", "non-finite JSON number")
+
+
+def _unique_fields(pairs: list[tuple[str, Any]]) -> dict:
+    body: dict = {}
+    for key, value in pairs:
+        if key in body:
+            _fail("DUPLICATE_KEY", "duplicate JSON field")
+        body[key] = value
+    return body
+
+
+def _load_mapping(raw: object, label: str) -> dict:
+    if isinstance(raw, Mapping):
+        return dict(raw)
+    if isinstance(raw, (str, bytes, bytearray)):
+        try:
+            body = json.loads(
+                raw, object_pairs_hook=_unique_fields, parse_constant=_reject_constant
+            )
+        except HypothesisContractRejected:
+            raise
+        except (ValueError, TypeError, RecursionError):
+            _fail("INVALID_JSON", f"{label} is not valid JSON")
+        if isinstance(body, dict):
+            return body
+    _fail("INVALID_CONTRACT", f"{label} must be a JSON object")
+    raise AssertionError("unreachable")
+
+
+def _exact_fields(body: Mapping, names: set[str], label: str) -> None:
+    if set(body) != names:
+        _fail("UNKNOWN_OR_MISSING_FIELD", f"{label} must contain exactly the declared fields")
+
+
+def _text(value: object, label: str, *, maximum: int = 2000) -> str:
+    if not isinstance(value, str):
+        _fail("INVALID_FIELD", f"{label} must be a string")
+    cleaned = value.strip()
+    if not cleaned or len(cleaned) > maximum:
+        _fail("INVALID_FIELD", f"{label} must be non-empty text")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        _fail("INVALID_FIELD", f"{label} must not contain control characters")
+    return cleaned
+
+
+def _ref(value: object, label: str) -> str:
+    cleaned = _text(value, label, maximum=256)
+    if any(ch.isspace() for ch in cleaned):
+        _fail("INVALID_REF", f"{label} must not contain whitespace")
+    return cleaned
+
+
+def _refs(value: object, label: str, *, allow_empty: bool = False) -> tuple[str, ...]:
+    if not isinstance(value, (tuple, list)):
+        _fail("INVALID_REF", f"{label} must be a list of references")
+    items = tuple(_ref(item, label) for item in value)
+    if not items and not allow_empty:
+        _fail("EMPTY_REFS", f"{label} must not be empty")
+    if len(set(items)) != len(items):
+        _fail("DUPLICATE_REF", f"{label} must not repeat a reference")
+    return items
+
+
+def _aware(value: object, label: str) -> datetime:
+    if isinstance(value, datetime):
+        moment = value
+    elif isinstance(value, str):
+        try:
+            moment = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        except ValueError:
+            _fail("INVALID_TIME", f"{label} must be an ISO-8601 timestamp")
+            raise AssertionError("unreachable")
+    else:
+        _fail("INVALID_TIME", f"{label} must be a timezone-aware datetime")
+        raise AssertionError("unreachable")
+    if moment.tzinfo is None or moment.utcoffset() is None:
+        _fail("INVALID_TIME", f"{label} must be timezone-aware")
+    return moment
+
+
+def _number(value: object, label: str, *, allow_none: bool = False) -> float | None:
+    if value is None:
+        if allow_none:
+            return None
+        _fail("INVALID_NUMBER", f"{label} is required")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        _fail("INVALID_NUMBER", f"{label} must be a finite non-negative number")
+    number = float(value)
+    if not math.isfinite(number) or number < 0:
+        _fail("INVALID_NUMBER", f"{label} must be a finite non-negative number")
+    return number
+
+
+def _canonical_json(value: object) -> bytes:
+    try:
+        return json.dumps(
+            value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
+        ).encode("ascii")
+    except (TypeError, ValueError, RecursionError):
+        _fail("INVALID_PAYLOAD", "value must be finite JSON")
+        raise AssertionError("unreachable")
+
+
+# -- opportunities (A01/A03) ---------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ObservedFact:
+    text: str
+    evidence_refs: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "text", _text(self.text, "observed_facts.text"))
+        refs = _refs(self.evidence_refs, "observed_facts.evidence_refs", allow_empty=True)
+        if not refs:
+            _fail("NO_EVIDENCE", "an observed fact requires at least one evidence reference")
+        object.__setattr__(self, "evidence_refs", refs)
+
+
+@dataclass(frozen=True)
+class Opportunity:
+    opportunity_id: str
+    market: str
+    pool_ref: str
+    candidate_refs: tuple[str, ...]
+    as_of: datetime
+    period: str
+    feature_refs: tuple[str, ...]
+    observed_facts: tuple[ObservedFact, ...]
+    regime: str
+    quality_flags: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "opportunity_id", _text(self.opportunity_id, "opportunity_id", maximum=256)
+        )
+        object.__setattr__(self, "market", _text(self.market, "market", maximum=32))
+        if self.market not in ("STOCK", "FUTURES"):
+            _fail("INVALID_MARKET", "market must be STOCK or FUTURES")
+        object.__setattr__(self, "pool_ref", _ref(self.pool_ref, "pool_ref"))
+        object.__setattr__(
+            self, "candidate_refs", _refs(self.candidate_refs, "candidate_refs")
+        )
+        object.__setattr__(self, "as_of", _aware(self.as_of, "as_of"))
+        object.__setattr__(self, "period", _text(self.period, "period", maximum=16))
+        if self.period != "1d":
+            _fail("INVALID_PERIOD", "only the 1d research period is currently supported")
+        object.__setattr__(
+            self, "feature_refs", _refs(self.feature_refs, "feature_refs", allow_empty=True)
+        )
+        if not isinstance(self.observed_facts, (tuple, list)) or not self.observed_facts:
+            _fail("NO_EVIDENCE", "observed_facts must contain at least one evidence-backed fact")
+        facts = tuple(self.observed_facts)
+        if any(not isinstance(fact, ObservedFact) for fact in facts):
+            _fail("NO_EVIDENCE", "observed_facts items must be ObservedFact")
+        texts = [fact.text for fact in facts]
+        if len(set(texts)) != len(texts):
+            _fail("DUPLICATE_FACT", "observed_facts must not repeat a fact")
+        object.__setattr__(self, "observed_facts", facts)
+        object.__setattr__(self, "regime", _text(self.regime, "regime", maximum=256))
+        object.__setattr__(
+            self, "quality_flags", _refs(self.quality_flags, "quality_flags", allow_empty=True)
+        )
+
+
+def _allowed_refs(value: object) -> set[str]:
+    if isinstance(value, (str, bytes)) or not isinstance(value, (set, frozenset, tuple, list)):
+        _fail("INVALID_ALLOWED_REFS", "allowed_refs must be a collection of reference strings")
+    return {_ref(item, "allowed_refs") for item in value}
+
+
+def validate_opportunity(
+    opportunity: object, *, allowed_refs: object, decision_time: object
+) -> Opportunity:
+    if not isinstance(opportunity, Opportunity):
+        _fail("INVALID_OPPORTUNITY", "opportunity must be an Opportunity")
+    allowed = _allowed_refs(allowed_refs)
+    decision = _aware(decision_time, "decision_time")
+    if opportunity.as_of > decision:
+        _fail("FUTURE_VISIBLE", "opportunity as_of is later than the decision time")
+    refs = {opportunity.pool_ref, *opportunity.candidate_refs, *opportunity.feature_refs}
+    for fact in opportunity.observed_facts:
+        refs.update(fact.evidence_refs)
+    if not refs <= allowed:
+        _fail("REFERENCE_NOT_ALLOWED", "opportunity references are not in allowed_refs")
+    return opportunity
+
+
+def opportunity_from_raw(
+    raw: object, *, allowed_refs: object, decision_time: object
+) -> Opportunity:
+    body = _load_mapping(raw, "opportunity")
+    _exact_fields(
+        body,
+        {
+            "opportunity_id",
+            "market",
+            "pool_ref",
+            "candidate_refs",
+            "as_of",
+            "period",
+            "feature_refs",
+            "observed_facts",
+            "regime",
+            "quality_flags",
+        },
+        "opportunity",
+    )
+    raw_facts = body["observed_facts"]
+    if not isinstance(raw_facts, list) or not raw_facts:
+        _fail("NO_EVIDENCE", "observed_facts must be a non-empty list")
+    facts: list[ObservedFact] = []
+    for item in raw_facts:
+        if not isinstance(item, Mapping):
+            _fail("NO_EVIDENCE", "observed fact must be an object")
+        _exact_fields(item, {"text", "evidence_refs"}, "observed_fact")
+        refs = _refs(item["evidence_refs"], "observed_facts.evidence_refs", allow_empty=True)
+        if not refs:
+            _fail("NO_EVIDENCE", "an observed fact requires at least one evidence reference")
+        facts.append(ObservedFact(_text(item["text"], "observed_facts.text"), refs))
+    opportunity = Opportunity(
+        opportunity_id=body["opportunity_id"],
+        market=body["market"],
+        pool_ref=body["pool_ref"],
+        candidate_refs=_refs(body["candidate_refs"], "candidate_refs"),
+        as_of=_aware(body["as_of"], "as_of"),
+        period=body["period"],
+        feature_refs=_refs(body["feature_refs"], "feature_refs", allow_empty=True),
+        observed_facts=tuple(facts),
+        regime=body["regime"],
+        quality_flags=_refs(body["quality_flags"], "quality_flags", allow_empty=True),
+    )
+    return validate_opportunity(
+        opportunity, allowed_refs=allowed_refs, decision_time=decision_time
+    )
+
+
+@dataclass(frozen=True)
+class AvailabilityResult:
+    accepted: bool
+    reason_codes: tuple[str, ...]
+
+
+def assess_availability(
+    opportunity: object, *, allowed_refs: object, decision_time: object
+) -> AvailabilityResult:
+    """A03 availability gate: rejects unauthorized references and future visibility."""
+    try:
+        validate_opportunity(opportunity, allowed_refs=allowed_refs, decision_time=decision_time)
+    except HypothesisContractRejected as exc:
+        return AvailabilityResult(False, (exc.code,))
+    return AvailabilityResult(True, ())
+
+
+# -- research decisions (A00) --------------------------------------------------
+
+REJECTION_CODES = (
+    "LOWER_TESTABILITY",
+    "HIGHER_COST",
+    "HIGHER_VOLATILITY",
+    "STALE_EVIDENCE",
+    "REDUNDANT_EVIDENCE",
+    "LOWER_NOVELTY",
+    "OUT_OF_SCOPE",
+    "NO_EVIDENCE",
+)
+DECISION_ACTIONS = (
+    "NEW_TOPIC",
+    "REVISE",
+    "REPLICATE",
+    "CHANGE_METHOD",
+    "WAIT_NEW_DATA",
+    "NO_OP",
+    "PAUSE",
+    "STOP",
+)
+_SELECTING_ACTIONS = frozenset({"NEW_TOPIC", "REVISE", "REPLICATE", "CHANGE_METHOD"})
+
+
+@dataclass(frozen=True)
+class RejectionReason:
+    code: str
+    detail: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.code, str) or self.code not in REJECTION_CODES:
+            _fail("INVALID_REJECTION_CODE", "rejection code is not an allowed structural reason")
+        object.__setattr__(self, "detail", _text(self.detail, "rejected_reasons.detail", maximum=500))
+
+
+def _rejection(value: object) -> RejectionReason:
+    if isinstance(value, RejectionReason):
+        return value
+    if isinstance(value, Mapping):
+        _exact_fields(value, {"code", "detail"}, "rejection reason")
+        return RejectionReason(value["code"], value["detail"])
+    if isinstance(value, (tuple, list)) and len(value) == 2:
+        return RejectionReason(value[0], value[1])
+    _fail("INVALID_REJECTION", "rejected reason must carry code and detail")
+    raise AssertionError("unreachable")
+
+
+@dataclass(frozen=True)
+class ResearchDecision:
+    decision_id: str
+    action: str
+    selected_ref: str | None
+    alternatives: tuple[str, ...]
+    rejected_reasons: Mapping[str, RejectionReason]
+    memory_refs: tuple[str, ...]
+    expected_information: float
+    cost_ceiling: float
+    change_from_parent: str | None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "decision_id", _text(self.decision_id, "decision_id", maximum=256)
+        )
+        if not isinstance(self.action, str) or self.action not in DECISION_ACTIONS:
+            _fail("INVALID_ACTION", "research action is not allowed")
+        alternatives = _refs(self.alternatives, "alternatives", allow_empty=True)
+        object.__setattr__(self, "alternatives", alternatives)
+        selected = self.selected_ref
+        if selected is not None:
+            selected = _ref(selected, "selected_ref")
+            if selected not in alternatives:
+                _fail("UNKNOWN_SELECTION_REF", "selected_ref must be one of the alternatives")
+        if self.action in _SELECTING_ACTIONS and selected is None:
+            _fail("SELECTED_REF_REQUIRED", "a selecting action requires an explicit selected_ref")
+        if selected is None and not alternatives and self.action in _SELECTING_ACTIONS:
+            _fail("EMPTY_CANDIDATES", "a selecting action requires at least one candidate")
+        object.__setattr__(self, "selected_ref", selected)
+        if not isinstance(self.rejected_reasons, Mapping):
+            _fail("INVALID_REJECTION", "rejected_reasons must be a mapping")
+        rejected: dict[str, RejectionReason] = {}
+        for key, value in self.rejected_reasons.items():
+            ref = _ref(key, "rejected_reasons key")
+            rejected[ref] = _rejection(value)
+        if not set(rejected) <= set(alternatives):
+            _fail("REJECTION_UNKNOWN_REF", "rejected_reasons references an unknown candidate")
+        if selected is not None and selected in rejected:
+            _fail("SELECTED_CANNOT_BE_REJECTED", "the selected candidate cannot be rejected")
+        missing = set(alternatives) - {selected} - set(rejected)
+        if missing:
+            _fail(
+                "MISSING_REJECTION_REASON",
+                "every non-selected alternative needs an explicit rejection reason",
+            )
+        object.__setattr__(self, "rejected_reasons", MappingProxyType(rejected))
+        object.__setattr__(
+            self, "memory_refs", _refs(self.memory_refs, "memory_refs", allow_empty=True)
+        )
+        information = _number(self.expected_information, "expected_information")
+        ceiling = _number(self.cost_ceiling, "cost_ceiling")
+        assert information is not None and ceiling is not None
+        object.__setattr__(self, "expected_information", information)
+        object.__setattr__(self, "cost_ceiling", ceiling)
+        if self.change_from_parent is not None:
+            object.__setattr__(
+                self,
+                "change_from_parent",
+                _text(self.change_from_parent, "change_from_parent", maximum=500),
+            )
+
+
+def research_decision_from_raw(
+    raw: object, *, allowed_refs: object | None = None
+) -> ResearchDecision:
+    body = _load_mapping(raw, "research decision")
+    _exact_fields(
+        body,
+        {
+            "decision_id",
+            "action",
+            "selected_ref",
+            "alternatives",
+            "rejected_reasons",
+            "memory_refs",
+            "expected_information",
+            "cost_ceiling",
+            "change_from_parent",
+        },
+        "research decision",
+    )
+    if not isinstance(body["rejected_reasons"], Mapping):
+        _fail("INVALID_REJECTION", "rejected_reasons must be a mapping")
+    rejected = {
+        key: _rejection(value) for key, value in body["rejected_reasons"].items()
+    }
+    decision = ResearchDecision(
+        decision_id=body["decision_id"],
+        action=body["action"],
+        selected_ref=body["selected_ref"],
+        alternatives=_refs(body["alternatives"], "alternatives", allow_empty=True),
+        rejected_reasons=rejected,
+        memory_refs=_refs(body["memory_refs"], "memory_refs", allow_empty=True),
+        expected_information=_number(body["expected_information"], "expected_information"),
+        cost_ceiling=_number(body["cost_ceiling"], "cost_ceiling"),
+        change_from_parent=body["change_from_parent"],
+    )
+    if allowed_refs is not None:
+        allowed = _allowed_refs(allowed_refs)
+        referenced = set(decision.alternatives) | set(decision.rejected_reasons)
+        referenced.update(decision.memory_refs)
+        if decision.selected_ref is not None:
+            referenced.add(decision.selected_ref)
+        if not referenced <= allowed:
+            _fail("REFERENCE_NOT_ALLOWED", "decision references are not in allowed_refs")
+    return decision
+
+
+# -- hypotheses (A02) ----------------------------------------------------------
+
+HYPOTHESIS_DIRECTIONS = ("LONG", "SHORT", "LONG_OR_FLAT")
+_HYPOTHESIS_CORE = (
+    "mechanism",
+    "alternative",
+    "domain",
+    "signal_time",
+    "direction",
+    "holding",
+    "benchmark",
+    "prediction",
+    "falsifier",
+    "permitted_features",
+    "parameter_space",
+    "negative_control",
+)
+_NO_CONTROL = frozenset({"none", "n/a", "na", "null", "无", "无对照", "without control", "no control"})
+_NO_BENCHMARK = frozenset({"none", "n/a", "na", "null", "无"})
+
+
+def _normalised_text(value: str) -> str:
+    return " ".join(value.split()).casefold()
+
+
+@dataclass(frozen=True)
+class Hypothesis:
+    mechanism: str
+    alternative: str
+    domain: str
+    signal_time: str
+    direction: str
+    holding: int
+    benchmark: str
+    prediction: str
+    falsifier: str
+    permitted_features: tuple[str, ...]
+    parameter_space: object
+    negative_control: str
+    title: str | None = None
+
+    def __post_init__(self) -> None:
+        for name in (
+            "mechanism",
+            "alternative",
+            "domain",
+            "signal_time",
+            "prediction",
+            "falsifier",
+            "negative_control",
+        ):
+            object.__setattr__(self, name, _text(getattr(self, name), name))
+        benchmark = _text(self.benchmark, "benchmark", maximum=256)
+        if _normalised_text(benchmark) in _NO_BENCHMARK:
+            _fail("BENCHMARK_REQUIRED", "a real benchmark is required")
+        object.__setattr__(self, "benchmark", benchmark)
+        if _normalised_text(self.negative_control) in _NO_CONTROL:
+            _fail("NEGATIVE_CONTROL_REQUIRED", "a negative control is required")
+        if _normalised_text(self.mechanism) == _normalised_text(self.alternative):
+            _fail("COMPETING_EXPLANATION_REQUIRED", "alternative must differ from mechanism")
+        if not isinstance(self.direction, str) or self.direction not in HYPOTHESIS_DIRECTIONS:
+            _fail("INVALID_DIRECTION", "direction must be LONG, SHORT or LONG_OR_FLAT")
+        if type(self.holding) is not int or self.holding < 1:
+            _fail("INVALID_HOLDING", "holding must be a positive number of trading days")
+        object.__setattr__(
+            self,
+            "permitted_features",
+            _refs(self.permitted_features, "permitted_features"),
+        )
+        _canonical_json(self.parameter_space)
+        if self.title is not None:
+            object.__setattr__(self, "title", _text(self.title, "title", maximum=200))
+
+
+def _core_values(hypothesis: Hypothesis) -> dict[str, Any]:
+    values: dict[str, Any] = {}
+    for name in _HYPOTHESIS_CORE:
+        value = getattr(hypothesis, name)
+        if name == "permitted_features":
+            value = sorted(value)
+        values[name] = value
+    return values
+
+
+def material_change(parent: Hypothesis, child: Hypothesis) -> bool:
+    """True when at least one core field changed; a title-only re-name is not a change."""
+    if not isinstance(parent, Hypothesis) or not isinstance(child, Hypothesis):
+        _fail("INVALID_HYPOTHESIS", "material_change requires two Hypothesis objects")
+    return _canonical_json(_core_values(parent)) != _canonical_json(_core_values(child))
+
+
+def hypothesis_key(hypothesis: Hypothesis) -> str:
+    """Canonical SHA-256 of the hypothesis claim; title and random ids are excluded."""
+    if not isinstance(hypothesis, Hypothesis):
+        _fail("INVALID_HYPOTHESIS", "hypothesis_key requires a Hypothesis")
+    return sha256(_canonical_json(_core_values(hypothesis))).hexdigest()
+
+
+def validate_hypothesis(
+    hypothesis: object,
+    *,
+    parent: object | None = None,
+    allowed_refs: object | None = None,
+) -> Hypothesis:
+    if not isinstance(hypothesis, Hypothesis):
+        _fail("INVALID_HYPOTHESIS", "hypothesis must be a Hypothesis")
+    if parent is not None:
+        if not isinstance(parent, Hypothesis):
+            _fail("INVALID_HYPOTHESIS", "parent must be a Hypothesis")
+        if not material_change(parent, hypothesis):
+            _fail("TITLE_ONLY_DERIVATION", "derived hypothesis changes only its title")
+    if allowed_refs is not None:
+        allowed = _allowed_refs(allowed_refs)
+        if not set(hypothesis.permitted_features) <= allowed:
+            _fail("REFERENCE_NOT_ALLOWED", "permitted_features are not in allowed_refs")
+    return hypothesis
+
+
+def hypothesis_from_raw(
+    raw: object, *, parent: object | None = None, allowed_refs: object | None = None
+) -> Hypothesis:
+    body = _load_mapping(raw, "hypothesis")
+    required = set(_HYPOTHESIS_CORE)
+    allowed = required | {"title"}
+    if not required <= set(body) <= allowed:
+        _fail("UNKNOWN_OR_MISSING_FIELD", "hypothesis must contain the declared fields")
+    hypothesis = Hypothesis(
+        mechanism=body["mechanism"],
+        alternative=body["alternative"],
+        domain=body["domain"],
+        signal_time=body["signal_time"],
+        direction=body["direction"],
+        holding=body["holding"],
+        benchmark=body["benchmark"],
+        prediction=body["prediction"],
+        falsifier=body["falsifier"],
+        permitted_features=_refs(body["permitted_features"], "permitted_features"),
+        parameter_space=body["parameter_space"],
+        negative_control=body["negative_control"],
+        title=body.get("title"),
+    )
+    return validate_hypothesis(hypothesis, parent=parent, allowed_refs=allowed_refs)
+
+
+# -- A07 policy risk -----------------------------------------------------------
+
+
+class RiskStatus(StrEnum):
+    PASS = "PASS"
+    REJECT = "REJECT"
+
+
+@dataclass(frozen=True)
+class RiskReview:
+    status: RiskStatus
+    reason_codes: tuple[str, ...]
+
+
+_LIVE_FLAGS = frozenset({"LIVE", "LIVE_ORDERS", "REAL_ORDERS"})
+_REAL_FLAGS = frozenset({"REAL", "REAL_TRANSPORT", "REAL_EXECUTION"})
+_RESTRICTED_FLAGS = frozenset({"RESTRICTED", "RESTRICTED_BLIND", "BLIND"})
+
+
+def assess_policy_risk(
+    opportunity: object,
+    *,
+    allow_live_orders: object = False,
+    allow_real_transport: object = False,
+    restricted: object = False,
+) -> RiskReview:
+    """Deterministic local policy gate: live orders, real transport and blind windows fail."""
+    for name, value in (
+        ("allow_live_orders", allow_live_orders),
+        ("allow_real_transport", allow_real_transport),
+        ("restricted", restricted),
+    ):
+        if type(value) is not bool:
+            _fail("INVALID_FIELD", f"{name} must be a boolean")
+    if not isinstance(opportunity, Opportunity):
+        return RiskReview(RiskStatus.REJECT, ("INVALID_OPPORTUNITY",))
+    codes: list[str] = []
+    if allow_live_orders:
+        codes.append("LIVE_ORDERS_FORBIDDEN")
+    if allow_real_transport:
+        codes.append("REAL_TRANSPORT_FORBIDDEN")
+    if restricted:
+        codes.append("RESTRICTED_BLIND_WINDOW")
+    flags = {flag.upper() for flag in opportunity.quality_flags}
+    if flags & _LIVE_FLAGS:
+        codes.append("LIVE_ORDERS_FORBIDDEN")
+    if flags & _REAL_FLAGS:
+        codes.append("REAL_TRANSPORT_FORBIDDEN")
+    if flags & _RESTRICTED_FLAGS:
+        codes.append("RESTRICTED_BLIND_WINDOW")
+    unique = tuple(dict.fromkeys(codes))
+    return RiskReview(RiskStatus.REJECT if unique else RiskStatus.PASS, unique)
+
+
+# -- A00 ranking ---------------------------------------------------------------
+
+_MISSING_SAMPLE_FLAGS = frozenset(
+    {"NO_SAMPLE", "MISSING_SAMPLE", "INSUFFICIENT_SAMPLE", "LOW_SAMPLE"}
+)
+
+
+@dataclass(frozen=True)
+class OpportunityScore:
+    opportunity: Opportunity
+    novelty: float
+    testability: float
+    cost: float | None
+    expected_information: float
+    sample_reason: str | None
+    cost_known: bool
+    flags: tuple[str, ...]
+    rationale: str
+
+    @property
+    def opportunity_id(self) -> str:
+        return self.opportunity.opportunity_id
+
+
+@dataclass(frozen=True)
+class RankedOpportunity:
+    score: OpportunityScore
+    rank: int
+    reason: str
+
+
+def score_opportunity(
+    opportunity: object,
+    *,
+    novelty: object,
+    testability: object,
+    cost: object,
+    expected_information: object,
+    sample_reason: object = None,
+) -> OpportunityScore:
+    if not isinstance(opportunity, Opportunity):
+        _fail("INVALID_OPPORTUNITY", "opportunity must be an Opportunity")
+    novelty_value = _number(novelty, "novelty")
+    testability_value = _number(testability, "testability")
+    information_value = _number(expected_information, "expected_information")
+    cost_value = _number(cost, "cost", allow_none=True)
+    reason: str | None = None
+    if sample_reason is not None:
+        reason = _text(sample_reason, "sample_reason", maximum=500)
+    flags = list(opportunity.quality_flags)
+    rationale_parts: list[str] = []
+    if cost_value is None:
+        if reason is None:
+            _fail("UNKNOWN_COST_REASON", "unknown cost requires an explicit sample_reason")
+        flags.append("UNKNOWN_COST")
+        rationale_parts.append(f"成本未知（理由：{reason}）")
+    else:
+        rationale_parts.append(f"成本已知：{cost_value:g}")
+    if {flag.upper() for flag in flags} & _MISSING_SAMPLE_FLAGS:
+        if reason is None:
+            _fail("MISSING_SAMPLE_REASON", "a missing sample requires sample_reason")
+        rationale_parts.append(f"样本说明：{reason}")
+    assert novelty_value is not None
+    assert testability_value is not None
+    assert information_value is not None
+    rationale = (
+        f"资料新颖性={novelty_value:g}；可检验性={testability_value:g}；"
+        + "；".join(rationale_parts)
+        + f"；预期信息价值={information_value:g}"
+    )
+    return OpportunityScore(
+        opportunity=opportunity,
+        novelty=novelty_value,
+        testability=testability_value,
+        cost=cost_value,
+        expected_information=information_value,
+        sample_reason=reason,
+        cost_known=cost_value is not None,
+        flags=tuple(dict.fromkeys(flags)),
+        rationale=rationale,
+    )
+
+
+def rank_opportunities(scores: Sequence[OpportunityScore]) -> tuple[RankedOpportunity, ...]:
+    items = tuple(scores)
+    if any(not isinstance(item, OpportunityScore) for item in items):
+        _fail("INVALID_SCORE", "rank_opportunities requires OpportunityScore items")
+    identifiers = [item.opportunity_id for item in items]
+    if len(set(identifiers)) != len(identifiers):
+        _fail("DUPLICATE_OPPORTUNITY", "rank_opportunities requires unique opportunity ids")
+    ordered = sorted(
+        items,
+        key=lambda item: (
+            -item.novelty,
+            -item.testability,
+            (1, 0.0) if item.cost is None else (0, item.cost),
+            -item.expected_information,
+            item.opportunity_id,
+        ),
+    )
+    ranked: list[RankedOpportunity] = []
+    for index, item in enumerate(ordered, start=1):
+        ranked.append(
+            RankedOpportunity(
+                score=item,
+                rank=index,
+                reason=f"第 {index} 位：{item.rationale}",
+            )
+        )
+    return tuple(ranked)
+
+
+# -- evidence-triggered bounded discussion (A05/A06) ---------------------------
+
+
+@dataclass(frozen=True)
+class EvidenceClaim:
+    topic: str
+    conclusion: str
+    evidence_refs: tuple[str, ...]
+    agent_id: AgentId | None = None
+    round: int = 1
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "topic", _text(self.topic, "claim topic", maximum=200))
+        object.__setattr__(
+            self, "conclusion", _text(self.conclusion, "claim conclusion", maximum=2000)
+        )
+        object.__setattr__(
+            self,
+            "evidence_refs",
+            _refs(self.evidence_refs, "claim evidence_refs", allow_empty=True),
+        )
+        if self.agent_id is not None and not isinstance(self.agent_id, AgentId):
+            try:
+                object.__setattr__(self, "agent_id", AgentId(self.agent_id))
+            except ValueError:
+                _fail("INVALID_AGENT", "claim agent_id must be a roster identity")
+        if type(self.round) is not int or not 1 <= self.round <= 2:
+            _fail("DISCUSSION_ROUND_LIMIT", "claims are limited to discussion rounds 1 and 2")
+
+
+def _claim(value: object) -> EvidenceClaim:
+    if isinstance(value, EvidenceClaim):
+        return value
+    if not isinstance(value, Mapping):
+        _fail("INVALID_CLAIM", "claim must be an EvidenceClaim or mapping")
+    allowed = {"topic", "conclusion", "claim", "evidence_refs", "agent_id", "round"}
+    if not set(value) <= allowed:
+        _fail("UNKNOWN_FIELD", "claim contains an unknown field")
+    if "topic" not in value:
+        _fail("INVALID_CLAIM", "claim requires topic")
+    if ("conclusion" in value) == ("claim" in value):
+        _fail("INVALID_CLAIM", "claim requires exactly one of conclusion or claim")
+    conclusion = value.get("conclusion", value.get("claim"))
+    return EvidenceClaim(
+        topic=value["topic"],
+        conclusion=conclusion,
+        evidence_refs=_refs(value.get("evidence_refs", ()), "claim evidence_refs", allow_empty=True),
+        agent_id=value.get("agent_id"),
+        round=value.get("round", 1),
+    )
+
+
+_POSITIVE = (
+    "上涨",
+    "看多",
+    "看涨",
+    "走强",
+    "成立",
+    "支持",
+    "有效",
+    "bullish",
+    "higher",
+    "increase",
+    "support",
+    "long",
+    "positive",
+    "up",
+    "yes",
+    "true",
+)
+_NEGATIVE = (
+    "下跌",
+    "看空",
+    "看跌",
+    "走弱",
+    "不成立",
+    "不支持",
+    "反对",
+    "无效",
+    "bearish",
+    "lower",
+    "decrease",
+    "oppose",
+    "reject",
+    "short",
+    "negative",
+    "down",
+    "no",
+    "false",
+)
+
+
+def _polarity(text: str) -> int:
+    lowered = _normalised_text(text)
+    if any(token in lowered for token in _NEGATIVE):
+        return -1
+    if any(token in lowered for token in _POSITIVE):
+        return 1
+    return 0
+
+
+def _opposite(left: str, right: str) -> bool:
+    if _normalised_text(left) == _normalised_text(right):
+        return False
+    left_polarity = _polarity(left)
+    right_polarity = _polarity(right)
+    return left_polarity * right_polarity == -1
+
+
+def evidence_disagreement(claims: Sequence[EvidenceClaim]) -> bool:
+    """True only when same-topic claims cite different evidence or opposite conclusions."""
+    normalised = tuple(_claim(item) for item in claims)
+    for index, left in enumerate(normalised):
+        topic = _normalised_text(left.topic)
+        for right in normalised[index + 1 :]:
+            if _normalised_text(right.topic) != topic:
+                continue
+            if set(left.evidence_refs) != set(right.evidence_refs):
+                return True
+            if _opposite(left.conclusion, right.conclusion):
+                return True
+    return False
+
+
+@dataclass(frozen=True)
+class BoundedDiscussionResult:
+    opened: bool
+    session_id: str | None
+    rounds: int
+    status: str | None
+    reason: str | None
+
+
+def bounded_discussion(
+    database: Path,
+    topic: str,
+    goal: str,
+    end_condition: str,
+    claims: Sequence[EvidenceClaim],
+    participants: object,
+    *,
+    now: datetime | None = None,
+) -> BoundedDiscussionResult:
+    """Open a SyntheticDiscussion only on evidence disagreement, capped at two rounds."""
+    normalised = tuple(_claim(item) for item in claims)
+    if not evidence_disagreement(normalised):
+        return BoundedDiscussionResult(False, None, 0, None, "NO_EVIDENCE_DISAGREEMENT")
+    if not isinstance(participants, (frozenset, set, tuple, list)) or not participants:
+        _fail("INVALID_PARTICIPANTS", "a non-empty participant collection is required")
+    roster: set[AgentId] = set()
+    for item in participants:
+        if isinstance(item, AgentId):
+            roster.add(item)
+        else:
+            try:
+                roster.add(AgentId(item))
+            except (ValueError, TypeError):
+                _fail("INVALID_PARTICIPANTS", "participants must be roster identities")
+    frozen = frozenset(roster)
+    rounds = {claim.round for claim in normalised}
+    if 2 in rounds and 1 not in rounds:
+        _fail("MISSING_FIRST_ROUND", "round 2 claims require round 1 claims")
+    ordered_roster = sorted(frozen)
+    used_agents: dict[int, int] = {}
+    for claim in normalised:
+        if claim.agent_id is not None and claim.agent_id not in frozen:
+            _fail("INVALID_PARTICIPANTS", "a claim agent must be a declared participant")
+        per_round = used_agents.get(claim.round, 0)
+        if per_round >= 8:
+            _fail("DISCUSSION_ROUND_LIMIT", "at most 8 statements per discussion round")
+        used_agents[claim.round] = per_round + 1
+    moment = now or datetime.now(UTC)
+    store = SyntheticDiscussion(Path(database))
+    try:
+        session = store.open_session(
+            topic,
+            goal,
+            end_condition,
+            frozen,
+            max_rounds=2,
+            now=moment,
+        )
+        session_id = session["session_id"]
+        rounds_used = 0
+        for round_no in (1, 2):
+            bucket = [claim for claim in normalised if claim.round == round_no]
+            if not bucket:
+                break
+            for index, claim in enumerate(bucket):
+                agent = (
+                    claim.agent_id
+                    if claim.agent_id is not None
+                    else ordered_roster[index % len(ordered_roster)]
+                )
+                store.statement(
+                    session_id,
+                    agent,
+                    claim.conclusion,
+                    claim.evidence_refs,
+                    now=moment,
+                )
+            closed = store.close_round(session_id, now=moment)
+            rounds_used += 1
+            if str(closed["status"]) != "OPEN":
+                break
+        store.conclude(
+            session_id,
+            coordinator=AgentId.A00,
+            conclusion="证据分歧已在最多两轮内记录，保留分歧并交由研究决定评审；不构成科学验收。",
+            now=moment,
+        )
+        final = store.load(session_id)
+        return BoundedDiscussionResult(
+            True,
+            session_id,
+            rounds_used,
+            str(final["status"]),
+            final["block_reason"] or "BOUNDED_ROUNDS",
+        )
+    finally:
+        store.engine.dispose()
+
+
+# -- persistent research lineage ----------------------------------------------
+
+
+class LineageStage(StrEnum):
+    TOPIC_SELECTION = "TOPIC_SELECTION"
+    HYPOTHESIS = "HYPOTHESIS"
+    PROTOCOL = "PROTOCOL"
+    STRATEGY_PARAMS = "STRATEGY_PARAMS"
+    RESULT = "RESULT"
+    STRATEGY_PARAMETERS = "STRATEGY_PARAMS"
+    ACTUAL_RESULT = "RESULT"
+
+
+@dataclass(frozen=True)
+class LineageRecord:
+    hypothesis_id: str
+    decision_id: str
+    opportunity_id: str
+    stage: str
+    payload_digest: str
+    payload: object
+    created_at: datetime
+
+
+def _lineage_stage(value: object) -> LineageStage:
+    if isinstance(value, LineageStage):
+        return value
+    if isinstance(value, str):
+        try:
+            return LineageStage(value)
+        except ValueError:
+            try:
+                return LineageStage(value.upper())
+            except ValueError:
+                pass
+    raise LineageRejected("unknown lineage stage", code="INVALID_STAGE")
+
+
+def _payload_digest(digest: object, payload: object) -> tuple[str, str]:
+    if not isinstance(digest, str):
+        raise LineageRejected("payload_digest must be a string", code="INVALID_DIGEST")
+    value = digest.strip().lower()
+    if value.startswith("sha256:"):
+        value = value[len("sha256:") :]
+    if len(value) != 64 or any(ch not in "0123456789abcdef" for ch in value):
+        raise LineageRejected("payload_digest must be a SHA-256 hex digest", code="INVALID_DIGEST")
+    canonical = _canonical_json(payload)
+    computed = sha256(canonical).hexdigest()
+    if computed != value:
+        raise LineageRejected("payload_digest does not match payload", code="DIGEST_MISMATCH")
+    return computed, canonical.decode("ascii")
+
+
+def record_lineage(
+    database: Path | str,
+    *,
+    hypothesis_id: object,
+    decision_id: object,
+    opportunity_id: object,
+    stage: object,
+    payload_digest: object,
+    payload: object,
+) -> LineageRecord:
+    """Append one immutable stage record; a repeated stage for the same hypothesis conflicts."""
+    hypothesis = _text(hypothesis_id, "hypothesis_id", maximum=256)
+    decision = _text(decision_id, "decision_id", maximum=256)
+    opportunity = _text(opportunity_id, "opportunity_id", maximum=256)
+    stage_value = _lineage_stage(stage)
+    digest, body = _payload_digest(payload_digest, payload)
+    stamp = datetime.now(UTC)
+    created_at = stamp.isoformat(timespec="microseconds")
+    path = Path(database)
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS m04_hypothesis_lineage ("
+            "row_id INTEGER PRIMARY KEY AUTOINCREMENT, hypothesis_id TEXT NOT NULL,"
+            " decision_id TEXT NOT NULL, opportunity_id TEXT NOT NULL, stage TEXT NOT NULL,"
+            " payload_digest TEXT NOT NULL, payload TEXT NOT NULL, created_at TEXT NOT NULL,"
+            " UNIQUE(hypothesis_id, stage))"
+        )
+        try:
+            conn.execute(
+                "INSERT INTO m04_hypothesis_lineage(hypothesis_id,decision_id,opportunity_id,"
+                "stage,payload_digest,payload,created_at) VALUES(?,?,?,?,?,?,?)",
+                (
+                    hypothesis,
+                    decision,
+                    opportunity,
+                    stage_value.value,
+                    digest,
+                    body,
+                    created_at,
+                ),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise LineageConflict(
+                "stage is already recorded for this hypothesis", code="DUPLICATE_STAGE"
+            ) from exc
+    return LineageRecord(
+        hypothesis_id=hypothesis,
+        decision_id=decision,
+        opportunity_id=opportunity,
+        stage=stage_value.value,
+        payload_digest=digest,
+        payload=payload,
+        created_at=stamp,
+    )
+
+
+def load_lineage(
+    database: Path | str, hypothesis_id: object
+) -> tuple[LineageRecord, ...]:
+    """Read all stages for one hypothesis, rejecting tampered payloads or digests."""
+    hypothesis = _text(hypothesis_id, "hypothesis_id", maximum=256)
+    path = Path(database)
+    if not path.exists():
+        return ()
+    with sqlite3.connect(path) as conn:
+        exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='m04_hypothesis_lineage'"
+        ).fetchone()
+        if exists is None:
+            return ()
+        rows = conn.execute(
+            "SELECT hypothesis_id,decision_id,opportunity_id,stage,payload_digest,payload,"
+            "created_at FROM m04_hypothesis_lineage WHERE hypothesis_id=? ORDER BY row_id",
+            (hypothesis,),
+        ).fetchall()
+    records: list[LineageRecord] = []
+    for row in rows:
+        stored_hypothesis, decision, opportunity, stage, digest, body, created_at = row
+        try:
+            parsed = json.loads(body, parse_constant=_reject_constant)
+        except (ValueError, TypeError, HypothesisContractRejected):
+            raise LineageTampered("stored payload is not valid JSON", code="TAMPERED") from None
+        expected = _canonical_json(parsed)
+        if _canonical_json(parsed).decode("ascii") != body:
+            raise LineageTampered("stored payload is not canonical", code="TAMPERED")
+        computed = sha256(expected).hexdigest()
+        if computed != digest:
+            raise LineageTampered("stored payload digest mismatch", code="TAMPERED")
+        if not isinstance(stage, str) or stage not in {item.value for item in LineageStage}:
+            raise LineageTampered("stored stage is invalid", code="TAMPERED")
+        try:
+            moment = datetime.fromisoformat(created_at)
+        except (TypeError, ValueError):
+            raise LineageTampered("stored timestamp is invalid", code="TAMPERED") from None
+        if moment.tzinfo is None or moment.utcoffset() is None:
+            raise LineageTampered("stored timestamp is not timezone-aware", code="TAMPERED")
+        records.append(
+            LineageRecord(
+                hypothesis_id=stored_hypothesis,
+                decision_id=decision,
+                opportunity_id=opportunity,
+                stage=stage,
+                payload_digest=digest,
+                payload=parsed,
+                created_at=moment,
+            )
+        )
+    return tuple(records)
+
+
+__all__ = [
+    "AvailabilityResult",
+    "BoundedDiscussionResult",
+    "DECISION_ACTIONS",
+    "EvidenceClaim",
+    "HYPOTHESIS_DIRECTIONS",
+    "Hypothesis",
+    "HypothesisContractRejected",
+    "LineageConflict",
+    "LineageRecord",
+    "LineageRejected",
+    "LineageStage",
+    "LineageTampered",
+    "ObservedFact",
+    "Opportunity",
+    "OpportunityScore",
+    "REJECTION_CODES",
+    "RankedOpportunity",
+    "RejectionReason",
+    "ResearchDecision",
+    "RiskReview",
+    "RiskStatus",
+    "assess_availability",
+    "assess_policy_risk",
+    "bounded_discussion",
+    "evidence_disagreement",
+    "hypothesis_from_raw",
+    "hypothesis_key",
+    "load_lineage",
+    "material_change",
+    "opportunity_from_raw",
+    "rank_opportunities",
+    "record_lineage",
+    "research_decision_from_raw",
+    "score_opportunity",
+    "validate_hypothesis",
+    "validate_opportunity",
+]

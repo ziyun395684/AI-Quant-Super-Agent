@@ -1,0 +1,810 @@
+"""T13 opportunity, research-decision and hypothesis contracts (§6.1)."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import sqlite3
+import uuid
+from datetime import UTC, datetime, timedelta
+from hashlib import sha256
+from pathlib import Path
+
+import pytest
+
+from poc.research.hypothesis_contract import (
+    EvidenceClaim,
+    Hypothesis,
+    HypothesisContractRejected,
+    LineageConflict,
+    LineageStage,
+    LineageTampered,
+    ResearchDecision,
+    RiskStatus,
+    assess_availability,
+    assess_policy_risk,
+    bounded_discussion,
+    evidence_disagreement,
+    hypothesis_from_raw,
+    hypothesis_key,
+    load_lineage,
+    material_change,
+    opportunity_from_raw,
+    rank_opportunities,
+    record_lineage,
+    research_decision_from_raw,
+    score_opportunity,
+)
+from poc.scheduler.agent_roster import AgentId
+
+DECISION_TIME = datetime(2026, 12, 20, 8, 0, tzinfo=UTC)
+AS_OF = datetime(2026, 12, 19, 15, 0, tzinfo=UTC)
+ALLOWED_REFS = (
+    "pool:stock-1",
+    "asset:AAA",
+    "asset:BBB",
+    "feat:ret5",
+    "feat:vol",
+    "evidence:snapshot-1",
+    "cand:A",
+    "cand:B",
+    "cand:C",
+    "memory:prior-1",
+)
+PARTICIPANTS = frozenset({AgentId.A00, AgentId.A01, AgentId.A02})
+
+
+@pytest.fixture()
+def work_tmp():
+    """Local scratch inside the ignored T13 evidence tree (shared-host pytest temp may be locked)."""
+    base = Path(__file__).resolve().parents[2] / "artifacts/v33/W02/T13/_pytest_tmp"
+    directory = base / uuid.uuid4().hex
+    directory.mkdir(parents=True)
+    try:
+        yield directory
+    finally:
+        shutil.rmtree(directory, ignore_errors=True)
+
+
+def _rejects(code: str, call) -> None:
+    with pytest.raises(HypothesisContractRejected) as excinfo:
+        call()
+    assert excinfo.value.code == code
+
+
+def _opportunity_raw(**overrides):
+    raw = {
+        "opportunity_id": "OPP-1",
+        "market": "STOCK",
+        "pool_ref": "pool:stock-1",
+        "candidate_refs": ["asset:AAA", "asset:BBB"],
+        "as_of": AS_OF.isoformat(),
+        "period": "1d",
+        "feature_refs": ["feat:ret5"],
+        "observed_facts": [
+            {
+                "text": "AAA 收盘创近 20 日新高且成交量显著放大",
+                "evidence_refs": ["evidence:snapshot-1"],
+            }
+        ],
+        "regime": "TREND_UP",
+        "quality_flags": [],
+    }
+    raw.update(overrides)
+    return raw
+
+
+def _decision_raw(**overrides):
+    raw = {
+        "decision_id": "DEC-1",
+        "action": "NEW_TOPIC",
+        "selected_ref": "cand:B",
+        "alternatives": ["cand:A", "cand:B"],
+        "rejected_reasons": {
+            "cand:A": {"code": "HIGHER_COST", "detail": "换手与费用明显更高"}
+        },
+        "memory_refs": ["memory:prior-1"],
+        "expected_information": 0.6,
+        "cost_ceiling": 2.0,
+        "change_from_parent": None,
+    }
+    raw.update(overrides)
+    return raw
+
+
+def _hypothesis_raw(**overrides):
+    raw = {
+        "mechanism": "放量突破前高后趋势延续",
+        "alternative": "同阶段市场整体上涨解释了该涨幅",
+        "domain": "STOCK",
+        "signal_time": "close",
+        "direction": "LONG",
+        "holding": 5,
+        "benchmark": "同池等权买入持有",
+        "prediction": "未来 5 个交易日相对基准获得正超额收益",
+        "falsifier": "若未来 5 个交易日扣费后相对基准超额收益不大于 0，则假设不成立",
+        "permitted_features": ["feat:ret5", "feat:vol"],
+        "parameter_space": {"lookback": [5, 20]},
+        "negative_control": "随机选取同池同持有期标的并按相同规则交易",
+    }
+    raw.update(overrides)
+    return raw
+
+
+def _opportunity():
+    return opportunity_from_raw(_opportunity_raw(), allowed_refs=ALLOWED_REFS, decision_time=DECISION_TIME)
+
+
+def _score(opportunity, *, novelty, testability, cost, expected_information, sample_reason=None):
+    return score_opportunity(
+        opportunity,
+        novelty=novelty,
+        testability=testability,
+        cost=cost,
+        expected_information=expected_information,
+        sample_reason=sample_reason,
+    )
+
+
+# -- competing hypotheses ------------------------------------------------------
+
+
+def test_v33_t13_same_opportunity_supports_competing_forward_and_reversal_hypotheses():
+    opportunity = _opportunity()
+    forward = hypothesis_from_raw(
+        _hypothesis_raw(title="放量突破延续"),
+        allowed_refs=ALLOWED_REFS,
+    )
+    reversal = hypothesis_from_raw(
+        _hypothesis_raw(
+            title="高潮放量反转",
+            mechanism="放量创新高后短线过度延伸，买盘衰竭",
+            alternative="盈利上修与行业景气驱动趋势继续",
+            direction="SHORT",
+            prediction="未来 5 个交易日相对基准获得负超额收益",
+            falsifier="若未来 5 个交易日扣费后相对基准超额收益大于等于 0，则反转假设不成立",
+            negative_control="随机选取同池同持有期标的并按相同做空规则交易",
+        ),
+        allowed_refs=ALLOWED_REFS,
+    )
+    assert opportunity.market == "STOCK" and opportunity.period == "1d"
+    assert (forward.direction, reversal.direction) == ("LONG", "SHORT")
+    assert forward.falsifier != reversal.falsifier
+    assert "不大于 0" in forward.falsifier and "大于等于 0" in reversal.falsifier
+    assert forward.mechanism != reversal.mechanism
+    assert hypothesis_key(forward) != hypothesis_key(reversal)
+    assert material_change(forward, reversal)
+    # Both claims remain refutable by observed future excess return.
+    assert forward.prediction and forward.falsifier and reversal.prediction and reversal.falsifier
+
+
+# -- A00 research decision -----------------------------------------------------
+
+
+def test_v33_t13_decision_may_select_non_first_candidate_with_rejection_reason():
+    decision = research_decision_from_raw(
+        _decision_raw(selected_ref="cand:B"), allowed_refs=ALLOWED_REFS
+    )
+    assert decision.selected_ref == "cand:B"
+    assert decision.alternatives == ("cand:A", "cand:B")
+    assert decision.rejected_reasons["cand:A"].code == "HIGHER_COST"
+    assert "cand:B" not in decision.rejected_reasons
+    assert decision.change_from_parent is None
+
+
+def test_v33_t13_decision_rejects_auto_first_winner_missing_reason_and_missing_selection():
+    _rejects(
+        "MISSING_REJECTION_REASON",
+        lambda: research_decision_from_raw(
+            _decision_raw(selected_ref="cand:A", rejected_reasons={})
+        ),
+    )
+    _rejects(
+        "MISSING_REJECTION_REASON",
+        lambda: research_decision_from_raw(
+            _decision_raw(
+                alternatives=["cand:A", "cand:B", "cand:C"],
+                selected_ref="cand:A",
+                rejected_reasons={
+                    "cand:B": {"code": "LOWER_NOVELTY", "detail": "与已有题目重复"}
+                },
+            )
+        ),
+    )
+    _rejects(
+        "SELECTED_REF_REQUIRED",
+        lambda: research_decision_from_raw(_decision_raw(selected_ref=None)),
+    )
+
+
+def test_v33_t13_decision_requires_explicit_selected_ref_and_allows_none_for_no_op():
+    # A NO_OP decision may have no selected candidate but still rejects each alternative.
+    decision = research_decision_from_raw(
+        _decision_raw(
+            action="WAIT_NEW_DATA",
+            selected_ref=None,
+            alternatives=["cand:C"],
+            rejected_reasons={
+                "cand:C": {"code": "STALE_EVIDENCE", "detail": "证据已过期，等待新数据"}
+            },
+        )
+    )
+    assert decision.selected_ref is None
+    _rejects(
+        "MISSING_REJECTION_REASON",
+        lambda: research_decision_from_raw(
+            _decision_raw(action="NO_OP", selected_ref=None, alternatives=["cand:C"], rejected_reasons={})
+        ),
+    )
+
+
+def test_v33_t13_decision_rejects_high_return_as_only_reason():
+    _rejects(
+        "INVALID_REJECTION_CODE",
+        lambda: research_decision_from_raw(
+            _decision_raw(
+                rejected_reasons={
+                    "cand:A": {"code": "HIGHER_RETURN", "detail": "首位预期收益更高"}
+                }
+            )
+        ),
+    )
+    for code in (
+        "LOWER_TESTABILITY",
+        "HIGHER_COST",
+        "HIGHER_VOLATILITY",
+        "STALE_EVIDENCE",
+        "REDUNDANT_EVIDENCE",
+        "LOWER_NOVELTY",
+        "OUT_OF_SCOPE",
+        "NO_EVIDENCE",
+    ):
+        decision = research_decision_from_raw(
+            _decision_raw(
+                rejected_reasons={"cand:A": {"code": code, "detail": "结构性理由"}}
+            )
+        )
+        assert decision.rejected_reasons["cand:A"].code == code
+
+
+def test_v33_t13_decision_rejects_fake_references_and_illegal_cost():
+    _rejects(
+        "REJECTION_UNKNOWN_REF",
+        lambda: research_decision_from_raw(
+            _decision_raw(
+                rejected_reasons={
+                    "cand:A": {"code": "HIGHER_COST", "detail": "成本更高"},
+                    "cand:X": {"code": "NO_EVIDENCE", "detail": "不存在"},
+                }
+            )
+        ),
+    )
+    _rejects(
+        "UNKNOWN_SELECTION_REF",
+        lambda: research_decision_from_raw(_decision_raw(selected_ref="cand:X")),
+    )
+    _rejects(
+        "REFERENCE_NOT_ALLOWED",
+        lambda: research_decision_from_raw(
+            _decision_raw(memory_refs=["memory:not-authorized"]), allowed_refs=ALLOWED_REFS
+        ),
+    )
+    _rejects(
+        "REFERENCE_NOT_ALLOWED",
+        lambda: research_decision_from_raw(
+            _decision_raw(), allowed_refs={"cand:A", "pool:stock-1"}
+        ),
+    )
+    _rejects(
+        "INVALID_NUMBER",
+        lambda: research_decision_from_raw(_decision_raw(cost_ceiling=-1)),
+    )
+    _rejects(
+        "INVALID_ACTION",
+        lambda: research_decision_from_raw(_decision_raw(action="RUN_NOW")),
+    )
+    assert ResearchDecision(
+        decision_id="DEC-1",
+        action="STOP",
+        selected_ref=None,
+        alternatives=(),
+        rejected_reasons={},
+        memory_refs=(),
+        expected_information=0.0,
+        cost_ceiling=0.0,
+        change_from_parent=None,
+    ).selected_ref is None
+
+
+# -- opportunities and A03 -----------------------------------------------------
+
+
+def test_v33_t13_opportunity_rejects_invalid_references_future_and_shape():
+    _rejects(
+        "REFERENCE_NOT_ALLOWED",
+        lambda: opportunity_from_raw(
+            _opportunity_raw(),
+            allowed_refs=tuple(ref for ref in ALLOWED_REFS if ref != "evidence:snapshot-1"),
+            decision_time=DECISION_TIME,
+        ),
+    )
+    _rejects(
+        "FUTURE_VISIBLE",
+        lambda: opportunity_from_raw(
+            _opportunity_raw(as_of=(DECISION_TIME + timedelta(seconds=1)).isoformat()),
+            allowed_refs=ALLOWED_REFS,
+            decision_time=DECISION_TIME,
+        ),
+    )
+    _rejects(
+        "NO_EVIDENCE",
+        lambda: opportunity_from_raw(
+            _opportunity_raw(
+                observed_facts=[{"text": "无证据事实", "evidence_refs": []}]
+            ),
+            allowed_refs=ALLOWED_REFS,
+            decision_time=DECISION_TIME,
+        ),
+    )
+    _rejects(
+        "NO_EVIDENCE",
+        lambda: opportunity_from_raw(
+            _opportunity_raw(observed_facts=[]),
+            allowed_refs=ALLOWED_REFS,
+            decision_time=DECISION_TIME,
+        ),
+    )
+    _rejects(
+        "EMPTY_REFS",
+        lambda: opportunity_from_raw(
+            _opportunity_raw(candidate_refs=[]),
+            allowed_refs=ALLOWED_REFS,
+            decision_time=DECISION_TIME,
+        ),
+    )
+    _rejects(
+        "INVALID_MARKET",
+        lambda: opportunity_from_raw(
+            _opportunity_raw(market="CRYPTO"),
+            allowed_refs=ALLOWED_REFS,
+            decision_time=DECISION_TIME,
+        ),
+    )
+    _rejects(
+        "INVALID_PERIOD",
+        lambda: opportunity_from_raw(
+            _opportunity_raw(period="1h"),
+            allowed_refs=ALLOWED_REFS,
+            decision_time=DECISION_TIME,
+        ),
+    )
+    _rejects(
+        "UNKNOWN_OR_MISSING_FIELD",
+        lambda: opportunity_from_raw(
+            {**_opportunity_raw(), "extra": "denied"},
+            allowed_refs=ALLOWED_REFS,
+            decision_time=DECISION_TIME,
+        ),
+    )
+    raw_text = json.dumps(_opportunity_raw()).replace(
+        '"market": "STOCK"', '"market": "STOCK", "market": "STOCK"'
+    )
+    _rejects(
+        "DUPLICATE_KEY",
+        lambda: opportunity_from_raw(
+            raw_text, allowed_refs=ALLOWED_REFS, decision_time=DECISION_TIME
+        ),
+    )
+    _rejects(
+        "INVALID_TIME",
+        lambda: opportunity_from_raw(
+            _opportunity_raw(as_of="2026-12-19T15:00:00"),
+            allowed_refs=ALLOWED_REFS,
+            decision_time=DECISION_TIME,
+        ),
+    )
+
+
+def test_v33_t13_a03_availability_rejects_unauthorized_and_future_visibility():
+    opportunity = _opportunity()
+    accepted = assess_availability(
+        opportunity, allowed_refs=ALLOWED_REFS, decision_time=DECISION_TIME
+    )
+    assert accepted.accepted and accepted.reason_codes == ()
+
+    unauthorized = assess_availability(
+        opportunity,
+        allowed_refs=tuple(ref for ref in ALLOWED_REFS if ref != "pool:stock-1"),
+        decision_time=DECISION_TIME,
+    )
+    assert not unauthorized.accepted and unauthorized.reason_codes == ("REFERENCE_NOT_ALLOWED",)
+
+    future = assess_availability(
+        opportunity,
+        allowed_refs=ALLOWED_REFS,
+        decision_time=AS_OF - timedelta(seconds=1),
+    )
+    assert not future.accepted and future.reason_codes == ("FUTURE_VISIBLE",)
+
+
+# -- A07 policy risk -----------------------------------------------------------
+
+
+def test_v33_t13_a07_policy_risk_rejects_live_real_transport_and_restricted_blind():
+    opportunity = _opportunity()
+    review = assess_policy_risk(opportunity)
+    assert review.status is RiskStatus.PASS and review.reason_codes == ()
+
+    live = assess_policy_risk(opportunity, allow_live_orders=True)
+    assert live.status is RiskStatus.REJECT and "LIVE_ORDERS_FORBIDDEN" in live.reason_codes
+
+    real = assess_policy_risk(opportunity, allow_real_transport=True)
+    assert real.status is RiskStatus.REJECT and "REAL_TRANSPORT_FORBIDDEN" in real.reason_codes
+
+    restricted = assess_policy_risk(opportunity, restricted=True)
+    assert restricted.status is RiskStatus.REJECT
+    assert restricted.reason_codes == ("RESTRICTED_BLIND_WINDOW",)
+
+    flagged = opportunity_from_raw(
+        _opportunity_raw(quality_flags=["REAL_TRANSPORT", "RESTRICTED_BLIND"]),
+        allowed_refs=ALLOWED_REFS,
+        decision_time=DECISION_TIME,
+    )
+    rejected = assess_policy_risk(flagged)
+    assert rejected.status is RiskStatus.REJECT
+    assert set(rejected.reason_codes) == {"REAL_TRANSPORT_FORBIDDEN", "RESTRICTED_BLIND_WINDOW"}
+
+
+# -- hypotheses ----------------------------------------------------------------
+
+
+def test_v33_t13_hypothesis_rejects_missing_falsifier_benchmark_control_and_bad_shape():
+    _rejects("INVALID_FIELD", lambda: hypothesis_from_raw(_hypothesis_raw(falsifier="")))
+    missing = _hypothesis_raw()
+    del missing["falsifier"]
+    _rejects("UNKNOWN_OR_MISSING_FIELD", lambda: hypothesis_from_raw(missing))
+    _rejects("BENCHMARK_REQUIRED", lambda: hypothesis_from_raw(_hypothesis_raw(benchmark="NONE")))
+    _rejects(
+        "NEGATIVE_CONTROL_REQUIRED",
+        lambda: hypothesis_from_raw(_hypothesis_raw(negative_control="none")),
+    )
+    _rejects(
+        "NEGATIVE_CONTROL_REQUIRED",
+        lambda: hypothesis_from_raw(_hypothesis_raw(negative_control="无对照")),
+    )
+    _rejects(
+        "COMPETING_EXPLANATION_REQUIRED",
+        lambda: hypothesis_from_raw(
+            _hypothesis_raw(alternative="放量突破前高后趋势延续")
+        ),
+    )
+    _rejects(
+        "INVALID_DIRECTION",
+        lambda: hypothesis_from_raw(_hypothesis_raw(direction="FLAT")),
+    )
+    _rejects("INVALID_HOLDING", lambda: hypothesis_from_raw(_hypothesis_raw(holding=0)))
+    _rejects("INVALID_HOLDING", lambda: hypothesis_from_raw(_hypothesis_raw(holding=True)))
+    _rejects(
+        "EMPTY_REFS",
+        lambda: hypothesis_from_raw(_hypothesis_raw(permitted_features=[])),
+    )
+    _rejects(
+        "UNKNOWN_OR_MISSING_FIELD",
+        lambda: hypothesis_from_raw({**_hypothesis_raw(), "unknown": 1}),
+    )
+    _rejects(
+        "INVALID_PAYLOAD",
+        lambda: hypothesis_from_raw(
+            _hypothesis_raw(parameter_space={"lookback": [float("nan")]})
+        ),
+    )
+    _rejects(
+        "REFERENCE_NOT_ALLOWED",
+        lambda: hypothesis_from_raw(
+            _hypothesis_raw(), allowed_refs=("feat:ret5",)
+        ),
+    )
+
+
+def test_v33_t13_title_only_derivation_is_rejected_and_title_is_not_in_key():
+    parent_raw = _hypothesis_raw(title="放量突破延续")
+    parent = hypothesis_from_raw(parent_raw)
+    child_raw = _hypothesis_raw(title="量能确认的放量突破延续")
+    child_without_parent = hypothesis_from_raw(child_raw)
+    assert hypothesis_key(parent) == hypothesis_key(child_without_parent)
+    assert not material_change(parent, child_without_parent)
+    _rejects(
+        "TITLE_ONLY_DERIVATION",
+        lambda: hypothesis_from_raw(child_raw, parent=parent),
+    )
+    changed_raw = _hypothesis_raw(
+        title="量能确认的放量突破延续",
+        falsifier="若未来 10 个交易日扣费后相对基准超额收益不大于 0，则假设不成立",
+    )
+    changed = hypothesis_from_raw(changed_raw, parent=parent)
+    assert material_change(parent, changed)
+    assert hypothesis_key(changed) != hypothesis_key(parent)
+    assert isinstance(parent, Hypothesis)
+
+
+# -- A00 scoring and ranking ---------------------------------------------------
+
+
+def test_v33_t13_unknown_cost_and_missing_sample_require_explicit_reasons():
+    opportunity = _opportunity()
+    _rejects(
+        "UNKNOWN_COST_REASON",
+        lambda: _score(
+            opportunity,
+            novelty=0.5,
+            testability=0.8,
+            cost=None,
+            expected_information=0.6,
+        ),
+    )
+    unknown_cost = _score(
+        opportunity,
+        novelty=0.5,
+        testability=0.8,
+        cost=None,
+        expected_information=0.6,
+        sample_reason="成本来源尚未确认",
+    )
+    assert not unknown_cost.cost_known
+    assert "UNKNOWN_COST" in unknown_cost.flags
+    assert "成本来源尚未确认" in unknown_cost.rationale
+    assert "成本未知" in unknown_cost.rationale
+
+    known_cost = _score(
+        opportunity,
+        novelty=0.5,
+        testability=0.8,
+        cost=1.5,
+        expected_information=0.6,
+    )
+    assert known_cost.cost_known and known_cost.sample_reason is None
+
+    missing_sample = opportunity_from_raw(
+        _opportunity_raw(quality_flags=["MISSING_SAMPLE"]),
+        allowed_refs=ALLOWED_REFS,
+        decision_time=DECISION_TIME,
+    )
+    _rejects(
+        "MISSING_SAMPLE_REASON",
+        lambda: _score(
+            missing_sample,
+            novelty=0.5,
+            testability=0.8,
+            cost=1.5,
+            expected_information=0.6,
+        ),
+    )
+    with_reason = _score(
+        missing_sample,
+        novelty=0.5,
+        testability=0.8,
+        cost=1.5,
+        expected_information=0.6,
+        sample_reason="有效样本仅 12 个交易日",
+    )
+    assert with_reason.sample_reason == "有效样本仅 12 个交易日"
+    assert "样本说明" in with_reason.rationale
+
+
+def test_v33_t13_ranking_uses_novelty_testability_cost_and_expected_information():
+    opportunity = _opportunity()
+
+    def build(identifier: str, **kwargs):
+        raw = _opportunity_raw(opportunity_id=identifier)
+        item = opportunity_from_raw(raw, allowed_refs=ALLOWED_REFS, decision_time=DECISION_TIME)
+        return _score(item, **kwargs)
+
+    d = build("OPP-D", novelty=0.9, testability=0.1, cost=99, expected_information=0.1)
+    e = build("OPP-E", novelty=0.8, testability=0.95, cost=99, expected_information=0.1)
+    c = build("OPP-C", novelty=0.8, testability=0.9, cost=3, expected_information=0.9)
+    b = build("OPP-B", novelty=0.8, testability=0.9, cost=3, expected_information=0.5)
+    a = build("OPP-A", novelty=0.8, testability=0.9, cost=5, expected_information=0.5)
+    f = build(
+        "OPP-F",
+        novelty=0.8,
+        testability=0.9,
+        cost=None,
+        expected_information=0.5,
+        sample_reason="成本未知",
+    )
+    ranked = rank_opportunities([a, b, c, d, e, f])
+    assert [item.score.opportunity_id for item in ranked] == [
+        "OPP-D",
+        "OPP-E",
+        "OPP-C",
+        "OPP-B",
+        "OPP-A",
+        "OPP-F",
+    ]
+    assert [item.rank for item in ranked] == [1, 2, 3, 4, 5, 6]
+    assert all(item.reason.startswith(f"第 {item.rank} 位") for item in ranked)
+    assert "成本未知" in ranked[-1].reason
+    assert rank_opportunities(()) == ()
+
+
+# -- bounded evidence-triggered discussion -------------------------------------
+
+
+def test_v33_t13_discussion_does_not_open_without_evidence_disagreement(work_tmp):
+    claims = [
+        EvidenceClaim("AAA 突破", "后续上涨", ("evidence:snapshot-1",), AgentId.A01),
+        EvidenceClaim("AAA 突破", "后续上涨", ("evidence:snapshot-1",), AgentId.A02),
+    ]
+    assert not evidence_disagreement(claims)
+    database = work_tmp / "discussion.sqlite3"
+    result = bounded_discussion(
+        database,
+        "AAA 突破是否延续",
+        "决定是否进入假设阶段",
+        "记录结论或保留分歧",
+        claims,
+        frozenset({AgentId.A00, AgentId.A01, AgentId.A02}),
+    )
+    assert not result.opened and result.session_id is None
+    assert result.reason == "NO_EVIDENCE_DISAGREEMENT"
+    assert not database.exists()
+
+
+def test_v33_t13_discussion_triggers_on_refs_or_opposite_conclusions_and_caps_at_two_rounds(
+    work_tmp,
+):
+    same_conclusion = [
+        EvidenceClaim("AAA 突破", "后续上涨", ("evidence:a",), AgentId.A01),
+        EvidenceClaim("AAA 突破", "后续上涨", ("evidence:b",), AgentId.A02),
+    ]
+    assert evidence_disagreement(same_conclusion)
+    opposite = [
+        EvidenceClaim("AAA 突破", "后续上涨", ("evidence:a",), AgentId.A01),
+        EvidenceClaim("AAA 突破", "后续下跌", ("evidence:a",), AgentId.A02),
+    ]
+    assert evidence_disagreement(opposite)
+    unrelated = [
+        EvidenceClaim("AAA 突破", "后续上涨", ("evidence:a",), AgentId.A01),
+        EvidenceClaim("BBB 突破", "后续下跌", ("evidence:b",), AgentId.A02),
+    ]
+    assert not evidence_disagreement(unrelated)
+
+    claims = [
+        EvidenceClaim("AAA 突破", "后续上涨", ("evidence:a",), AgentId.A01, round=1),
+        EvidenceClaim("AAA 突破", "后续下跌", ("evidence:b",), AgentId.A02, round=1),
+        EvidenceClaim(
+            "AAA 突破", "后续上涨", ("evidence:a", "evidence:c"), AgentId.A01, round=2
+        ),
+        EvidenceClaim(
+            "AAA 突破", "后续下跌", ("evidence:b", "evidence:d"), AgentId.A02, round=2
+        ),
+    ]
+    database = work_tmp / "discussion.sqlite3"
+    result = bounded_discussion(
+        database,
+        "AAA 放量突破是否延续",
+        "决定是否进入假设阶段",
+        "记录结论或保留分歧",
+        claims,
+        PARTICIPANTS,
+    )
+    assert result.opened and result.session_id is not None
+    assert result.rounds == 2
+    assert result.status == "CONCLUDED"
+    assert result.reason == "ROUND_LIMIT"
+    with sqlite3.connect(database) as conn:
+        row = conn.execute(
+            "SELECT max_rounds,round_no,status FROM m04_discussion_sessions"
+        ).fetchone()
+    assert row == (2, 2, "CONCLUDED")
+    assert not evidence_disagreement(
+        [claims[0], EvidenceClaim("AAA 突破", "后续上涨", ("evidence:a",), AgentId.A02)]
+    )
+    with pytest.raises(HypothesisContractRejected) as excinfo:
+        EvidenceClaim("t", "上涨", ("e",), AgentId.A01, round=3)
+    assert excinfo.value.code == "DISCUSSION_ROUND_LIMIT"
+
+
+# -- persistent lineage --------------------------------------------------------
+
+
+def _digest(payload) -> str:
+    canonical = json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+    ).encode("ascii")
+    return sha256(canonical).hexdigest()
+
+
+def test_v33_t13_lineage_roundtrip_rejects_tampering_and_duplicate_stage(work_tmp):
+    database = work_tmp / "lineage.sqlite3"
+    assert load_lineage(database, "HYP-1") == ()
+
+    protocol_payload = {"protocol_id": "PROTO-1", "trial_cap": 3, "cost_ref": "cost:v1"}
+    recorded = record_lineage(
+        database,
+        hypothesis_id="HYP-1",
+        decision_id="DEC-1",
+        opportunity_id="OPP-1",
+        stage=LineageStage.TOPIC_SELECTION,
+        payload_digest=_digest(protocol_payload),
+        payload=protocol_payload,
+    )
+    result_payload = {"attempt_id": "ATT-1", "terminal_reason": "COMPLETED", "ledger_ref": "L1"}
+    record_lineage(
+        database,
+        hypothesis_id="HYP-1",
+        decision_id="DEC-1",
+        opportunity_id="OPP-1",
+        stage="RESULT",
+        payload_digest="sha256:" + _digest(result_payload),
+        payload=result_payload,
+    )
+    loaded = load_lineage(database, "HYP-1")
+    assert len(loaded) == 2
+    assert loaded[0].hypothesis_id == "HYP-1"
+    assert loaded[0].decision_id == "DEC-1"
+    assert loaded[0].opportunity_id == "OPP-1"
+    assert loaded[0].stage == "TOPIC_SELECTION"
+    assert loaded[0].payload == protocol_payload
+    assert loaded[0].payload_digest == recorded.payload_digest == _digest(protocol_payload)
+    assert loaded[0].created_at.tzinfo is not None
+    assert loaded[1].stage == "RESULT" and loaded[1].payload == result_payload
+    assert loaded[1].created_at >= loaded[0].created_at
+
+    with pytest.raises(LineageConflict):
+        record_lineage(
+            database,
+            hypothesis_id="HYP-1",
+            decision_id="DEC-2",
+            opportunity_id="OPP-1",
+            stage=LineageStage.TOPIC_SELECTION,
+            payload_digest=_digest(protocol_payload),
+            payload=protocol_payload,
+        )
+    _rejects(
+        "DIGEST_MISMATCH",
+        lambda: record_lineage(
+            database,
+            hypothesis_id="HYP-1",
+            decision_id="DEC-1",
+            opportunity_id="OPP-1",
+            stage=LineageStage.PROTOCOL,
+            payload_digest="0" * 64,
+            payload=protocol_payload,
+        ),
+    )
+    _rejects(
+        "INVALID_STAGE",
+        lambda: record_lineage(
+            database,
+            hypothesis_id="HYP-1",
+            decision_id="DEC-1",
+            opportunity_id="OPP-1",
+            stage="UNKNOWN_STAGE",
+            payload_digest=_digest(protocol_payload),
+            payload=protocol_payload,
+        ),
+    )
+
+    with sqlite3.connect(database) as conn:
+        conn.execute(
+            "UPDATE m04_hypothesis_lineage SET payload=? WHERE stage='TOPIC_SELECTION'",
+            ('{"trial_cap":99}',),
+        )
+    with pytest.raises(LineageTampered):
+        load_lineage(database, "HYP-1")
+
+    digest_db = work_tmp / "lineage-digest.sqlite3"
+    record_lineage(
+        digest_db,
+        hypothesis_id="HYP-2",
+        decision_id="DEC-1",
+        opportunity_id="OPP-1",
+        stage=LineageStage.HYPOTHESIS,
+        payload_digest=_digest(protocol_payload),
+        payload=protocol_payload,
+    )
+    with sqlite3.connect(digest_db) as conn:
+        conn.execute("UPDATE m04_hypothesis_lineage SET payload_digest=?", ("0" * 64,))
+    with pytest.raises(LineageTampered):
+        load_lineage(digest_db, "HYP-2")
