@@ -12,24 +12,22 @@ from __future__ import annotations
 
 import csv
 import json
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from decimal import DecimalException
 from hashlib import sha256
 from pathlib import Path
 from time import time
-from typing import Any, Callable, Mapping
 
 from sqlalchemy import inspect as sqlalchemy_inspect
 from sqlalchemy import text
 
-from poc.security.sandbox_artifacts import ArtifactRejected
-
 from poc.data.synthetic_ohlcv import FrozenOHLCVStore
 from poc.model_gateway.research_roles_v2 import (
+    ResearchRoleV2Rejected,
     RoleBudgetExhausted,
     RoleRequestV2,
     V2RoleReply,
-    ResearchRoleV2Rejected,
     read_role_calls,
     validate_decision,
 )
@@ -85,12 +83,12 @@ from poc.scheduler.task_journal import Action, Command, SyntheticTaskJournal
 from poc.scheduler.task_requests import (
     TaskExecutionResult,
     failure_result,
-    load_task_request,
     mission_node_payload,
     record_task_result,
     save_mission_node,
 )
 from poc.security.control import SafetyControl
+from poc.security.sandbox_artifacts import ArtifactRejected
 
 PIPELINE = "AUTONOMOUS_V2"
 BENCHMARK_REF = "V33-BENCH-SYNTH"
@@ -233,8 +231,8 @@ def _final_parameters(spec: Mapping[str, object], hypothesis: object) -> dict[st
     return {
         "spec_integers": integers,
         "target_weight_bps": int(spec["sizing"]["value"]),
-        "holding_sessions": int(getattr(hypothesis, "holding")),
-        "hypothesis_parameters": dict(getattr(hypothesis, "parameter_space")),
+        "holding_sessions": int(hypothesis.holding),
+        "hypothesis_parameters": dict(hypothesis.parameter_space),
     }
 
 
@@ -299,7 +297,7 @@ def _evidence_document(
 def replay_frozen_round(archive: Mapping[str, object]) -> dict[str, object]:
     """Replay a stored round from frozen responses only; no transport is touched."""
     if not isinstance(archive, Mapping):
-        raise ValueError("frozen round archive must be a mapping")
+        raise ValueError("frozen round archive must be a mapping")  # noqa: TRY004
     round_no = archive.get("round_no")
     mission_id = archive.get("mission_id")
     if type(mission_id) is not str or type(round_no) is not int or round_no not in (1, 2):
@@ -312,12 +310,12 @@ def replay_frozen_round(archive: Mapping[str, object]) -> dict[str, object]:
         raise ValueError("round 2 archive lacks a parent digest")
     calls = archive.get("role_calls") or []
     if not isinstance(calls, list):
-        raise ValueError("frozen role calls must be a list")
+        raise ValueError("frozen role calls must be a list")  # noqa: TRY004
     verified: list[dict[str, object]] = []
     validated: dict[str, object] = {}
     for call in calls:
         if not isinstance(call, Mapping):
-            raise ValueError("frozen role call must be a mapping")
+            raise ValueError("frozen role call must be a mapping")  # noqa: TRY004
         try:
             role = AgentId(str(call["role"]))
         except ValueError as exc:
@@ -768,7 +766,7 @@ class AutonomousMission:
                 "work_type": work_type.value,
             }
             if aborted is not None:
-                status, reason, codes, top_task = aborted
+                _status, reason, codes, top_task = aborted
                 payload = mission_node_payload(
                     task_id=task_id, mission_id=self._mission_id, round_no=round_no,
                     seq=seq, owner=owner.value, work_type=work_type.value,
@@ -1012,7 +1010,7 @@ class AutonomousMission:
                         "fin": _iso(datetime.now(UTC)),
                     },
                 )
-        except Exception:  # noqa: BLE001 - keep the original publish error
+        except Exception:  # noqa: BLE001, S110 - keep the original publish error
             pass
 
     def _resource_limit(self) -> dict[str, int]:
@@ -1194,12 +1192,9 @@ class AutonomousMission:
             "decision_time": _iso(train[-1]), "market": "STOCK", "period": "1d",
             "pool_ref": self._pool_ref,
         }
-        try:
-            reply = self._model(
-                round_no, seq, task_id, AgentId.A01, refs, context, calls
-            )
-        except ResearchRoleV2Rejected:
-            raise
+        reply = self._model(
+            round_no, seq, task_id, AgentId.A01, refs, context, calls
+        )
         body = reply.decision
         try:
             opportunity = opportunity_from_raw(
@@ -1324,7 +1319,6 @@ class AutonomousMission:
         return digest, f"HYPOTHESIS:{key_value[:12]}", body, refs, context
 
     def _node_split(self, round_no, task_id, train, stage, lineage_db):
-        h = stage["hypothesis"]
         key_value = str(stage["hypothesis_key"])
         hkey = key_value
         candidate: StockOpportunity = stage["candidate"]  # type: ignore[assignment]
@@ -1653,7 +1647,6 @@ class AutonomousMission:
         outcome = stage.get("outcome")
         manifest = stage.get("manifest")
         evaluation = None
-        recomputed = None
         if isinstance(outcome, Mapping):
             started_at = _iso_us(stage["attempt_started_at"])
             finished_at = _iso_us(stage["attempt_finished_at"])
@@ -1671,19 +1664,6 @@ class AutonomousMission:
                 "replay_config_digest": stage["replay_config_digest"],
                 "candidate_id": stage["candidate_id"],
                 "attempt_id": stage["attempt_id"],
-                "started_at": started_at,
-                "finished_at": finished_at,
-                "oos_refs": oos_refs,
-                "oos_dates": oos_dates,
-            }
-            recomputed = {
-                "summary": outcome["summary"],
-                "ledger_digest": outcome["ledger_digest"],
-                "evidence_digest": outcome["evidence_digest"],
-                "bars_digest": stage["bars_digest"],
-                "replay_config_digest": stage["replay_config_digest"],
-                "attempt_id": stage["attempt_id"],
-                "candidate_id": stage["candidate_id"],
                 "started_at": started_at,
                 "finished_at": finished_at,
                 "oos_refs": oos_refs,

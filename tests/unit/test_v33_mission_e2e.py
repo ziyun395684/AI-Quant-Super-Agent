@@ -7,6 +7,7 @@ frozen responses, and the replay checks re-read only those frozen responses.
 
 from __future__ import annotations
 
+import itertools
 import json
 import shutil
 from dataclasses import replace
@@ -344,7 +345,11 @@ def _env(
             permits[attempt] = authorization
             return authorization
 
-        extra = dict(v2_role_configs=configs, v2_call_gate=gate, v2_permit=permit)
+        extra = {
+            "v2_role_configs": configs,
+            "v2_call_gate": gate,
+            "v2_permit": permit,
+        }
 
     host = replace(
         _scope(),
@@ -695,7 +700,7 @@ def test_v33_t17_archive_evidence_is_recomputable():
         evaluation["finished_at"],
     ]
     parsed = [datetime.fromisoformat(value) for value in times]
-    assert all(left <= right for left, right in zip(parsed, parsed[1:]))
+    assert all(left <= right for left, right in itertools.pairwise(parsed))
     # Frozen evidence is independently readable from the experiment register.
     from poc.research.synthetic_experiment_register import SyntheticExperimentRegister
 

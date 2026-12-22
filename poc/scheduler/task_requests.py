@@ -381,7 +381,6 @@ def mission_node_payload(
     idempotency_key: str | None = None,
 ) -> dict[str, Any]:
     """Build and validate one immutable V2 mission-node request payload."""
-    from poc.scheduler.agent_roster import AgentId, WorkType, route_task
 
     if not isinstance(mission_id, str) or _SOURCE_ID.fullmatch(mission_id) is None:
         raise TaskRequestRejected("invalid mission id")

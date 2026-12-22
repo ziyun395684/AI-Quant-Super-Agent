@@ -59,7 +59,10 @@ class SyntheticAgentDispatcher:
     ) -> AgentDispatch:
         """Claim a V2 mission node only when its immutable request matches role policy."""
         from poc.scheduler.task_requests import (
-            MISSION_NODE_KIND, TaskRequestRejected, load_task_request, validate_mission_node,
+            MISSION_NODE_KIND,
+            TaskRequestRejected,
+            load_task_request,
+            validate_mission_node,
         )
 
         try:

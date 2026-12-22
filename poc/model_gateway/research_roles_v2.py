@@ -15,7 +15,6 @@ from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
-from threading import Lock
 from time import monotonic
 
 from sqlalchemy import text
@@ -39,7 +38,6 @@ from poc.model_gateway.role_router import (
 )
 from poc.research.hypothesis_contract import (
     HypothesisContractRejected,
-    ResearchDecision,
     ResourceLimits,
     hypothesis_from_raw,
     opportunity_from_raw,
@@ -256,17 +254,25 @@ def validate_decision(
             body, allowed_refs=refs, resource_limits=limits
         )
         required = context.get("required_actions")
-        if required:
-            if not isinstance(required, list) or decision.action not in required:
-                raise ResearchRoleV2Rejected("decision action violates round policy", "ACTION_NOT_ALLOWED")
+        if required and (
+            not isinstance(required, list) or decision.action not in required
+        ):
+            raise ResearchRoleV2Rejected(
+                "decision action violates round policy", "ACTION_NOT_ALLOWED"
+            )
         parent = context.get("parent_ref")
         if type(parent) is str and parent not in decision.memory_refs:
-            raise ResearchRoleV2Rejected("round decision must cite parent ref", "MISSING_PARENT_REF")
-        if context.get("require_change_from_parent") is True:
-            if decision.action not in ("REVISE", "CHANGE_METHOD") or not decision.change_from_parent:
-                raise ResearchRoleV2Rejected(
-                    "round 2 decision must make one explainable change", "CHANGE_REQUIRED"
-                )
+            raise ResearchRoleV2Rejected(
+                "round decision must cite parent ref", "MISSING_PARENT_REF"
+            )
+        if context.get("require_change_from_parent") is True and (
+            decision.action not in ("REVISE", "CHANGE_METHOD")
+            or not decision.change_from_parent
+        ):
+            raise ResearchRoleV2Rejected(
+                "round 2 decision must make one explainable change",
+                "CHANGE_REQUIRED",
+            )
         return body  # type: ignore[return-value]
     if role is AgentId.A02:
         parent_raw = context.get("parent_hypothesis")

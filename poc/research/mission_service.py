@@ -378,7 +378,7 @@ class MissionService:
                 scope.v2_role_configs, scope.v2_call_gate, control=mode_control,
                 fence=row.fence, mission_id=spec.mission_id, limits=spec.limits,
             )
-            call_role = lambda request: roles.invoke(request, permit=scope.v2_permit)  # noqa: E731
+            call_role = lambda request: roles.invoke(request, permit=scope.v2_permit)
         return AutonomousMission(
             scope.journal, mode_control, scope.store, fence=row.fence,
             mission_id=spec.mission_id, root=scope.root, symbols=scope.symbols,
