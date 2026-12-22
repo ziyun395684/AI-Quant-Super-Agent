@@ -370,6 +370,50 @@ def _ledger_digest(payload: dict[str, object]) -> str:
     return "sha256:" + hashlib.sha256(canonical.encode("ascii")).hexdigest()
 
 
+def _accepted_inventory_files(report: dict[str, object]) -> dict[str, tuple[str, str]]:
+    files = report.get("files")
+    if not isinstance(files, list):
+        raise LocalDailyInventoryRejected("inventory does not match full data_root scan: files")
+    accepted: dict[str, tuple[str, str]] = {}
+    for item in files:
+        if not isinstance(item, dict):
+            raise LocalDailyInventoryRejected("inventory does not match full data_root scan: files")
+        if item.get("status") != "ACCEPTED":
+            continue
+        name, code, digest = item.get("name"), item.get("code"), item.get("sha256")
+        if (
+            not isinstance(name, str)
+            or not isinstance(code, str)
+            or not isinstance(digest, str)
+            or name in accepted
+        ):
+            raise LocalDailyInventoryRejected(
+                "inventory does not match full data_root scan: accepted files and hashes"
+            )
+        accepted[name] = (code, digest)
+    return accepted
+
+
+def _require_inventory_matches_full_scan(
+    report: dict[str, object], full_report: dict[str, object]
+) -> None:
+    prefix = "inventory does not match full data_root scan: "
+    if not isinstance(report, dict) or report.get("format") != INVENTORY_FORMAT:
+        raise LocalDailyInventoryRejected(prefix + "format")
+    if report.get("snapshot") != full_report["snapshot"]:
+        raise LocalDailyInventoryRejected(prefix + "snapshot")
+    symbols = report.get("valid_symbols")
+    full_symbols = full_report["valid_symbols"]
+    if (
+        not isinstance(symbols, list)
+        or not all(isinstance(symbol, str) for symbol in symbols)
+        or sorted(symbols) != full_symbols
+    ):
+        raise LocalDailyInventoryRejected(prefix + "accepted symbol set")
+    if _accepted_inventory_files(report) != _accepted_inventory_files(full_report):
+        raise LocalDailyInventoryRejected(prefix + "accepted files and hashes")
+
+
 def run_local_baseline(
     config: LocalDailySourceConfig,
     *,
@@ -379,6 +423,9 @@ def run_local_baseline(
 ) -> dict[str, object]:
     """Run the pre-registered equal-weight hold baseline on disjoint train/validation windows.
 
+    The accepted pool is always rebuilt from a full root inventory.  A caller-supplied
+    inventory is only an assertion that must match that full scan; a subset or altered
+    inventory is rejected instead of becoming the candidate pool.
     PASS requires at least two accepted symbols and both windows long enough for every
     accepted symbol.  Otherwise the result is WAIT_EXT with no ledger digest; no fake
     rows or substituted data are created.
@@ -387,9 +434,9 @@ def run_local_baseline(
         raise LocalDailyInventoryRejected("min_window_sessions must be at least 2")
     if initial_cash <= 0 or not initial_cash.is_finite():
         raise LocalDailyInventoryRejected("initial_cash must be positive and finite")
-    report = inventory if inventory is not None else inventory_local_daily(config)
-    if report.get("format") != INVENTORY_FORMAT:
-        raise LocalDailyInventoryRejected("inventory format is not supported")
+    report = inventory_local_daily(config)
+    if inventory is not None:
+        _require_inventory_matches_full_scan(inventory, report)
     codes = list(report["valid_symbols"])
     record_by_code = {
         str(item["code"]): item for item in report["files"] if item["status"] == "ACCEPTED"

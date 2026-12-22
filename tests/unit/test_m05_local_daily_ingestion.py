@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+from copy import deepcopy
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -319,6 +320,45 @@ def test_v33_t16_baseline_waits_when_pool_or_windows_are_insufficient(tmp_path):
     assert incomplete["windows"]["train"]["globally_disjoint"] is True
     assert incomplete["ledger"] is None
     assert incomplete["ledger_digest"] is None
+
+
+def test_v33_t16_baseline_rejects_inventory_that_is_not_the_full_root_pool(tmp_path):
+    full_root = tmp_path / "full"
+    full_root.mkdir()
+    _t16_write_daily(full_root, "600000")
+    _t16_write_daily(full_root, "600001", base=Decimal("20.00"))
+    _t16_write_daily(full_root, "600002", base=Decimal("30.00"))
+    preferred_root = tmp_path / "preferred"
+    preferred_root.mkdir()
+    _t16_write_daily(preferred_root, "600000")
+    _t16_write_daily(preferred_root, "600001", base=Decimal("20.00"))
+    config = _t16_config(full_root)
+    full_inventory = inventory_local_daily(config)
+    preferred_inventory = inventory_local_daily(_t16_config(preferred_root))
+    assert full_inventory["valid_symbols"] == ["600000", "600001", "600002"]
+    assert preferred_inventory["valid_symbols"] == ["600000", "600001"]
+
+    with pytest.raises(LocalDailyInventoryRejected, match="does not match full data_root scan"):
+        run_local_baseline(config, inventory=preferred_inventory)
+
+    changed_hash = deepcopy(full_inventory)
+    changed_hash["files"][0]["sha256"] = "0" * 64
+    with pytest.raises(LocalDailyInventoryRejected, match="does not match full data_root scan"):
+        run_local_baseline(config, inventory=changed_hash)
+
+    changed_snapshot = deepcopy(full_inventory)
+    changed_snapshot["snapshot"]["version"] = "sha256:" + "0" * 64
+    with pytest.raises(LocalDailyInventoryRejected, match="does not match full data_root scan"):
+        run_local_baseline(config, inventory=changed_snapshot)
+
+    changed_format = deepcopy(full_inventory)
+    changed_format["format"] = "unknown-inventory-format"
+    with pytest.raises(LocalDailyInventoryRejected, match="does not match full data_root scan"):
+        run_local_baseline(config, inventory=changed_format)
+
+    result = run_local_baseline(config, inventory=full_inventory)
+    assert result["verdict"] == "PASS"
+    assert result["pool"]["codes"] == ["600000", "600001", "600002"]
 
 
 def test_v33_t16_baseline_ledger_digest_reproducible_on_same_snapshot(tmp_path):
