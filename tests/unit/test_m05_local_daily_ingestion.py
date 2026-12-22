@@ -322,6 +322,60 @@ def test_v33_t16_baseline_waits_when_pool_or_windows_are_insufficient(tmp_path):
     assert incomplete["ledger_digest"] is None
 
 
+def test_v33_t16_baseline_waits_when_common_sessions_are_insufficient(tmp_path):
+    root = tmp_path / "data"
+    root.mkdir()
+
+    def business_day(index: int) -> date:
+        week, weekday = divmod(index, 5)
+        return date(2021, 1, 4) + timedelta(weeks=week) + timedelta(days=weekday)
+
+    # A has business days 0..119; B has the same 40 common days (40..79) plus
+    # disjoint days before and after them. The common calendar splits 20/20,
+    # yet each symbol has 60 sessions in train and 60 in validation.
+    a_dates = [business_day(index) for index in range(120)]
+    b_dates = [
+        *(business_day(index) for index in range(-40, 0)),
+        *(business_day(index) for index in range(40, 80)),
+        *(business_day(index) for index in range(120, 160)),
+    ]
+    for code, dates, base in (
+        ("600000", a_dates, Decimal("10.00")),
+        ("600001", b_dates, Decimal("20.00")),
+    ):
+        lines = ["日期,股票代码,开盘,收盘,最高,最低,成交量\n"]
+        for index, day in enumerate(dates):
+            close = base + Decimal(index % 7) * Decimal("0.10")
+            lines.append(
+                f"{day.isoformat()},{code},{close},{close},{close + Decimal('0.10')},"
+                f"{close - Decimal('0.05')},{1000 + index}\n"
+            )
+        (root / f"{code}.csv").write_text("".join(lines), encoding="utf-8")
+
+    result = run_local_baseline(_t16_config(root), min_window_sessions=60)
+
+    assert result["verdict"] == "WAIT_EXT"
+    assert result["verdict_reasons"] == [
+        "INSUFFICIENT_COMMON_TRAIN_SESSIONS",
+        "INSUFFICIENT_COMMON_VALIDATION_SESSIONS",
+    ]
+    assert result["ledger"] is None
+    assert result["ledger_digest"] is None
+    windows = result["windows"]
+    assert windows["common_sessions"] == 40
+    assert windows["train_common_sessions"] == 20
+    assert windows["validation_common_sessions"] == 20
+    for side in ("train", "validation"):
+        window = windows[side]
+        assert window["globally_disjoint"] is True
+        assert window["symbols"]["600000"]["sessions"] == 60
+        assert window["symbols"]["600001"]["sessions"] == 60
+        assert window["symbols_sufficient"] is True
+        assert window["common_sessions"] == 20
+        assert window["common_sufficient"] is False
+        assert window["sufficient"] is False
+
+
 def test_v33_t16_baseline_rejects_inventory_that_is_not_the_full_root_pool(tmp_path):
     full_root = tmp_path / "full"
     full_root.mkdir()
