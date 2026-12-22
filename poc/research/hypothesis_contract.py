@@ -1540,6 +1540,7 @@ def begin_lineage(
     evidence_digest: str,
     topic_payload: object,
     hypothesis_payload: object,
+    require_new: bool = False,
 ) -> dict[str, str | None]:
     """Atomically claim normalized training evidence and append the first two stages.
 
@@ -1579,7 +1580,9 @@ def begin_lineage(
             (execution,),
         ).fetchone()
         if prior:
-            if prior[:2] != (hypothesis, evidence):
+            # A fresh journal cannot resume an attempt owned by another host.
+            # Direct retry by the registering writer still checks byte identity.
+            if require_new or prior[:2] != (hypothesis, evidence):
                 raise _execution_conflict()
             parent, reason = prior[2:]
             records = _read_chain(conn, hypothesis, execution)

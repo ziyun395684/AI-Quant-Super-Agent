@@ -229,3 +229,21 @@ def test_v33_t13_two_processes_race_for_one_training_window(tmp_path):
     winner = outcomes["created"]
     rows = contract.load_lineage(db, KEY)
     assert len(rows) == 2 and rows[0].payload == _topic(winner)
+
+
+def test_v33_t13_new_controller_must_claim_a_fresh_execution(tmp_path):
+    db = tmp_path / "lineage.db"
+    first = _begin(db)
+    with pytest.raises(contract.LineageConflict) as conflict:
+        contract.begin_lineage(
+            db,
+            execution_id="alpha",
+            hypothesis_id=KEY,
+            evidence_digest=TRAIN,
+            topic_payload=_topic("alpha"),
+            hypothesis_payload={"hypothesis_id": KEY, "hypothesis_key": KEY, "title": "one"},
+            require_new=True,
+        )
+    assert conflict.value.code == "EXECUTION_CONFLICT"
+    assert _begin(db) == first
+    assert len(contract.load_lineage(db, KEY, execution_id="alpha")) == 2
