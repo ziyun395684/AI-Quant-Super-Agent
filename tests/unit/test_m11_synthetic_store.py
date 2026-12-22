@@ -1,3 +1,5 @@
+import sqlite3
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 
@@ -204,3 +206,269 @@ def test_second_invalidation_cannot_move_original_cutoff(tmp_path):
         )
     with pytest.raises(MemoryRejected):
         store.get("MEMORY_01", actor="A02", as_of=NOW + timedelta(days=1, hours=1))
+
+
+def reviewed(tmp_path):
+    from poc.memory.synthetic_store import ReviewedMemory
+
+    return ReviewedMemory(tmp_path / "reviewed.sqlite")
+
+
+def test_v33_t20_shared_cannot_be_read_by_unassigned_role(tmp_path):
+    store = SyntheticMemoryStore(tmp_path / "legacy.sqlite")
+    record = add(store)
+    store.verify(
+        record.memory_id, reviewer_agent="A06", verified_at=NOW, accepted=True, event_id="V1"
+    )
+    with pytest.raises(MemoryRejected):
+        store.get(record.memory_id, actor="A99", as_of=NOW)
+
+
+DAY = timedelta(days=1)
+HISTORY = datetime(2012, 1, 2, tzinfo=UTC)
+ACCESS = {"actor": "A00", "scope": "STOCK", "research_at": HISTORY + DAY, "now": NOW}
+
+
+def publish(store, **overrides):
+    defaults = {
+        "source": SOURCE,
+        "kind": MemoryType.EXPERIMENT,
+        "scope": "STOCK",
+        "topic": "PRICE",
+        "cause": "COST",
+        "start": HISTORY - DAY,
+        "end": HISTORY,
+        "visible_at": HISTORY,
+        "now": NOW,
+        "expires_at": NOW + DAY,
+        "counterexample": "SMALL_FEE",
+        "retest": "FRESH_WINDOW",
+        "versions": ("DATA_V1", "STRATEGY_V1"),
+        "consumed_oos": True,
+    }
+    return store.publish(**(defaults | overrides))
+
+
+def test_v33_t20_verified_next_window_only(tmp_path):
+    store = reviewed(tmp_path)
+    key = publish(store)
+    assert store.search(**ACCESS, topic="PRICE") == []
+    for role in ("A00", "A08", "A09"):
+        with pytest.raises(MemoryRejected):
+            store.approve(key, reviewer=role, now=NOW)
+    store.approve(key, now=NOW)
+    for change in (
+        {"actor": "A02"},
+        {"domain": "BLIND"},
+        {"scope": "FUTURES"},
+        {"research_at": HISTORY},
+        {"now": NOW + DAY},
+        {"now": NOW - timedelta(microseconds=1)},
+    ):
+        assert store.search(**(ACCESS | change), topic="PRICE") == []
+        with pytest.raises(MemoryRejected):
+            store.require(key, **(ACCESS | change))
+    summary = store.require(key, **ACCESS)
+    assert (summary["source"], summary["counterexample"]) == (SOURCE, "SMALL_FEE")
+    assert store.search(**ACCESS, topic="PRICE") == [summary]
+    assert "content" not in summary
+    with pytest.raises(MemoryRejected):
+        SyntheticMemoryStore(store.database).get(key, actor="A09", as_of=NOW)
+
+
+def test_v33_t20_source_idempotent_no_rebind_or_revive(tmp_path):
+    store = reviewed(tmp_path)
+    key = publish(store)
+    store.approve(key, now=NOW)
+    restarted = reviewed(tmp_path)
+    assert publish(restarted, now=NOW + timedelta(minutes=1)) == key
+    with pytest.raises(MemoryRejected):
+        publish(restarted, cause="SUCCESS")
+    store.invalidate(key, reason="AUDIT_VETO", now=NOW)
+    assert publish(restarted) == key
+    assert restarted.search(**ACCESS, topic="PRICE") == []
+    with pytest.raises(MemoryRejected):
+        restarted.approve(key, now=NOW)
+
+
+@pytest.mark.parametrize(
+    "kind,cause",
+    [
+        (MemoryType.EXPERIMENT, "INTERRUPTED"),
+        (MemoryType.EXPERIMENT, "CANCELLED"),
+        (MemoryType.EXPERIMENT, "INFRASTRUCTURE"),
+        (MemoryType.ENGINEERING, "INFRASTRUCTURE"),
+        (MemoryType.WORK, "CHECKPOINT"),
+        (MemoryType.HUMAN_DECISION, "RESTRICTION"),
+    ],
+)
+def test_v33_t20_only_research_can_be_shared(tmp_path, kind, cause):
+    store = reviewed(tmp_path)
+    key = publish(store, kind=kind, cause=cause, consumed_oos=False, readers=())
+    with pytest.raises(MemoryRejected):
+        store.approve(key, now=NOW)
+    assert store.search(**ACCESS, topic="PRICE") == []
+    args = ACCESS | {"source": SOURCE, "actor": "A09", "checkpoint": "PRICE"}
+    assert store.private_fact(key, **args)["cause"] == cause
+    for changed in ({"source": EXPERIMENT}, {"scope": "OTHER"}, {"actor": "A00"}):
+        with pytest.raises(MemoryRejected):
+            store.private_fact(key, **(args | changed))
+    if kind == MemoryType.WORK:
+        with pytest.raises(MemoryRejected):
+            store.private_fact(key, **(args | {"checkpoint": "LATER"}))
+        store.invalidate(key, reason="FINISHED", now=NOW)
+        with pytest.raises(MemoryRejected):
+            store.private_fact(key, **args)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"domain": "BLIND"},
+        {"kind": MemoryType.STRATEGY, "cause": "INFRASTRUCTURE"},
+        {"kind": MemoryType.MARKET, "cause": "CANCELLED"},
+        {"owner": "A00"},
+        {"versions": ()},
+        {"counterexample": ""},
+        {"retest": "a" * 161},
+        {"readers": ("A99",)},
+        {"visible_at": HISTORY - DAY},
+        {"expires_at": NOW},
+        {"now": NOW.replace(tzinfo=None)},
+    ],
+)
+def test_v33_t20_reject_unsafe_summaries(tmp_path, bad):
+    with pytest.raises(MemoryRejected):
+        publish(reviewed(tmp_path), **bad)
+
+
+def test_v33_t20_rank_only_after_filtering_and_record_reasons(tmp_path):
+    store = reviewed(tmp_path)
+    keys = []
+    for i, cost in enumerate([30, 3, 1, 1]):
+        key = publish(
+            store,
+            source=str(i) * 64,
+            cost=cost,
+            regime="T_PLUS_ONE",
+            logic="MOMENTUM" if i == 0 else None,
+            kind=MemoryType.STRATEGY if i == 0 else MemoryType.MARKET,
+            readers=("A02",) if i == 3 else ("A00",),
+        )
+        store.approve(key, now=NOW)
+        keys.append(key)
+    assert [r["memory_id"] for r in store.search(**ACCESS, topic="PRICE")] == [keys[2], keys[0]]
+    with closing(sqlite3.connect(store.database)) as conn:
+        decisions = dict(conn.execute("SELECT memory_id, reason FROM reviewed_memory_decisions"))
+        assert decisions[keys[3]] == "ROLE"
+        assert decisions[keys[1]] == "DUPLICATE"
+        assert decisions[keys[2]] == "SELECTED"
+
+
+def test_v33_t20_review_rechecks_original_creation_evidence(tmp_path):
+    store = reviewed(tmp_path)
+    key = publish(store)
+    with closing(sqlite3.connect(store.database)) as conn, conn:
+        content = conn.execute("SELECT content FROM synthetic_memories").fetchone()[0]
+        changed = content.replace("COST", "SUCCESS")
+        conn.execute(
+            "UPDATE synthetic_memories SET content=?,experiment_digest=?",
+            (changed, sha256(changed.encode()).hexdigest()),
+        )
+    with pytest.raises(MemoryRejected):
+        store.approve(key, now=NOW)
+    assert not store.search(**ACCESS, topic="PRICE")
+
+
+def derive(store, source, parents, offset=1, **overrides):
+    start = HISTORY + offset * DAY
+    return publish(
+        store,
+        **(
+            {
+                "source": source,
+                "parents": parents,
+                "start": start,
+                "end": start + DAY,
+                "visible_at": start + DAY,
+                "expires_at": NOW + 4 * DAY,
+                "parent_cutoff": start,
+            }
+            | overrides
+        ),
+    )
+
+
+def test_v33_t20_derive_checks_each_parent_before_publish(tmp_path):
+    store = reviewed(tmp_path)
+    parent = publish(store)
+    other = publish(store, source="b" * 64, readers=("A02",))
+    store.approve(other, now=NOW)
+    with pytest.raises(MemoryRejected):
+        derive(store, EXPERIMENT, (parent,))
+    store.approve(parent, now=NOW)
+    for kwargs in (
+        {"scope": "OTHER"},
+        {"offset": 0},
+        {"parent_cutoff": HISTORY + 3 * DAY},
+        {"now": NOW - DAY},
+        {"now": NOW + DAY},
+    ):
+        with pytest.raises(MemoryRejected):
+            derive(store, EXPERIMENT, (parent,), **kwargs)
+    with pytest.raises(MemoryRejected):
+        derive(store, EXPERIMENT, (parent, other))
+    child = derive(store, EXPERIMENT, (parent,))
+    store.approve(child, now=NOW)
+    assert store.require(child, **(ACCESS | {"research_at": HISTORY + 3 * DAY}))["parents"] == [
+        parent
+    ]
+
+
+@pytest.mark.parametrize("fault", ["expired", "revoked", "tampered"])
+def test_v33_t20_descendant_rechecks_all_ancestors(tmp_path, fault):
+    store = reviewed(tmp_path)
+    base = publish(store)
+    store.approve(base, now=NOW)
+    child = derive(store, EXPERIMENT, (base,))
+    store.approve(child, now=NOW)
+    leaf = derive(store, "d" * 64, (child,), 3)
+    store.approve(leaf, now=NOW)
+    pending = derive(store, "e" * 64, (child,), 3)
+    query = ACCESS | {"research_at": HISTORY + 5 * DAY}
+    assert store.require(leaf, **query)["source"] == "d" * 64
+    if fault == "expired":
+        query["now"] = NOW + DAY
+    elif fault == "revoked":
+        store.invalidate(base, reason="REVOKED", now=NOW)
+    else:
+        with closing(sqlite3.connect(store.database)) as conn, conn:
+            conn.execute(
+                "UPDATE synthetic_memory_events SET payload_digest=? WHERE memory_id=? AND event_type='A06_REVIEW'",
+                (SOURCE, base),
+            )
+    with pytest.raises(MemoryRejected):
+        store.require(leaf, **query)
+    with pytest.raises(MemoryRejected):
+        store.approve(pending, now=query["now"])
+    assert not store.search(**query, topic="PRICE")
+    failure = derive(store, "f" * 64, (child,), 3, cause="INFRASTRUCTURE", now=query["now"])
+    assert (
+        store.private_fact(failure, source="f" * 64, **(query | {"actor": "A09"}))["cause"]
+        == "INFRASTRUCTURE"
+    )
+
+
+def test_v33_t20_prior_round_cutoff_must_belong_to_child(tmp_path):
+    store = reviewed(tmp_path)
+    publish(store)
+    with pytest.raises(MemoryRejected):
+        publish(
+            store,
+            source="e" * 64,
+            prior_round=SOURCE,
+            start=HISTORY - 3 * DAY,
+            end=HISTORY - 2 * DAY,
+            visible_at=HISTORY - 2 * DAY,
+            parent_cutoff=HISTORY + DAY,
+        )

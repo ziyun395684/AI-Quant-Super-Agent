@@ -99,7 +99,7 @@ if (Test-Path .\tools\aqs_v33\check_plan.py) { python .\tools\aqs_v33\check_plan
 | T17 | DEV | T05 T09 T13 T15 | PASS | W02FIX6 | [把新假设与策略贯通到首个可重放的自主实验](#v33-t17) |
 | T18 | REAL | T12 T16 T17 | PENDING | - | [完成首次真实股票两轮探索 X-03](#v33-t18) |
 | T19 | DEV | T17 | PASS | fix2-20261222-233626 | [扩大研究空间并主动寻找反例](#v33-t19) |
-| T20 | DEV | T17 | PENDING | - | [记住研究结论及其适用边界](#v33-t20) |
+| T20 | DEV | T17 | PASS | t20-261223-0022 | [记住研究结论及其适用边界](#v33-t20) |
 | T21 | DEV | T15 T17 | PENDING | - | [处理跨轮试验次数及真正样本外验证](#v33-t21) |
 | T22 | DEV | T21 | PENDING | - | [八维评价、风险否决和研究停止](#v33-t22) |
 | T23 | DEV | T19 T20 T22 | PENDING | - | [补齐 R2-01 的跨角色调度缺口](#v33-t23) |

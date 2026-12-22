@@ -80,6 +80,16 @@ def _v2_mock(request, messages):
                 selected = choice[0]
                 if not required and choice[1] == "RETEST":
                     act = "REPLICATE"
+        memory_refs = [parent] if parent else []
+        if selected and not required:
+            for lesson in context.get("reviewed_memory", ()):
+                if lesson["topic"] == selected:
+                    memory_refs.append(lesson["memory_id"])
+                    if lesson["cause"] == "SUCCESS":
+                        act = "REPLICATE"
+                    else:
+                        selected, act = None, "WAIT_NEW_DATA"
+                    break
         body = {
             "decision_id": f"DEC-V33-R{request.round_no}", "action": act,
             "selected_ref": selected, "alternatives": topics,
@@ -87,7 +97,7 @@ def _v2_mock(request, messages):
                 topic: {"code": "LOWER_NOVELTY", "detail": "Keep parent" if required else "Lower volume/price rank"}
                 for topic in topics if topic != selected
             },
-            "memory_refs": [parent] if parent else [],
+            "memory_refs": memory_refs,
             "expected_information": 0.5, "cost_ceiling": 0.0,
             "change_from_parent": "Use full holding horizon" if required else None,
         }

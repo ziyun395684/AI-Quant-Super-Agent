@@ -1,6 +1,12 @@
 # AI Quant Super Agent — 开发接管检查点
 
-## 最新接管检查点（2026-12-23 W03 T19 第二次专项修复）
+## 最新接管检查点（2026-12-23 W03 T20）
+
+研究记忆、权限与多代失效，基线 262f8b1。本地 DEV 及内部独立复核通过，52 项定向、582 项受影响回归通过。重点核对直接父档纠错、已领取任务失效与 A00 决策依据。 按夜间授权继续 T21，T20 等待统一主审。
+
+[交接与提交](../artifacts/v33/T20/t20-261223-0022/HANDOFF.md) · [收据](../artifacts/v33/T20/t20-261223-0022/result.json) · [批次记录](../artifacts/v33/W03/T20-T23/BATCH.md)。仅 LAB_OFFLINE，未覆盖正式审计或 REAL。本地证据未随 Git 分发，缺失时标记不可独立核验。
+
+## 历史检查点（2026-12-23 W03 T19 第二次专项修复）
 
 基线 `develop@b9a34e2`。[主审](../artifacts/v33/REVIEW-b9a34e2/REVIEW.md)保留 T19-02 至 T19-05 关闭。本轮仅修复 T19-01A、01B、01C，DEV 本地通过，等待主审复验。[交接与提交 SHA](../artifacts/v33/T19/fix2-20261222-233626/HANDOFF.md) · [收据](../artifacts/v33/T19/fix2-20261222-233626/result.json) · [内部复核](../artifacts/v33/T19/fix2-20261222-233626/audit/REVIEW.md)
 

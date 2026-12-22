@@ -14,6 +14,7 @@ import re
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
+from datetime import datetime
 from hashlib import sha256
 from time import monotonic
 
@@ -226,6 +227,55 @@ def _validate_host(
     return body
 
 
+def _reviewed_topics(context, refs):
+    """Validate the bounded A09 projection again when parsing frozen A00 evidence."""
+    items = context["reviewed_memory"]
+    fields = {
+        "memory_id",
+        "source",
+        "topic",
+        "cause",
+        "counterexample",
+        "retest",
+        "end",
+        "visible_at",
+        "consumed_oos",
+    }
+    topics = {}
+    try:
+        if type(items) is not list or not 1 <= len(items) <= 3:
+            raise ValueError
+        cutoff = datetime.fromisoformat(context["decision_time"])
+        offered = {row["topic_ref"] for row in context["opportunities"]}
+        for item in items:
+            if type(item) is not dict or set(item) != fields:
+                raise ValueError
+            source, key = item["source"], item["memory_id"]
+            end = datetime.fromisoformat(item["end"])
+            visible = datetime.fromisoformat(item["visible_at"])
+            if (
+                not re.fullmatch("[0-9a-f]{64}", source)
+                or key != "KM" + source[:30].upper()
+                or key not in refs
+                or key in topics
+                or item["topic"] not in offered
+                or item["cause"]
+                not in {"COST", "SAMPLE", "SIGNAL", "EXECUTION", "REGIME", "NO_FILL", "SUCCESS"}
+                or any(
+                    not isinstance(item[k], str) or not item[k].strip() or len(item[k]) > 160
+                    for k in ("counterexample", "retest")
+                )
+                or type(item["consumed_oos"]) is not bool
+                or not end <= visible <= cutoff
+                or (item["consumed_oos"] and end >= cutoff)
+            ):
+                raise ValueError
+            topics[key] = item["topic"]
+    except (KeyError, TypeError, ValueError):
+        raise ResearchRoleV2Rejected("invalid reviewed summary", "INVALID_FIELD") from None
+    return topics
+
+
 def validate_decision(
     role: AgentId,
     body: object,
@@ -295,6 +345,13 @@ def validate_decision(
                 "decision action violates round policy", "ACTION_NOT_ALLOWED"
             )
         parent = context.get("parent_ref")
+        if "reviewed_memory" in context:
+            topics = _reviewed_topics(context, refs)
+            for key in decision.memory_refs:
+                if key != parent and (
+                    key not in topics or (not abstain and topics[key] != decision.selected_ref)
+                ):
+                    raise ResearchRoleV2Rejected("memory topic mismatch", "INVALID_FIELD")
         if type(parent) is str and parent not in decision.memory_refs:
             raise ResearchRoleV2Rejected(
                 "round decision must cite parent ref", "MISSING_PARENT_REF"

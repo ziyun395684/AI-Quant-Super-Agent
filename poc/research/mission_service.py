@@ -96,6 +96,7 @@ class LabHostScope:
     v2_call_gate: object | None = None
     v2_permit: object | None = None
     explore: bool = False
+    reviewed_memory: Path | None = None
 
     def search_enabled(self, limits) -> bool:
         return self.explore or len(self.symbols) > min(3, limits.candidate_count)
@@ -126,6 +127,8 @@ class LabHostScope:
         ]
         if self.explore:
             value.append("StockScreening.v1")
+        if self.reviewed_memory is not None:
+            value.append(["ReviewedMemory.v1",str(self.reviewed_memory.resolve())])
         return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
@@ -452,6 +455,7 @@ class MissionService:
             call_role=call_role, memory_database=scope.memory_database,
             pool_ref=scope.pool_ref, execution_ref=scope.execution_ref,
             evaluation_ref=scope.evaluation_ref, explore=scope.search_enabled(spec.limits),
+            reviewed_memory=scope.reviewed_memory,
         )
 
     def start(self, spec: MissionSpec) -> dict:

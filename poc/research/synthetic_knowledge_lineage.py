@@ -1,9 +1,12 @@
 """Persist synthetic knowledge dependencies with point-in-time invalidation."""
 
+import json
 import re
 import sqlite3
 from contextlib import closing
 from datetime import UTC, datetime
+from graphlib import TopologicalSorter
+from hashlib import sha256
 from pathlib import Path
 
 
@@ -42,6 +45,10 @@ class SyntheticKnowledgeLineage:
                     node TEXT PRIMARY KEY NOT NULL REFERENCES synthetic_knowledge_nodes(id),
                     invalidated_at TEXT NOT NULL, reason_ref TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS synthetic_knowledge_expiries (
+                    node TEXT PRIMARY KEY NOT NULL REFERENCES synthetic_knowledge_nodes(id),
+                    expires_at TEXT NOT NULL
+                );
                 """
             )
 
@@ -61,27 +68,7 @@ class SyntheticKnowledgeLineage:
             raise LineageConflict("self-reference or duplicate source")
         with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
-            exists = conn.execute(
-                "SELECT available_at FROM synthetic_knowledge_nodes WHERE id = ?", (node,)
-            ).fetchone()
-            if exists is not None:
-                previous = conn.execute(
-                    "SELECT source FROM synthetic_knowledge_edges WHERE node = ? ORDER BY source",
-                    (node,),
-                ).fetchall()
-                if exists != (timestamp,) or tuple(row[0] for row in previous) != tuple(
-                    sorted(sources)
-                ):
-                    raise LineageConflict("existing synthetic lineage differs")
-                return
-            for source in sources:
-                if self._availability(conn, source) > timestamp:
-                    raise LineageConflict("dependency was unavailable at the derived node's time")
-            conn.execute("INSERT INTO synthetic_knowledge_nodes VALUES (?, ?)", (node, timestamp))
-            conn.executemany(
-                "INSERT INTO synthetic_knowledge_edges VALUES (?, ?)",
-                ((node, source) for source in sources),
-            )
+            _register(conn, node, sources, timestamp)
 
     def invalidate(self, node: str, reason_ref: str, *, at: datetime) -> None:
         _ref(node)
@@ -102,27 +89,13 @@ class SyntheticKnowledgeLineage:
             ).fetchone()
             if existing != (timestamp, reason_ref):
                 raise LineageConflict("existing invalidation differs")
+            _block_dependents(conn, node, reason_ref, timestamp)
 
     def reusable(self, node: str, *, as_of: datetime) -> bool:
         _ref(node)
         timestamp = _time(as_of)
         with closing(self._connect()) as conn:
-            row = conn.execute(
-                """
-                WITH RECURSIVE upstream(id) AS (
-                    SELECT id FROM synthetic_knowledge_nodes WHERE id = ? AND available_at <= ?
-                    UNION
-                    SELECT edge.source FROM synthetic_knowledge_edges AS edge
-                    JOIN upstream ON upstream.id = edge.node
-                )
-                SELECT EXISTS (SELECT 1 FROM upstream) AND NOT EXISTS (
-                    SELECT 1 FROM upstream JOIN synthetic_knowledge_invalidations AS invalid
-                    ON invalid.node = upstream.id WHERE invalid.invalidated_at <= ?
-                )
-                """,
-                (node, timestamp, timestamp),
-            ).fetchone()
-        return bool(row[0])
+            return _reusable(conn, node, timestamp)
 
     def affected(self, node: str, *, as_of: datetime) -> tuple[str, ...]:
         """Find the recorded invalidation's visible downstream dependents."""
@@ -154,3 +127,206 @@ class SyntheticKnowledgeLineage:
         if found is None:
             raise LineageConflict("unknown synthetic dependency")
         return found[0]
+
+
+def _register(
+    conn: sqlite3.Connection,
+    node: str,
+    sources: tuple[str, ...],
+    timestamp: str,
+    *,
+    existing_only: bool = False,
+) -> None:
+    exists = conn.execute(
+        "SELECT available_at FROM synthetic_knowledge_nodes WHERE id = ?", (node,)
+    ).fetchone()
+    if exists is not None:
+        previous = conn.execute(
+            "SELECT source FROM synthetic_knowledge_edges WHERE node = ? ORDER BY source",
+            (node,),
+        ).fetchall()
+        if exists[0] != timestamp or tuple(row[0] for row in previous) != tuple(sorted(sources)):
+            raise LineageConflict("existing synthetic lineage differs")
+        return
+    if existing_only:
+        raise LineageConflict("missing recorded synthetic lineage")
+    for source in sources:
+        if SyntheticKnowledgeLineage._availability(conn, source) > timestamp:
+            raise LineageConflict("dependency was unavailable at the derived node's time")
+        if not _reusable(conn, source, timestamp):
+            raise LineageConflict("invalidated upstream dependency")
+    conn.execute("INSERT INTO synthetic_knowledge_nodes VALUES (?, ?)", (node, timestamp))
+    conn.executemany(
+        "INSERT INTO synthetic_knowledge_edges VALUES (?, ?)",
+        ((node, source) for source in sources),
+    )
+
+
+def _reusable(conn: sqlite3.Connection, node: str, timestamp: str) -> bool:
+    row = conn.execute(
+        """
+        WITH RECURSIVE upstream(id) AS (
+            SELECT id FROM synthetic_knowledge_nodes WHERE id = ? AND available_at <= ?
+            UNION
+            SELECT edge.source FROM synthetic_knowledge_edges AS edge
+            JOIN upstream ON upstream.id = edge.node
+        )
+        SELECT EXISTS (SELECT 1 FROM upstream) AND NOT EXISTS (
+            SELECT 1 FROM upstream JOIN synthetic_knowledge_invalidations AS invalid
+            ON invalid.node = upstream.id WHERE invalid.invalidated_at <= ?
+        ) AND NOT EXISTS (
+            SELECT 1 FROM upstream JOIN synthetic_knowledge_expiries AS expiry
+            ON expiry.node = upstream.id WHERE expiry.expires_at <= ?
+        )
+        """,
+        (node, timestamp, timestamp, timestamp),
+    ).fetchone()
+    return bool(row[0])
+
+
+def research_node(kind: str, key: str) -> str:
+    """Namespace local queue identities within the synthetic graph."""
+    return "SYNTH-" + kind + "-" + sha256(key.encode()).hexdigest()[:44].upper()
+
+
+def _parent_nodes(memory_id: str, parents: tuple[str, ...]) -> tuple[str, ...]:
+    if (
+        type(parents) is not tuple
+        or len(parents) > 64
+        or any(type(key) is not str or not re.fullmatch(r"KM[0-9A-F]{30}", key) for key in parents)
+        or memory_id in parents
+        or len(set(parents)) != len(parents)
+    ):
+        raise LineageConflict("invalid origin dependencies")
+    return tuple(research_node("M", key) for key in parents)
+
+
+def register_origin(
+    conn: sqlite3.Connection,
+    memory_id: str,
+    source: str,
+    now: datetime,
+    expires_at: datetime,
+    parents: tuple[str, ...] = (),
+    prior_round: str | None = None,
+) -> None:
+    if prior_round:
+        parents = tuple(dict.fromkeys((*parents, "KM" + prior_round[:30].upper())))
+    timestamp = _time(now)
+    origin = research_node("S", source)
+    _register(conn, origin, _parent_nodes(memory_id, parents), timestamp)
+    _register(conn, research_node("M", memory_id), (origin,), timestamp)
+    conn.execute(
+        "INSERT INTO synthetic_knowledge_expiries VALUES (?,?)",
+        (research_node("M", memory_id), _time(expires_at)),
+    )
+
+
+def origin_valid(conn: sqlite3.Connection, memory_id: str, now: datetime, source: str) -> bool:
+    """Verify every live edge against the sealed archive, including shared ancestors.
+
+    Unlike historical inspection via reusable(), a revocation is final for live
+    consumption even when a caller supplies an earlier execution clock.
+    """
+    timestamp = _time(now)
+    pending = [memory_id]
+    private = set()
+    graph = {}
+    try:
+        while pending:
+            key = pending.pop()
+            if key in graph:
+                continue
+            row = conn.execute(
+                "SELECT content, experiment_digest, source_digest, created_at, status "
+                "FROM synthetic_memories WHERE memory_id=?",
+                (key,),
+            ).fetchone()
+            if not row or sha256(row[0].encode()).hexdigest() != row[1]:
+                return False
+            data = json.loads(row[0])
+            if (
+                data["memory_id"] != key
+                or data["source"] != row[2]
+                or (key == memory_id and source != row[2])
+                or (
+                    key != memory_id
+                    and row[4] != "VALID"
+                    and not (key in private and row[4] == "PENDING")
+                )
+                or row[3] > timestamp
+                or type(data["parents"]) is not list
+            ):
+                return False
+            parents = tuple(data["parents"])
+            # A predecessor is only a same-chain fact. It never grants a shared read.
+            if previous := data.get("prior_round"):
+                predecessor = "KM" + previous[:30].upper()
+                private.add(predecessor)
+                parents = tuple(dict.fromkeys((*parents, predecessor)))
+            node, origin = research_node("M", key), research_node("S", row[2])
+            _register(conn, node, (origin,), row[3], existing_only=True)
+            _register(conn, origin, _parent_nodes(key, parents), row[3], existing_only=True)
+            expiry = conn.execute(
+                "SELECT expires_at FROM synthetic_knowledge_expiries WHERE node=?", (node,)
+            ).fetchone()
+            if not expiry or expiry[0] != data["expires_at"]:
+                return False
+            if expiry[0] <= timestamp:
+                invalidate_node(conn, node, "EXPIRED", datetime.fromisoformat(expiry[0]))
+                return False
+            if conn.execute(
+                "SELECT 1 FROM synthetic_knowledge_invalidations WHERE node IN (?,?)",
+                (origin, node),
+            ).fetchone():
+                return False
+            graph[key] = parents
+            pending.extend(parents)
+        # A repeated ancestor in a diamond is legal. A back edge is not.
+        TopologicalSorter(graph).prepare()
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return False
+    return True
+
+
+def propagate_invalidation(
+    conn: sqlite3.Connection, memory_id: str, reason: str, now: datetime
+) -> None:
+    """Run in the same transaction as the memory transition."""
+    invalidate_node(conn, research_node("M", memory_id), reason, now)
+
+
+def invalidate_node(conn: sqlite3.Connection, node: str, reason: str, now: datetime) -> None:
+    timestamp = _time(now)
+    if SyntheticKnowledgeLineage._availability(conn, node) > timestamp:
+        raise LineageConflict("invalidation precedes source availability")
+    conn.execute(
+        "INSERT OR IGNORE INTO synthetic_knowledge_invalidations VALUES(?, ?, ?)",
+        (node, timestamp, research_node("R", reason)),
+    )
+    _block_dependents(conn, node, reason, timestamp)
+
+
+def _block_dependents(conn: sqlite3.Connection, node: str, reason: str, timestamp: str) -> None:
+    if conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='research_candidates'"
+    ).fetchone():
+        conn.execute(
+            """
+            WITH RECURSIVE affected(id) AS (
+                SELECT ?
+                UNION SELECT e.node FROM synthetic_knowledge_edges e JOIN affected ON e.source=affected.id
+            )
+            UPDATE research_candidates SET blocked_at=?, reason=?
+            WHERE node IN (SELECT id FROM affected) AND blocked_at IS NULL
+        """,
+            (node, timestamp, reason),
+        )
+        conn.execute(
+            """
+            UPDATE research_queue SET status='BLOCKED', updated_at=?
+            WHERE candidate_id IN (SELECT candidate_id FROM research_candidates WHERE blocked_at IS NOT NULL)
+            AND status IN ('PENDING','CLAIMED','EXECUTING')
+        """,
+            (timestamp,),
+        )

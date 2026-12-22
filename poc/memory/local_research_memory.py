@@ -166,3 +166,114 @@ def search_local_memories(
         memory_type=memory_type,
         limit=limit,
     )
+
+
+def adopted_memories(archive):
+    return tuple(
+        key
+        for key in (archive["decision"] or {}).get("memory_refs", ())
+        if key.startswith("KM") and len(key) == 32
+    )
+
+
+def record_round_memory(memory, archive, source: str, *, parent=None) -> str:
+    """Project a committed, replayable round into a pending A09 observation."""
+    from datetime import timedelta
+
+    from poc.research.autonomous_mission import replay_frozen_round
+    from poc.research.opportunity_search import digest, scope_key
+
+    if archive["scope"] != "LAB_OFFLINE" or digest(archive) != source:
+        raise ResearchMemoryRejected("unbound round source")
+    if archive["previous_archive_digest"] != (digest(parent) if parent else None):
+        raise ResearchMemoryRejected("missing or different parent memory evidence")
+    replay_frozen_round(archive, parent=parent)
+    ancestors = adopted_memories(parent) if parent else ()
+    window = archive["window"]
+    result = archive["evaluation"]
+    decision = archive["decision"] or {}
+    topic = decision.get("selected_ref") or "UNSELECTED"
+    reason = archive["reason"]
+    consumed = bool(result)
+    cause = "INFRASTRUCTURE"
+    if (
+        archive["terminal_status"] == "BACKTESTED"
+        and (archive["disposition"] or {}).get("disposition") == "KEEP"
+    ):
+        summary = result["summary"]
+        net = Fraction(str(summary["net_return"]))
+        if not summary["fills"]:
+            cause = "NO_FILL"
+        elif net <= 0:
+            cause = "SIGNAL" if net < 0 else "SAMPLE"
+        else:
+            cause = "SUCCESS"
+    elif reason == "BUDGET_EXHAUSTED":
+        cause = "BUDGET"
+    elif archive["terminal_status"] in ("NO_OP", "CANCELLED"):
+        cause = "CANCELLED"
+
+    now = datetime.now(UTC)
+    end = datetime.fromisoformat((window["oos"] if consumed else window["train"])[-1])
+    return memory.publish(
+        source=source,
+        kind=MemoryType.EXPERIMENT,
+        scope=scope_key(
+            archive["pool_ref"], archive["execution_ref"], archive["evaluation_scope_ref"]
+        ),
+        topic=topic,
+        cause=cause,
+        start=datetime.fromisoformat(window["train"][0]),
+        end=end,
+        visible_at=end,
+        now=now,
+        expires_at=now + timedelta(days=30),
+        counterexample="Net loss or no fills in a new window"
+        if cause == "SUCCESS"
+        else "Evidence in a disjoint window may disagree",
+        retest="New unconsumed window with the same execution rules",
+        versions=tuple(
+            filter(
+                None,
+                (
+                    archive["schema"],
+                    archive["hypothesis_key"],
+                    (archive["strategy"] or {}).get("artifact_digest"),
+                ),
+            )
+        ),
+        consumed_oos=consumed,
+        parents=tuple(dict.fromkeys((*ancestors, *adopted_memories(archive)))),
+        parent_cutoff=datetime.fromisoformat(window["cutoff"]),
+        prior_round=archive["previous_archive_digest"],
+    )
+
+
+def reviewed_context(memory, scope, context, cutoff, max_bytes):
+    """Pass one bounded structured lesson per nomination, never the archived text."""
+    now = datetime.now(UTC)
+    items = []
+    for offer in context["opportunities"]:
+        for row in memory.search(
+            actor="A00", scope=scope, topic=offer["topic_ref"], research_at=cutoff, now=now, limit=1
+        ):
+            item = {
+                k: row[k]
+                for k in (
+                    "memory_id",
+                    "source",
+                    "topic",
+                    "cause",
+                    "counterexample",
+                    "retest",
+                    "end",
+                    "visible_at",
+                    "consumed_oos",
+                )
+            }
+            probe = {**context, "reviewed_memory": [*items, item]}
+            if len(json.dumps(probe, sort_keys=True, separators=(",", ":")).encode()) <= max_bytes:
+                items.append(item)
+    if items:
+        context["reviewed_memory"] = items
+    return tuple(item["memory_id"] for item in items)

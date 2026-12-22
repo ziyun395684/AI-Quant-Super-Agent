@@ -1,3 +1,9 @@
+## 2026-12-23 — W03 T20 研究记忆、权限与多代失效
+
+A09 归档生成有来源的待审记录。通过 A06 合成审核后，A00 在新窗口将同一机会由 NEW_TOPIC 改为 REPLICATE。撤权与纠错穿透直接父档、跨代候选和排队任务。 52 项定向和 582 项去重回归通过，内部复核、Ruff lint、OpenSpec strict 通过。整文件格式仍有 4 份基线文件未过。仅离线合成 DEV，真实外发和费用为 0。按夜间授权继续 T21，T20 等待统一主审。
+
+[交接](artifacts/v33/T20/t20-261223-0022/HANDOFF.md) · [收据](artifacts/v33/T20/t20-261223-0022/result.json) · [业务证据](artifacts/v33/T20/t20-261223-0022/run/Iproof/chain.json) · [独立复核](artifacts/v33/T20/t20-261223-0022/audit/REVIEW.md)
+
 ## 2026-12-23 — W03 T19 第二次专项修复
 
 [主审](artifacts/v33/REVIEW-b9a34e2/REVIEW.md)对 `b9a34e2` 判定 RECHECK。T19-02 至 T19-05 已关闭。本轮仅处理 T19-01A、01B、01C，本地 DEV 与内部独立复核通过，停在 T19 等待主审。[交接](artifacts/v33/T19/fix2-20261222-233626/HANDOFF.md) · [收据](artifacts/v33/T19/fix2-20261222-233626/result.json) · [执行链](artifacts/v33/T19/fix2-20261222-233626/run/chain.json) · [独立复核](artifacts/v33/T19/fix2-20261222-233626/audit/REVIEW.md)

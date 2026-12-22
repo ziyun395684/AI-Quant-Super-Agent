@@ -15,10 +15,11 @@ import json
 import re
 import sqlite3
 from collections.abc import Callable, Mapping
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from decimal import DecimalException
 from fractions import Fraction
+from functools import partial
 from hashlib import sha256
 from pathlib import Path
 from time import time
@@ -889,6 +890,7 @@ class AutonomousMission:
         execution_ref: str,
         evaluation_ref: str,
         explore: bool = False,
+        reviewed_memory: Path | None = None,
     ) -> None:
         if model_source not in ("MOCK", "TEST_TRANSPORT") or not callable(call_role):
             raise ValueError("V2 requires an explicit controlled role adapter")
@@ -898,6 +900,7 @@ class AutonomousMission:
         self._model_source, self._call_role = model_source, call_role
         self._memory_database = memory_database
         self._explore = explore
+        self._reviewed = reviewed_memory
         self._research_scope = discovery.scope_key(pool_ref, execution_ref, evaluation_ref)
         self._pool_ref, self._execution_ref, self._evaluation_ref = (
             pool_ref, execution_ref, evaluation_ref,
@@ -905,6 +908,11 @@ class AutonomousMission:
         self._dispatcher = SyntheticAgentDispatcher(journal)
         self._tag = sha256(mission_id.encode()).hexdigest()[:10]
         self._db = Path(journal.engine.url.database or "")
+        if self._reviewed is not None and self._reviewed.resolve() in {
+            self._db.resolve(), Path(self._memory_database or self._db).resolve(),
+            self._store.path.resolve(),
+        }:
+            raise ValueError("reviewed memory requires its own authority")
 
     # -- persistence ---------------------------------------------------------
     def _authority(self):
@@ -965,6 +973,30 @@ class AutonomousMission:
             return None
         return archive
 
+    def _memory_dependencies(self, archive):
+        """A prior decision is not a new authorization to rely on withdrawn facts."""
+        if self._reviewed is None:
+            return ()
+        from poc.memory.local_research_memory import adopted_memories
+        from poc.memory.synthetic_store import ReviewedMemory
+
+        keys = adopted_memories(archive)
+        try:
+            memory = ReviewedMemory(self._reviewed)
+            self._check_prior(memory, _hex(_canon(archive)), self._windows[1][0][-1])
+            with closing(sqlite3.connect(self._reviewed)) as conn:
+                conn.execute("BEGIN")
+                for key in keys:
+                    memory.require(
+                        key, actor="A00", scope=self._research_scope,
+                        research_at=datetime.fromisoformat(archive["window"]["cutoff"]),
+                        now=datetime.now(UTC), connection=conn,
+                    )
+                conn.rollback()  # status probes do not record a new adoption
+        except (ValueError, sqlite3.Error):
+            return None
+        return keys
+
     def status(self):
         from poc.research.lab_mission import MissionState
 
@@ -985,6 +1017,8 @@ class AutonomousMission:
                 return MissionState("FAILED", reason, task_id)
             if int(last["round_no"]) >= self._limits.rounds:
                 return MissionState("COMPLETED", "", task_id)
+            if self._memory_dependencies(archive) is None:
+                return MissionState("BLOCKED", "MEMORY_DEPENDENCY_INVALID", task_id)
             return MissionState("RUNNING", "", task_id)
         if status == "NO_OP":
             return MissionState("WAITING", reason, None)
@@ -998,6 +1032,8 @@ class AutonomousMission:
             if not can_repair_strategy(archive):
                 return MissionState("FAILED", reason, task_id)
             if int(last["round_no"]) < self._limits.rounds:
+                if self._memory_dependencies(archive) is None:
+                    return MissionState("BLOCKED", "MEMORY_DEPENDENCY_INVALID", task_id)
                 return MissionState("RUNNING", "", task_id)
         return MissionState("FAILED", reason, task_id)
 
@@ -1076,6 +1112,11 @@ class AutonomousMission:
                     "parent_decision": archive.get("decision"),
                     "parent_strategy": archive.get("strategy"),
                 }
+        if parent and self._reviewed is not None:
+            inherited = self._memory_dependencies(archive)
+            if inherited is None:
+                return self.status()
+            parent["inherited"] = inherited
         if parent and self._explore:
             previous = archive["exploration"]
             if previous["capability_request"]:
@@ -1107,7 +1148,7 @@ class AutonomousMission:
         prev_digest = parent_ref or _hex(f"v33:{self._mission_id}:r{round_no}:seed")
         nodes: list[dict[str, object]] = []
         calls: list[dict[str, object]] = []
-        stage: dict[str, object] = {}
+        stage: dict[str, object] = {"adopted": (parent or {}).get("inherited", ())}
         if self._explore:
             stage["exploration"] = {
                 "pool": sorted(self._symbols), "screening": None, "history": {},
@@ -1170,8 +1211,14 @@ class AutonomousMission:
             )
             node_record["refs"] = None
             try:
-                digest, summary, role_output, refs, context = self._execute_node(
-                    key, round_no, seq, task_id, train, oos, parent, stage, calls, lineage_db
+                execute = partial(
+                    self._execute_node, key, round_no, seq, task_id, train, oos,
+                    parent, stage, calls, lineage_db,
+                )
+
+                digest, summary, role_output, refs, context = self._memory_guard(
+                    task_id, train[-1], () if key == "decision" else stage["adopted"],
+                    execute, None if key == "decision" else parent_ref,
                 )
                 result = TaskExecutionResult(
                     ok=True, digest=digest, summary=summary[:2000],
@@ -1345,7 +1392,7 @@ class AutonomousMission:
         else:
             terminal_status, reason, codes, top_task = aborted
         try:
-            self._publish_round(
+            archive, archive_digest = self._publish_round(
                 round_no=round_no, status=terminal_status, reason=reason, codes=codes,
                 top_task=top_task, parent=parent, nodes=nodes, calls=calls, stage=stage,
                 train=train, oos=oos, lineage_db=lineage_db,
@@ -1353,6 +1400,15 @@ class AutonomousMission:
         except Exception:
             self._mark_publish_failed(round_no, top_task, nodes)
             raise
+        if self._reviewed is not None:
+            from poc.memory.local_research_memory import record_round_memory
+            from poc.memory.synthetic_store import ReviewedMemory
+
+            previous = self._archive(round_no - 1, parent["archive_digest"]) if parent else None
+            record_round_memory(
+                ReviewedMemory(self._reviewed), archive, archive_digest,
+                parent=previous["archive"] if previous else None,
+            )
 
     def _mark_publish_failed(
         self, round_no: int, top_task: str | None, nodes: list[dict[str, object]]
@@ -1600,6 +1656,37 @@ class AutonomousMission:
         digest = _hex(_canon(body))
         return digest, f"OPPORTUNITIES:{len(nominations)}", body, refs, context
 
+    def _check_prior(self, memory, source, cutoff):
+        memory.private_fact(
+            "KM" + source[:30].upper(), actor="A09", scope=self._research_scope,
+            source=source, research_at=cutoff, now=datetime.now(UTC),
+        )
+
+    def _memory_guard(self, task_id, cutoff, memory_ids, action, prior=None):
+        if self._reviewed is None or not (memory_ids or prior):
+            return action()
+        from poc.memory.synthetic_store import ReviewedMemory
+        from poc.research.synthetic_invalidation_bridge import ResearchQueue
+
+        memory = ReviewedMemory(self._reviewed)
+
+        def guarded():
+            if prior:
+                self._check_prior(memory, prior, cutoff)
+            return action()
+
+        if not memory_ids:
+            with closing(sqlite3.connect(self._reviewed)) as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                return guarded()
+        queue = ResearchQueue(self._reviewed, memory)
+        queue.enqueue(
+            task_id=task_id, candidate_id="C" + _hex(task_id)[:24], memory_ids=memory_ids,
+            scope=self._research_scope, research_at=cutoff, now=datetime.now(UTC),
+        )
+        queue.claim(task_id, now=datetime.now(UTC))
+        return queue.execute(task_id, now=datetime.now(UTC), action=guarded)
+
     def _node_decision(self, round_no, seq, task_id, train, parent, stage, calls):
         candidates = stage["candidates"]
         nominations = stage["nominations"]
@@ -1645,8 +1732,21 @@ class AutonomousMission:
             context["parent_reason"] = str(parent["reason"])
             if parent.get("feedback"):
                 context["parent_feedback"] = dict(parent["feedback"])
-        reply = self._model(
-            round_no, seq, task_id, AgentId.A00, refs, context, calls
+        available = ()
+        if self._reviewed is not None:
+            from poc.memory.local_research_memory import reviewed_context
+            from poc.memory.synthetic_store import ReviewedMemory
+            from poc.model_gateway.research_roles_v2 import MAX_CONTEXT_BYTES
+
+            available = reviewed_context(
+                ReviewedMemory(self._reviewed), self._research_scope, context,
+                train[-1], MAX_CONTEXT_BYTES,
+            )
+            refs += available
+        reply = self._memory_guard(
+            task_id, train[-1], tuple(dict.fromkeys((*stage["adopted"], *available))),
+            lambda: self._model(round_no, seq, task_id, AgentId.A00, refs, context, calls),
+            parent_ref,
         )
         body = reply.decision
         limits = ResourceLimits(
@@ -1655,6 +1755,9 @@ class AutonomousMission:
             max_memory_refs=4,
         )
         decision = research_decision_from_raw(body, allowed_refs=refs, resource_limits=limits)
+        stage["adopted"] = tuple(dict.fromkeys((
+            *stage["adopted"], *(key for key in decision.memory_refs if key in available),
+        )))
         stage.update(decision=body, decision_obj=decision, decision_action=decision.action)
         digest = _hex(_canon(body))
         if decision.action in ("NO_OP", "WAIT_NEW_DATA", "PAUSE", "STOP"):
@@ -2135,7 +2238,7 @@ class AutonomousMission:
     def _publish_round(
         self, *, round_no, status, reason, codes, top_task, parent, nodes, calls,
         stage, train, oos, lineage_db,
-    ) -> None:
+    ) -> tuple[dict, str]:
         ledger = {row["call_id"]: row for row in read_role_calls(self._control, self._mission_id)}
         for call in calls:
             row = ledger.get(str(call["call_id"]))
@@ -2341,3 +2444,4 @@ class AutonomousMission:
                     "fin": _iso(datetime.now(UTC)),
                 },
             )
+        return archive, archive_digest
