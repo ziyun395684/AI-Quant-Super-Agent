@@ -509,6 +509,23 @@ def replay_frozen_round(
         raise ValueError("invalid frozen evidence structure") from exc
 
 
+def _check_strategy_failure(archive, hypothesis, scope, spec):
+    """Check the deterministic compilation step shared by A05 and revision probes."""
+    reason = archive["reason"]
+    code, = archive["failure_codes"]
+    if (reason == "STRATEGY_REJECTED") != (code in _STRATEGY_REJECTION_CODES):
+        raise ValueError("frozen strategy failure class mismatch")
+    try:
+        strategy_runtime._compile_checked_spec(hypothesis, scope, spec)
+    except StrategyRuntimeRejected as exc:
+        if exc.code != code:
+            raise ValueError("frozen strategy failure code mismatch") from None
+    else:
+        # Runtime failures can occur after successful compilation, e.g. on seal.
+        if reason == "STRATEGY_REJECTED":
+            raise ValueError("frozen strategy passed scope checks")
+
+
 def _replay_frozen_round(archive, parent):
     if not isinstance(archive, Mapping):
         raise ValueError("frozen round archive must be a mapping")  # noqa: TRY004
@@ -549,47 +566,9 @@ def _replay_frozen_round(archive, parent):
         if "feedback" not in archive:
             raise ValueError("frozen archive missing feedback")
     check_window(archive, parent)
-    check_envelope(archive, _NODES, historical=historical)
+    validated = check_envelope(archive, _NODES, historical=historical)
     check_parent(archive, parent)
-    calls = archive.get("role_calls") or []
-    if not isinstance(calls, list):
-        raise ValueError("frozen role calls must be a list")  # noqa: TRY004
-    verified: list[dict[str, object]] = []
-    validated: dict[str, object] = {}
-    for call in calls:
-        if not isinstance(call, Mapping):
-            raise ValueError("frozen role call must be a mapping")  # noqa: TRY004
-        try:
-            role = AgentId(str(call["role"]))
-        except ValueError as exc:
-            raise ValueError("unknown frozen role") from exc
-        refs = tuple(call.get("refs") or ())
-        context = dict(call.get("context") or {})
-        status = call.get("status")
-        if status == "SETTLED":
-            raw = call.get("raw")
-            if type(raw) is not str or _hex(raw) != call.get("response_digest"):
-                raise ValueError("frozen response digest mismatch")
-            try:
-                body = json.loads(raw)
-                outcome = validate_decision(role, body, refs, context)
-            except (
-                ResearchRoleV2Rejected,
-                HypothesisContractRejected,
-                InvalidStrategySpec,
-                TypeError,
-                ValueError,
-                KeyError,
-            ) as exc:
-                raise ValueError(f"frozen role output rejected: {exc}") from None
-            if role.value in validated:
-                raise ValueError("duplicate frozen role call")
-            if _canon(outcome) != _canon(call.get("decision")):
-                raise ValueError("frozen role decision mismatch")
-            validated[role.value] = outcome
-        elif status != "REJECTED":
-            raise ValueError("unknown frozen role call status")
-        verified.append(dict(call))
+    verified = [dict(call) for call in archive["role_calls"]]
     for key, role in (
         ("opportunity", "A01"), ("decision", "A00"),
         ("hypothesis", "A02"), ("disposition", "A09"),
@@ -657,6 +636,10 @@ def _replay_frozen_round(archive, parent):
             raise ValueError("frozen protocol evaluation ref mismatch")
         if protocol.get("strategy_ref") != _hex(f"v33-strategy:{expected_protocol_id}"):
             raise ValueError("frozen protocol strategy ref mismatch")
+    if archive["reason"] in ("STRATEGY_REJECTED", "STRATEGY_RUNTIME_ERROR") and "A04" in validated:
+        if hypothesis is None or protocol is None:
+            raise ValueError("frozen strategy failure lacks protocol")
+        _check_strategy_failure(archive, hypothesis, scope, validated["A04"])
     _verify_lineage_owner(archive, parent)
     if archive["reason"] == "NO_NEW_EVIDENCE":
         prior = (parent or {}).get("lineage_binding")
@@ -1413,6 +1396,10 @@ class AutonomousMission:
         except ResearchRoleV2Rejected as exc:
             record["error_code"] = exc.code
             record["raw"] = exc.raw
+            if exc.raw_hex is not None:
+                record["raw_hex"] = exc.raw_hex
+            if exc.rejected_usage is not None:
+                record["rejected_usage"] = exc.rejected_usage
             calls.append(record)
             raise
         record.update(

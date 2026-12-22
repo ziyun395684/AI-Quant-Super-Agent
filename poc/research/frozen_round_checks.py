@@ -6,13 +6,26 @@ Externally retained digests must be checked by the caller at the trust boundary.
 
 import json
 import re
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from fractions import Fraction
 from hashlib import sha256
 from itertools import pairwise
 
 from poc.data.synthetic_ohlcv import FrozenOHLCV
-from poc.model_gateway.research_roles_v2 import RoleRequestV2
+from poc.model_gateway.lab_roles import _identifier
+from poc.model_gateway.offline import Usage
+from poc.model_gateway.research_roles_v2 import (
+    MAX_RESPONSE,
+    ResearchRoleV2Rejected,
+    RoleRequestV2,
+    _parse,
+    messages_for,
+    mock_usage_valid,
+    reservation_refusal,
+    role_reservation,
+)
+from poc.model_gateway.role_router import messages_digest
 from poc.research.hypothesis_contract import nominated_opportunities
 from poc.research.mission_spec import MissionLimits
 from poc.scheduler.agent_roster import AgentId
@@ -460,9 +473,28 @@ def _check_terminal(archive):
                 "unknown fault digest",
             )
         if reason in ("STRATEGY_REJECTED", "STRATEGY_RUNTIME_ERROR", "ROLE_REJECTED"):
-            _require(last["summary"] == f"{reason}:{codes[0]}" and len(codes) == 1, "failure code")
+            if reason == "ROLE_REJECTED":
+                _require(last["owner"] in ("A01", "A00", "A02", "A09"), "rejected role owner")
+            else:
+                _require(last["owner"] in ("A04", "A05"), "strategy failure owner")
+            # The host and model nodes use the same deterministic task result.
+            _require(
+                isinstance(codes, list)
+                and len(codes) == 1
+                and re.fullmatch("[A-Z][A-Z0-9_]*", codes[0])
+                and last["summary"] == f"{reason}:{codes[0]}"
+                and last["result_digest"] == failure_result(last["summary"]).digest,
+                "failure code or digest",
+            )
         else:
             _require(codes == [reason], "failure code")
+            if reason == "BUDGET_EXHAUSTED":
+                _require(
+                    last["owner"] in ("A01", "A00", "A02", "A04", "A09")
+                    and last["summary"].startswith(reason + ":")
+                    and last["result_digest"] == failure_result(reason).digest,
+                    "budget failure",
+                )
         return
     _require(last["state"] == "SUCCEEDED", "terminal state")
     key = last["key"]
@@ -603,14 +635,6 @@ def _check_failed_call(archive, node, calls):
     role = node["owner"]
     reason = node["terminal_reason"]
     call = calls.get(role)
-    if reason in (
-        "ROLE_REJECTED",
-        "STRATEGY_REJECTED",
-        "STRATEGY_RUNTIME_ERROR",
-        "BUDGET_EXHAUSTED",
-    ):
-        failure = reason if reason == "BUDGET_EXHAUSTED" else node["summary"]
-        _require(node["result_digest"] == failure_result(failure).digest, "failed role digest")
     # A04 checks the two extra training runs before making a model request.
     if (
         role == "A04"
@@ -618,20 +642,162 @@ def _check_failed_call(archive, node, calls):
         and calls["A00"]["context"]["parent_reason"] == "BACKTEST_LOSS"
         and archive["limits"]["max_compute_runs"] < archive["round_no"] + 2
     ):
-        _require(reason == "BUDGET_EXHAUSTED" and call is None, "probe allowance")
+        _require(
+            reason == "BUDGET_EXHAUSTED"
+            and call is None
+            and node["summary"] == "BUDGET_EXHAUSTED:insufficient training probe allowance",
+            "probe allowance",
+        )
         return
     if reason == "UNKNOWN_FAULT" and call is None:
         return
     _require(call is not None, "missing failed role")
     if role == "A02" and archive["failure_codes"] == ["HYPOTHESIS_NOT_ALLOWED"]:
         _require(call["status"] == "SETTLED", "missing host-rejected proposal")
-    if call["status"] == "REJECTED":
+    if call["status"] == "SETTLED":
+        _require(reason != "BUDGET_EXHAUSTED", "settled over budget")
+
+
+def _check_rejected_call(archive, node, call, request, input_cap, refusal):
+    """Replay the rejection at its actual boundary without invoking a model."""
+    code = call["error_code"]
+    budget = code == "BUDGET_EXHAUSTED"
+    expected = "STRATEGY_REJECTED" if call["role"] == "A04" else "ROLE_REJECTED"
+    _require(
+        node["state"] == "FAILED"
+        and archive["reason"] == ("BUDGET_EXHAUSTED" if budget else expected)
+        and archive["failure_codes"] == [code]
+        and call["cost_minor"] == 0
+        and all(
+            call[k] is None
+            for k in (
+                "decision",
+                "model",
+                "call_ref",
+                "prompt_digest",
+                "response_digest",
+                "input_tokens",
+                "output_tokens",
+            )
+        ),
+        "rejected role receipt",
+    )
+    raw = call["raw"]
+    mock = call["model_source"] == "MOCK"
+    if "raw_hex" in call:
+        _require(not mock and isinstance(raw, str) and not budget, "wire response")
+        body = bytes.fromhex(call["raw_hex"])
         _require(
-            call["error_code"] == archive["failure_codes"][0] and call["decision"] is None,
-            "rejected role",
+            body.hex() == call["raw_hex"]
+            and body.decode("utf-8", errors="replace") == raw
+            and raw.encode("utf-8") != body,
+            "wire response encoding",
+        )
+    if "rejected_usage" in call:
+        _require(mock and code == "FIXTURE_ERROR" and isinstance(raw, str), "fixture refusal")
+        usage = call["rejected_usage"]
+        _require(
+            0 < len(raw.encode("utf8", errors="surrogatepass")) <= MAX_RESPONSE
+            and isinstance(usage, dict)
+            and (
+                not usage
+                or (
+                    set(usage)
+                    == {"input_tokens", "output_tokens", "cached_input_tokens", "other_units"}
+                    and not mock_usage_valid(Usage(**usage), input_cap)
+                )
+            ),
+            "invalid fixture usage",
+        )
+        return
+    if budget:
+        _require(raw is None, "budget response")
+        if refusal:
+            _require(node["summary"] == f"BUDGET_EXHAUSTED:{refusal}", "reservation failure")
+        else:
+            # The controlled adapter can also be stopped by its independent
+            # transport quota. Local call and token limits are reproducible.
+            detail = node["summary"].partition(":")[2]
+            _require(
+                not mock
+                and detail not in ("model call limit exhausted", "token budget exhausted")
+                and any(word in detail.lower() for word in ("budget", "cap exceeded", "quota")),
+                "unsubstantiated budget failure",
+            )
+        return
+    if raw is None:
+        allowed = {"INVALID_REQUEST", "DUPLICATE_CALL", "UNKNOWN_CALL"}
+        allowed.update(
+            {"FIXTURE_ERROR"} if mock else {"CALL_REJECTED", "CALL_UNSETTLED", "INVALID_PERMIT"}
+        )
+        _require(code in allowed, "missing rejected response")
+        return
+    _require(isinstance(raw, str), "rejected response type")
+    if "raw_hex" not in call:
+        body = raw.encode("utf-8", errors="surrogatepass")
+    _require(mock or len(body) <= MAX_RESPONSE, "transport response bounds")
+    if mock and (not body or len(body) > MAX_RESPONSE):
+        _require(code == "FIXTURE_ERROR", "fixture response bounds")
+        return
+    try:
+        _parse(request, body)
+    except ResearchRoleV2Rejected as exc:
+        _require(exc.code == code, "response rejection code")
+    else:
+        raise ValueError("frozen rejected response was valid")
+
+
+def _check_settled_call(archive, node, call, request, messages, input_cap):
+    _require(
+        call["error_code"] is None
+        and "rejected_usage" not in call
+        and "raw_hex" not in call
+        and call["cost_minor"] == 0
+        and call["prompt_digest"] == messages_digest(messages),
+        "settlement",
+    )
+    if node["state"] == "FAILED" and archive["reason"] in (
+        "STRATEGY_REJECTED",
+        "STRATEGY_RUNTIME_ERROR",
+    ):
+        _require(
+            archive["decision"]["action"] in ("REVISE", "CHANGE_METHOD")
+            and call["context"].get("parent_version") is not None,
+            "post-settlement strategy failure",
+        )
+    digest = call["response_digest"]
+    raw = call["raw"]
+    _require(type(raw) is str and sha256(raw.encode()).hexdigest() == digest, "response digest")
+    outcome = _parse(request, raw.encode())
+    _require(_digest(outcome) == _digest(call["decision"]), "role decision")
+    if call["model_source"] == "MOCK":
+        _require(
+            call["model"] == "aqs-mock-v2"
+            and mock_usage_valid(Usage(call["input_tokens"], call["output_tokens"]), input_cap)
+            and call["call_ref"] == f"v2-mock:{request.mission_id}:{call['call_id']}:{digest}",
+            "mock receipt",
         )
     else:
-        _require(reason != "BUDGET_EXHAUSTED", "settled over budget")
+        _require(
+            _identifier(call["model"])
+            and re.fullmatch(r"v2-role:[0-9a-f]{64}:[0-9a-f]{64}", call["call_ref"])
+            and call["call_ref"].endswith(":" + digest),
+            "transport receipt",
+        )
+    if node["state"] == "SUCCEEDED":
+        _require(
+            call["decision"] == node["role_output"]
+            and node["result_digest"] == _digest(call["decision"]),
+            "node decision",
+        )
+    if node["state"] == "SUCCEEDED" and not node["terminal_reason"]:
+        _require(node["context"] is not None, "missing node request")
+    if node.get("context") is not None:
+        _require(
+            node["context"] == call["context"] and node["refs"] == call["refs"],
+            "node request",
+        )
+    return outcome
 
 
 def check_envelope(archive, node_specs, *, historical):
@@ -681,12 +847,13 @@ def check_envelope(archive, node_specs, *, historical):
                 _require(set(digests) == {c["topic_ref"] for c in choices}, "pool topics")
         else:
             _require(digests is None, "unavailable pool")
+    calls = archive["role_calls"]
+    _require(isinstance(calls, list) and all(isinstance(c, Mapping) for c in calls), "role calls")
     _check_limits(archive)
     _check_terminal(archive)
     _check_windows(archive)
     _check_offers(archive)
     roles = [n["owner"] for n in nodes if n["owner"] in ("A01", "A00", "A02", "A04", "A09")]
-    calls = archive["role_calls"]
     _require([call["role"] for call in calls] == roles[: len(calls)], "role order")
     by_role = {c["role"]: c for c in calls}
     for n in nodes:
@@ -705,7 +872,10 @@ def check_envelope(archive, node_specs, *, historical):
                 any(c["task_id"] == n["task_id"] and c["status"] == "SETTLED" for c in calls),
                 "missing settled role",
             )
-    for call in calls:
+    validated = {}
+    reserved = 0
+    limits = MissionLimits(**archive["limits"])
+    for index, call in enumerate(calls):
         (node,) = [n for n in nodes if n["task_id"] == call["task_id"]]
         role = call["role"]
         _require(
@@ -726,21 +896,21 @@ def check_envelope(archive, node_specs, *, historical):
             call["context"],
         )
         _require(request.digest == call["request_digest"], "role request")
-        if call["status"] == "SETTLED":
-            _require(call["call_ref"].endswith(":" + call["response_digest"]), "role receipt")
-            if node["state"] == "SUCCEEDED":
-                _require(
-                    call["decision"] == node["role_output"]
-                    and node["result_digest"] == _digest(call["decision"]),
-                    "node decision",
-                )
-            if node["state"] == "SUCCEEDED" and not node["terminal_reason"]:
-                _require(node["context"] is not None, "missing node request")
-            if node.get("context") is not None:
-                _require(
-                    node["context"] == call["context"] and node["refs"] == call["refs"],
-                    "node request",
-                )
+        messages = messages_for(request)
+        cap, units = role_reservation(messages)
+        reserved += units
+        refusal = reservation_refusal(limits, index, reserved)
+        if not historical and refusal:
+            _require(
+                call["status"] == "REJECTED" and call["error_code"] == "BUDGET_EXHAUSTED",
+                "over-budget request",
+            )
+        if call["status"] == "REJECTED":
+            _check_rejected_call(archive, node, call, request, cap, refusal)
+        else:
+            _require(call["status"] == "SETTLED" and role not in validated, "role status")
+            validated[role] = _check_settled_call(archive, node, call, request, messages, cap)
+    return validated
 
 
 def check_parent(archive, parent):

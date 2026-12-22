@@ -13,7 +13,7 @@ import json
 import re
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from hashlib import sha256
 from time import monotonic
 
@@ -110,6 +110,8 @@ class ResearchRoleV2Rejected(RoleCallRejected):
         super().__init__(message)
         self.code = code
         self.raw: str | None = None
+        self.raw_hex: str | None = None
+        self.rejected_usage: dict[str, int] | None = None
 
 
 class RoleBudgetExhausted(RoleCallRejected):
@@ -497,10 +499,9 @@ class V2CallLedger:
             """),
                 {"mission": self._mission, "round": round_no},
             ).one()
-            if count >= self._limits.model_calls_per_round:
-                raise RoleBudgetExhausted("model call limit exhausted")
-            if units + reserved_units > self._limits.tokens_per_round:
-                raise RoleBudgetExhausted("token budget exhausted")
+            refusal = reservation_refusal(self._limits, count, units + reserved_units)
+            if refusal:
+                raise RoleBudgetExhausted(refusal)
             try:
                 written = conn.execute(
                     text("""
@@ -602,8 +603,27 @@ V2MockFixture = Callable[[RoleRequestV2, tuple[RoleMessage, ...]], Fixture]
 V2Permit = Callable[[RoleRequestV2, int, str], CallRequest]
 
 
-def _message_bounds(messages: tuple[RoleMessage, ...]) -> int:
-    return sum(len(message.content.encode("utf-8", errors="surrogatepass")) for message in messages)
+def role_reservation(messages: tuple[RoleMessage, ...]) -> tuple[int, int]:
+    """Input byte cap and units claimed before the response is known."""
+    cap = sum(len(m.content.encode("utf-8", errors="surrogatepass")) for m in messages)
+    return cap, (cap + MAX_RESPONSE + 3) // 4
+
+
+def reservation_refusal(limits: MissionLimits, count: int, projected_units: int) -> str | None:
+    if count >= limits.model_calls_per_round:
+        return "model call limit exhausted"
+    if projected_units > limits.tokens_per_round:
+        return "token budget exhausted"
+    return None
+
+
+def mock_usage_valid(usage: Usage, input_cap: int) -> bool:
+    return (
+        usage.input_tokens <= input_cap
+        and usage.output_tokens <= MAX_RESPONSE
+        and usage.cached_input_tokens == 0
+        and usage.other_units == 0
+    )
 
 
 class MockResearchRolesV2:
@@ -632,8 +652,7 @@ class MockResearchRolesV2:
             raise ResearchRoleV2Rejected("request scope differs from MOCK adapter", "INVALID_REQUEST")
         messages = messages_for(request)
         prompt_digest = messages_digest(messages)
-        input_cap = _message_bounds(messages)
-        reserved = (input_cap + MAX_RESPONSE + 3) // 4
+        input_cap, reserved = role_reservation(messages)
         self._ledger.reserve(
             round_no=request.round_no,
             call_id=request.call_id,
@@ -658,13 +677,14 @@ class MockResearchRolesV2:
                 not isinstance(raw, str)
                 or not 0 < len(raw) <= MAX_RESPONSE
                 or len(raw.encode("utf-8", errors="surrogatepass")) > MAX_RESPONSE
-                or not isinstance(usage, Usage)
-                or usage.input_tokens > input_cap
-                or usage.output_tokens > MAX_RESPONSE
-                or usage.cached_input_tokens != 0
-                or usage.other_units != 0
             ):
                 raise ResearchRoleV2Rejected("MOCK response or usage exceeds bounds", "FIXTURE_ERROR")
+            if not isinstance(usage, Usage) or not mock_usage_valid(usage, input_cap):
+                # A well-formed response may be refused before parsing. Never count
+                # these untrusted units as a settlement.
+                rejected = ResearchRoleV2Rejected("MOCK usage exceeds bounds", "FIXTURE_ERROR")
+                rejected.rejected_usage = asdict(usage) if isinstance(usage, Usage) else {}
+                raise rejected
             raw_bytes = raw.encode("utf-8", errors="surrogatepass")
             decision = _parse(request, raw_bytes)
             digest = _digest(raw_bytes)
@@ -680,7 +700,7 @@ class MockResearchRolesV2:
                     {"mission": self._mission, "call_id": request.call_id},
                 )
             if isinstance(exc, ResearchRoleV2Rejected):
-                if exc.raw is None:
+                if exc.raw is None and isinstance(raw, str):
                     exc.raw = raw
                 raise
             if isinstance(exc, (HypothesisContractRejected, InvalidStrategySpec)):
@@ -745,7 +765,7 @@ class ControlledResearchRolesV2:
         endpoint, revision = config_binding(original)
         messages = messages_for(request)
         prompt_digest = messages_digest(messages)
-        input_cap = _message_bounds(messages)
+        _, reserved = role_reservation(messages)
         payload = _encode(
             {
                 "schema": SCHEMA,
@@ -760,7 +780,6 @@ class ControlledResearchRolesV2:
             }
         )
         digest = _digest(payload)
-        reserved = (input_cap + MAX_RESPONSE + 3) // 4
         self._ledger.reserve(
             round_no=request.round_no,
             call_id=request.call_id,
@@ -815,7 +834,12 @@ class ControlledResearchRolesV2:
             message = str(exc)
             if isinstance(exc, ResearchRoleV2Rejected):
                 if exc.raw is None and raw is not None:
-                    exc.raw = raw.decode("utf-8", errors="replace")
+                    # Replacement characters lose the bytes that caused INVALID_JSON.
+                    try:
+                        exc.raw = raw.decode("utf-8")
+                    except UnicodeDecodeError:
+                        exc.raw = raw.decode("utf-8", errors="replace")
+                        exc.raw_hex = raw.hex()
                 raise
             if isinstance(exc, (HypothesisContractRejected, InvalidStrategySpec)):
                 rejected = ResearchRoleV2Rejected(message, getattr(exc, "code", "INVALID_OUTPUT"))
