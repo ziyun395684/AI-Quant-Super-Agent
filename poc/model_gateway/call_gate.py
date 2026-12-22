@@ -255,6 +255,19 @@ class CallResult:
     reason: str
 
 
+@dataclass(frozen=True, slots=True)
+class CallReference:
+    """Read-only reference. It cannot authorize, reserve, dispatch or settle a call."""
+
+    mission: str
+    intent_key: str
+    request_hash: str
+
+    @classmethod
+    def from_request(cls, request: CallRequest) -> CallReference:
+        return cls(request.mission, request.intent_key, _digest(request.metadata()))
+
+
 class CallGate:
     """Trusted host seam, no cross-file authority or actual provider enabled.
 
@@ -610,15 +623,21 @@ class CallGate:
         self.reserve(request, payload)
         return self.dispatch(request, payload)
 
-    def recorded_result(self, request: CallRequest) -> CallResult | None:
-        """Read this exact request after a lost return, without dispatch or settlement."""
+    def recorded_result(self, request: CallRequest | CallReference) -> CallResult | None:
+        """Read only the original authorized request, including after a host restart."""
+        ref = CallReference.from_request(request) if isinstance(request, CallRequest) else request
         query = select(calls).where(
-            calls.c.intent_key == request.intent_key,
-            calls.c.request_hash == _digest(request.metadata()),
+            calls.c.mission == ref.mission,
+            calls.c.intent_key == ref.intent_key,
+            calls.c.request_hash == ref.request_hash,
         )
         with self.engine.connect() as conn:
             row = conn.execute(query).mappings().first()
-        return self._result(row) if row is not None else None
+        if row is None:
+            return None
+        if _digest(json.loads(row["request_metadata"])) != ref.request_hash:
+            raise CallRejected("recorded request metadata mismatch")
+        return self._result(row)
 
     def _record_unknown(self, key: str) -> CallResult:
         with self._transaction() as conn:

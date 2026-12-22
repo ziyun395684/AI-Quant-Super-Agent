@@ -32,10 +32,10 @@ from poc.security.authz import Action, ServerAuthorizer
 from poc.security.control import OperationBlocked, SafetyControl, operation_mode
 
 
-def _archive_usage(result, interrupted):
+def _archive_usage(result, interrupted, gate):
     archives = [a["archive"] for a in result["archives"]]
     usage = result["usage"]
-    if interrupted or any(a.get("schema") == opportunity_search.LEGACY_SCHEMA for a in archives):
+    if interrupted or any(opportunity_search.legacy_usage_unknown(a) for a in archives):
         # The role ledger counts local reservations. Without complete transport
         # evidence those rows cannot attest sends or settled token totals.
         usage.update(
@@ -46,7 +46,10 @@ def _archive_usage(result, interrupted):
             output_tokens=None,
         )
         return
-    if not archives or any(a.get("schema") != opportunity_search.SCHEMA for a in archives):
+    if not archives or any(
+        a.get("schema") not in (opportunity_search.SCHEMA, opportunity_search.PREVIOUS_SCHEMA)
+        for a in archives
+    ):
         return
     totals = {}
     for archive in archives:
@@ -54,13 +57,17 @@ def _archive_usage(result, interrupted):
         for key, value in stats.items():
             if archive["exploration"]["stats"][key] != value:
                 raise ValueError("archive usage differs from transport evidence")
+        updates = opportunity_usage.reconcile_usage(archive, stats, gate)
+        if updates:
+            result.setdefault("reconciliations", []).extend(updates)
+        for key, value in stats.items():
             if key != "source":
                 totals[key] = totals.get(key, 0) + value
     if (totals["reservations"], totals["reserved_units"]) != (
         usage.get("model_calls", 0), usage.get("reserved_units", 0)
     ):
         raise ValueError("archive usage differs from reservation ledger")
-    usage.update(totals, model_calls=totals["calls"])
+    usage.update(totals, model_calls=None if totals["unknown_dispatches"] else totals["calls"])
 
 
 class MissionServiceError(ValueError):
@@ -428,13 +435,14 @@ class MissionService:
         if spec.model_source == "MOCK":
             roles = MockResearchRolesV2(
                 mode_control, fence=row.fence, mission_id=spec.mission_id,
-                limits=spec.limits, mock=scope.v2_mock,
+                limits=spec.limits, mock=scope.v2_mock, explore=scope.search_enabled(spec.limits),
             )
             call_role = roles.invoke
         else:
             roles = ControlledResearchRolesV2(
                 scope.v2_role_configs, scope.v2_call_gate, control=mode_control,
                 fence=row.fence, mission_id=spec.mission_id, limits=spec.limits,
+                explore=scope.search_enabled(spec.limits),
             )
             call_role = lambda request: roles.invoke(request, permit=scope.v2_permit)
         return AutonomousMission(
@@ -661,7 +669,9 @@ class MissionService:
                         break
         if self._pipeline == "AUTONOMOUS_V2" and scope.search_enabled(spec.limits):
             try:
-                _archive_usage(result, row.busy or row.reason == "TICK_INTERRUPTED")
+                _archive_usage(
+                    result, row.busy or row.reason == "TICK_INTERRUPTED", scope.v2_call_gate
+                )
             except (ValueError, KeyError, TypeError):
                 result.update(state="BLOCKED", reason="ARCHIVE_EVIDENCE_MISMATCH", archives=[])
         result["round_refs"] = [a["digest"] for a in result["archives"]]

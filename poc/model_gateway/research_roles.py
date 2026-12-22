@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from threading import Lock
 from time import monotonic
@@ -152,9 +152,19 @@ class FixtureRoleTransport:
         self._lock = Lock()
 
     def __call__(self, request: CallRequest, payload: bytes) -> TransportReceipt:
+        envelope = json.loads(payload)
+        if "role_limits" in envelope:
+            # The outer gate checks the full wire envelope and the original grant.
+            # Only the fixture sees the narrower, digest-bound model allowance.
+            bounds = envelope["role_limits"]
+            request = replace(
+                request,
+                max_input_tokens=min(request.max_input_tokens, bounds["input"]),
+                max_output_tokens=min(request.max_output_tokens, bounds["output"]),
+            )
         started = monotonic()
         raw, input_tokens, output_tokens = self._fixture(request, payload)
-        if monotonic() - started >= json.loads(payload)["timeout_seconds"]:
+        if monotonic() - started >= envelope["timeout_seconds"]:
             raise TimeoutError("fixture deadline elapsed")
         if type(raw) is not bytes or len(raw) > _MAX_RESPONSE:
             raise ResearchRoleRejected("fixture response exceeds storage bounds")

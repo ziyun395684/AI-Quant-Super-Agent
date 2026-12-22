@@ -23,8 +23,9 @@ from poc.research.strategy_spec_v2 import DEFAULT_REGISTRY, MAX_HELD_SESSIONS, M
 from poc.scheduler.agent_roster import AgentId
 
 LEGACY_SCHEMA = "AutonomousRoundArchive.v5"
-SCHEMA = "AutonomousRoundArchive.v6"
-SCHEMAS = (LEGACY_SCHEMA, SCHEMA)
+PREVIOUS_SCHEMA = "AutonomousRoundArchive.v6"
+SCHEMA = opportunity_usage.SCHEMA
+SCHEMAS = (LEGACY_SCHEMA, PREVIOUS_SCHEMA, SCHEMA)
 STOP = frozenset({"DUPLICATE_LOGIC", "INSUFFICIENT_HISTORY", "FACTOR_FAILED"})
 _TRAINING = """CREATE TABLE IF NOT EXISTS aqs_training_trials(
     scope TEXT NOT NULL, symbol TEXT NOT NULL, cutoff TEXT NOT NULL,
@@ -443,8 +444,19 @@ def capability(call, hypothesis, cutoff, *, legacy=False):
     )
 
 
+def legacy_usage_unknown(archive):
+    """v6 collapsed lookup errors and proven pre-send denials into one state."""
+    return archive.get("schema") == LEGACY_SCHEMA or (
+        archive.get("schema") == PREVIOUS_SCHEMA
+        and any(
+            c["error_code"] == "CALL_REJECTED" and c["usage"]["state"] == "NOT_SENT"
+            for c in archive["role_calls"]
+        )
+    )
+
+
 def _usage(archive):
-    if archive["schema"] == SCHEMA:
+    if archive["schema"] in (PREVIOUS_SCHEMA, SCHEMA):
         return opportunity_usage.usage_stats(archive)
     # Reproduce only the original v5 summary. Sender receipts are unavailable.
     calls = archive["role_calls"]
@@ -650,7 +662,7 @@ def _known_receipts(archive, parent, scope_id):
         if trial.get("peer"):
             records.append(trial["peer"]["source"])
     if parent and parent["exploration"]["stats"]["paired_runs"]:
-        if parent["schema"] == SCHEMA:
+        if parent["schema"] in (PREVIOUS_SCHEMA, SCHEMA):
             _equal(parent["exploration"]["training_receipt"]["state"], "COMMITTED", "parent trial")
         previous = parent["exploration"]
         call = next(c for c in parent["role_calls"] if c["role"] == "A02")
@@ -677,7 +689,7 @@ def _known_receipts(archive, parent, scope_id):
         # A known parent or an authorized historical record is evidence even when
         # that instrument fell below the current nomination ceiling.
         shape = comparison["structure_key"]
-        if archive["schema"] == SCHEMA:
+        if archive["schema"] in (PREVIOUS_SCHEMA, SCHEMA):
             for row in records:
                 _check_identity(
                     row, comparison["logic_key"], shape, comparison["effective_holding"]

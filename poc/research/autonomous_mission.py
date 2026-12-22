@@ -39,14 +39,17 @@ from poc.research import opportunity_search as discovery
 from poc.research import opportunity_usage, strategy_runtime
 from poc.research.feature_ops import MARKET_FIELDS
 from poc.research.frozen_round_checks import (
+    can_repair_strategy,
     check_envelope,
     check_execution,
     check_lineage,
     check_parent,
     check_snapshots,
     check_window,
+    legacy_a04_failure,
     lineage_stop_summary,
     needs_revision_probe,
+    rejected_call_reason,
     snapshot_bar,
 )
 from poc.research.hypothesis_contract import (
@@ -518,11 +521,11 @@ def _replay_frozen_round(archive, parent):
         raise ValueError("exploration requires a versioned search archive")
     historical = archive.get("schema") not in (ARCHIVE_SCHEMA, *discovery.SCHEMAS, "AutonomousRoundArchive.v3")
     limitations = []
-    if archive.get("schema") != discovery.SCHEMA and any(
+    if archive.get("schema") not in (discovery.SCHEMA, discovery.PREVIOUS_SCHEMA) and any(
         "usage" in call for call in archive["role_calls"]
     ):
         raise ValueError("transport evidence requires a versioned usage archive")
-    if archive.get("schema") == discovery.LEGACY_SCHEMA:
+    if discovery.legacy_usage_unknown(archive):
         limitations.append("LEGACY_USAGE_UNKNOWN")
     if archive.get("schema") != ARCHIVE_SCHEMA and not enhanced:
         limitations.append("EXECUTION_OWNERSHIP_NOT_ATTESTED")
@@ -545,6 +548,8 @@ def _replay_frozen_round(archive, parent):
             raise ValueError("frozen archive missing feedback")
     check_window(archive, parent)
     validated = check_envelope(archive, _NODES, historical=historical)
+    if legacy_a04_failure(archive):
+        limitations.append("LEGACY_A04_FAILURE_NOT_REPAIRABLE")
     check_parent(archive, parent)
     verified = [dict(call) for call in archive["role_calls"]]
     for key, role in (
@@ -943,6 +948,23 @@ class AutonomousMission:
             raise ValueError("round archive evidence mismatch")
         return {"digest": row.digest, "archive": json.loads(row.payload)}
 
+    def _continuation_archive(self, row):
+        """A mutable round summary cannot turn an outage into a repair or a loss."""
+        number = int(row["round_no"])
+        archive = self._archive(number, row["archive_digest"])["archive"]
+        if (
+            archive["mission_id"] != self._mission_id
+            or archive["round_no"] != number
+            or archive["terminal_status"] != row["status"]
+            or archive["reason"] != row["reason"]
+            or _canon(archive["failure_codes"]) != row["failure_codes"]
+            or archive["task_id"] != row["task_id"]
+        ):
+            return None
+        if row["status"] == "BACKTESTED" and not archive["evaluation"]:
+            return None
+        return archive
+
     def status(self):
         from poc.research.lab_mission import MissionState
 
@@ -954,11 +976,15 @@ class AutonomousMission:
         task_id = last["task_id"]
         if status == "RUNNING":
             return MissionState("BLOCKED", "ROUND_INTERRUPTED", task_id)
+        if status == "BACKTESTED" or (status == "FAILED" and reason == "STRATEGY_REJECTED"):
+            archive = self._continuation_archive(last)
+            if archive is None:
+                return MissionState("BLOCKED", "ARCHIVE_EVIDENCE_MISMATCH", task_id)
         if status == "BACKTESTED":
+            if reason and reason != "BACKTEST_LOSS":
+                return MissionState("FAILED", reason, task_id)
             if int(last["round_no"]) >= self._limits.rounds:
                 return MissionState("COMPLETED", "", task_id)
-            if reason and not next_round_policy(reason)["continue"]:
-                return MissionState("FAILED", reason, task_id)
             return MissionState("RUNNING", "", task_id)
         if status == "NO_OP":
             return MissionState("WAITING", reason, None)
@@ -966,13 +992,13 @@ class AutonomousMission:
             if reason == "A00_PAUSE":
                 return MissionState("WAITING", reason, None)
             return MissionState("STOPPED", reason, None)
-        if self._explore and reason == "STRATEGY_REJECTED":
-            stored = self._archive(int(last["round_no"]), last["archive_digest"])
-            if stored["archive"]["exploration"]["capability_request"]:
+        if status == "FAILED" and reason == "STRATEGY_REJECTED":
+            if legacy_a04_failure(archive):
+                return MissionState("FAILED", "ROLE_REJECTED", task_id)
+            if not can_repair_strategy(archive):
                 return MissionState("FAILED", reason, task_id)
-        policy = next_round_policy(reason)
-        if int(last["round_no"]) < self._limits.rounds and policy["continue"]:
-            return MissionState("RUNNING", "", task_id)
+            if int(last["round_no"]) < self._limits.rounds:
+                return MissionState("RUNNING", "", task_id)
         return MissionState("FAILED", reason, task_id)
 
     # -- round orchestration -------------------------------------------------
@@ -1001,20 +1027,22 @@ class AutonomousMission:
             last = rows[-1]
             if int(last["round_no"]) >= self._limits.rounds:
                 return self.status()
+            if last["status"] != "BACKTESTED" and not (
+                last["status"] == "FAILED" and last["reason"] == "STRATEGY_REJECTED"
+            ):
+                return self.status()
+            archive = self._continuation_archive(last)
+            if archive is None:
+                return self.status()
             if last["status"] == "BACKTESTED":
-                stored = self._archive(int(last["round_no"]), last["archive_digest"])
-                archive = stored["archive"]
-                summary = (archive.get("evaluation") or {}).get("summary") or {
-                    "net_return": "0",
-                    "fills": 0,
-                }
+                summary = archive["evaluation"]["summary"]
                 feedback = round_feedback(
                     summary,
                     benchmark_ref=str(archive.get("benchmark_ref", BENCHMARK_REF)),
                 )
                 reason = str(feedback["reason"])
                 policy = next_round_policy(reason)
-                if reason and not policy["continue"]:
+                if reason != last["reason"] or reason not in ("", "BACKTEST_LOSS"):
                     return self.status()
                 round_no = int(last["round_no"]) + 1
                 parent = {
@@ -1032,10 +1060,11 @@ class AutonomousMission:
                     "parent_strategy": archive.get("strategy"),
                     "feedback": feedback if reason else None,
                 }
-            elif last["status"] == "FAILED" and next_round_policy(str(last["reason"]))["continue"]:
+            else:
                 policy = next_round_policy(str(last["reason"]))
-                stored = self._archive(int(last["round_no"]), last["archive_digest"])
-                archive = stored["archive"]
+                if not can_repair_strategy(archive):
+                    return self.status()
+                replay_frozen_round(archive)
                 round_no = int(last["round_no"]) + 1
                 parent = {
                     "archive_digest": last["archive_digest"],
@@ -1047,8 +1076,6 @@ class AutonomousMission:
                     "parent_decision": archive.get("decision"),
                     "parent_strategy": archive.get("strategy"),
                 }
-            else:
-                return self.status()
         if parent and self._explore:
             previous = archive["exploration"]
             if previous["capability_request"]:
@@ -1229,7 +1256,7 @@ class AutonomousMission:
                 nodes.append(node_record)
                 prev_id, prev_digest = task_id, digest
             except ResearchRoleV2Rejected as exc:
-                reason = "STRATEGY_REJECTED" if key == "strategy" else "ROLE_REJECTED"
+                reason = rejected_call_reason(calls[-1]) if key == "strategy" else "ROLE_REJECTED"
                 digest = failure_result(f"{reason}:{exc.code}").digest
                 summary = f"{reason}:{exc.code}"
                 record_task_result(
@@ -1388,8 +1415,10 @@ class AutonomousMission:
         }
         try:
             reply = self._call_role(request)
-        except RoleBudgetExhausted:
+        except RoleBudgetExhausted as exc:
             record["error_code"] = "BUDGET_EXHAUSTED"
+            if self._explore and getattr(exc, "output_cap", None) is not None:
+                record["output_cap"] = exc.output_cap
             calls.append(record)
             raise
         except ResearchRoleV2Rejected as exc:
@@ -1856,10 +1885,7 @@ class AutonomousMission:
                 search["capability_request"] = discovery.capability(
                     calls[-1], stage["hypothesis_raw"], _iso(stage["train_sessions"][-1])
                 )
-            raise _NodeAbort(
-                status="FAILED", reason="STRATEGY_REJECTED", codes=(exc.code,),
-                ok=False, summary=f"STRATEGY_REJECTED:{exc.code}", top_task=task_id,
-            ) from exc
+            raise
         spec = reply.decision
         compiled = compile_strategy_spec(spec)
         digest = strategy_digest(spec)

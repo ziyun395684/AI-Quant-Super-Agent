@@ -24,9 +24,10 @@ from poc.model_gateway.research_roles_v2 import (
     mock_usage_valid,
     reservation_refusal,
     role_reservation,
+    token_exposure,
 )
 from poc.model_gateway.role_router import messages_digest
-from poc.research import opportunity_search
+from poc.research import opportunity_search, opportunity_usage, strategy_spec_v2
 from poc.research.hypothesis_contract import nominated_opportunities
 from poc.research.mission_spec import MissionLimits
 from poc.scheduler.agent_roster import AgentId
@@ -348,7 +349,7 @@ def _check_write_failure(archive, node):
     code = detail["code"]
     if (
         node["key"] == "strategy"
-        and archive.get("schema") == opportunity_search.SCHEMA
+        and archive.get("schema") in (opportunity_search.PREVIOUS_SCHEMA, opportunity_search.SCHEMA)
         and code in ("TRAINING_PREPARE_ERROR", "TRAINING_STORAGE_ERROR")
     ):
         stage = "TRAINING_PREPARE" if code == "TRAINING_PREPARE_ERROR" else "TRAINING_RECEIPT"
@@ -494,7 +495,9 @@ def _check_terminal(archive):
             )
         if reason in ("STRATEGY_REJECTED", "STRATEGY_RUNTIME_ERROR", "ROLE_REJECTED"):
             if reason == "ROLE_REJECTED":
-                _require(last["owner"] in ("A01", "A00", "A02", "A09"), "rejected role owner")
+                _require(
+                    last["owner"] in ("A01", "A00", "A02", "A04", "A09"), "rejected role owner"
+                )
             else:
                 _require(last["owner"] in ("A04", "A05"), "strategy failure owner")
             # The host and model nodes use the same deterministic task result.
@@ -693,16 +696,84 @@ def _check_failed_call(archive, node, calls):
         _require(call["status"] == "SETTLED", "missing host-rejected proposal")
     if call["status"] == "SETTLED":
         _require(reason != "BUDGET_EXHAUSTED", "settled over budget")
+        _require(role != "A04" or reason != "ROLE_REJECTED", "settled A04 rejection")
+
+
+def rejected_call_reason(call):
+    """Only a verifiable defect in an A04 proposal is a strategy rejection."""
+    code = call["error_code"]
+    if code == "BUDGET_EXHAUSTED":
+        return code
+    raw = call["raw"]
+    if call["role"] != "A04" or not isinstance(raw, str) or len(raw) > MAX_RESPONSE:
+        return "ROLE_REJECTED"
+    try:
+        body = json.loads(raw)
+        if (
+            not isinstance(body, dict)
+            or body.get("schema") != strategy_spec_v2.SCHEMA
+            or "error" in body
+            or "errors" in body
+            or not any(isinstance(body.get(k), list) and body[k] for k in ("entry", "exit"))
+        ):
+            return "ROLE_REJECTED"
+        spec = strategy_spec_v2.validate_strategy_spec(body)
+        strategy_spec_v2.compile_strategy_spec(spec)
+    except strategy_spec_v2.InvalidStrategySpec as exc:
+        return "STRATEGY_REJECTED" if exc.code == code else "ROLE_REJECTED"
+    except (ValueError, TypeError, RecursionError):
+        return "ROLE_REJECTED"
+    if code == "FIELD_MISMATCH" and any(
+        call["context"].get(key) != spec[key] for key in ("market", "period", "execution_ref")
+    ):
+        return "STRATEGY_REJECTED"
+    return "ROLE_REJECTED"
+
+
+def legacy_a04_failure(archive):
+    """Old exploration archives sometimes called an A04 outage a strategy diagnosis."""
+    if (
+        archive.get("schema")
+        not in (opportunity_search.LEGACY_SCHEMA, opportunity_search.PREVIOUS_SCHEMA)
+        or archive["reason"] != "STRATEGY_REJECTED"
+    ):
+        return False
+    call = archive["role_calls"][-1]
+    return (
+        call["role"] == "A04"
+        and call["status"] == "REJECTED"
+        and rejected_call_reason(call) == "ROLE_REJECTED"
+    )
+
+
+def can_repair_strategy(archive):
+    """Apply the same parent eligibility rule to live dispatch and offline replay."""
+    if (
+        archive["terminal_status"] != "FAILED"
+        or archive["reason"] != "STRATEGY_REJECTED"
+        or (archive.get("exploration") or {}).get("capability_request")
+    ):
+        return False
+    call = archive["role_calls"][-1]
+    if call["role"] != "A04":
+        return False
+    if call["status"] == "SETTLED":
+        # Host rejection after acceptance is recompiled in replay_frozen_round.
+        return call["decision"] is not None
+    return (
+        call["status"] == "REJECTED"
+        and archive["failure_codes"] == [call["error_code"]]
+        and rejected_call_reason(call) == "STRATEGY_REJECTED"
+    )
 
 
 def _check_rejected_call(archive, node, call, request, input_cap, refusal):
     """Replay the rejection at its actual boundary without invoking a model."""
     code = call["error_code"]
     budget = code == "BUDGET_EXHAUSTED"
-    expected = "STRATEGY_REJECTED" if call["role"] == "A04" else "ROLE_REJECTED"
     _require(
         node["state"] == "FAILED"
-        and archive["reason"] == ("BUDGET_EXHAUSTED" if budget else expected)
+        and (archive["reason"] == rejected_call_reason(call) or legacy_a04_failure(archive))
         and archive["failure_codes"] == [code]
         and call["cost_minor"] == 0
         and all(
@@ -767,6 +838,8 @@ def _check_rejected_call(archive, node, call, request, input_cap, refusal):
         allowed.update(
             {"FIXTURE_ERROR"} if mock else {"CALL_REJECTED", "CALL_UNSETTLED", "INVALID_PERMIT"}
         )
+        if not mock and archive.get("schema") == opportunity_search.SCHEMA:
+            allowed.add("TOKEN_BOUND_EXCEEDED")
         _require(code in allowed, "missing rejected response")
         return
     _require(isinstance(raw, str), "rejected response type")
@@ -944,8 +1017,13 @@ def check_envelope(archive, node_specs, *, historical):
         _require(request.digest == call["request_digest"], "role request")
         messages = messages_for(request)
         cap, units = role_reservation(messages)
-        reserved += units
-        refusal = reservation_refusal(limits, index, reserved)
+        if archive.get("schema") == opportunity_search.SCHEMA:
+            cap, units = opportunity_usage.request_terms(call, cap)
+            refusal = reservation_refusal(limits, index, reserved + units)
+            reserved += token_exposure(call["usage"], units)
+        else:
+            reserved += units
+            refusal = reservation_refusal(limits, index, reserved)
         if not historical and refusal:
             _require(
                 call["status"] == "REJECTED" and call["error_code"] == "BUDGET_EXHAUSTED",
@@ -981,9 +1059,9 @@ def check_parent(archive, parent):
     if parent is None:
         return
     reason = parent["reason"]
-    eligible = (parent["terminal_status"] == "BACKTESTED" and reason in ("", "BACKTEST_LOSS")) or (
-        parent["terminal_status"] == "FAILED" and reason == "STRATEGY_REJECTED"
-    )
+    eligible = (
+        parent["terminal_status"] == "BACKTESTED" and reason in ("", "BACKTEST_LOSS")
+    ) or can_repair_strategy(parent)
     _require(eligible, "parent continuation")
     if "A00" in calls:
         _require(

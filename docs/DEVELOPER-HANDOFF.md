@@ -1,6 +1,14 @@
 # AI Quant Super Agent — 开发接管检查点
 
-## 最新接管检查点（2026-12-22 W03 T19 第一次专项修复）
+## 最新接管检查点（2026-12-23 W03 T19 第二次专项修复）
+
+基线 `develop@b9a34e2`。[主审](../artifacts/v33/REVIEW-b9a34e2/REVIEW.md)保留 T19-02 至 T19-05 关闭。本轮仅修复 T19-01A、01B、01C，DEV 本地通过，等待主审复验。[交接与提交 SHA](../artifacts/v33/T19/fix2-20261222-233626/HANDOFF.md) · [收据](../artifacts/v33/T19/fix2-20261222-233626/result.json) · [内部复核](../artifacts/v33/T19/fix2-20261222-233626/audit/REVIEW.md)
+
+1. 在项目根用 p311 运行 `python tools/aqs_v33/check_plan.py --receipts --task T19`，再按交接核对提交与独立复核清单。证据在本地忽略目录，缺失时须标注不可独立核验。
+2. [对账与回放](../artifacts/v33/T19/fix2-20261222-233626/validate.log)验证未知发送保留预留、只读查账及故障停止。[独立核账](../artifacts/v33/T19/fix2-20261222-233626/final-db.log)覆盖 11 个合成库。冻结 v7 与实时对账分开展示，旧档不补造缺失用量。
+3. 137 项定向及 582 项回归通过。3 份存量文件整文件格式检查未过。仅限合成股票，未做进程崩溃、真实调用、正式审计、全库或远端 CI。下一步仅为 T19 主审复验，禁止自动进入 T20、REAL 或推送。
+
+## 历史检查点（2026-12-22 W03 T19 第一次专项修复）
 
 **T19-01 至 T19-05 本地 DEV 与内部复核通过，停在 T19 等待主审。** 基线 `develop 02ed922`。[主审问题单](../artifacts/v33/REVIEW-02ed922/REVIEW.md) · [本地交接与最终提交号](../artifacts/v33/T19/fix1-20261222-225736/HANDOFF.md) · [验收收据](../artifacts/v33/T19/fix1-20261222-225736/result.json) · [初审](../artifacts/v33/T19/fix1-20261222-225736/audit/REVIEW.md) · [增量复核](../artifacts/v33/T19/fix1-20261222-225736/audit/FINAL.md)
 

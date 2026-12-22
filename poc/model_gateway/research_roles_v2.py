@@ -21,7 +21,14 @@ from sqlalchemy import text
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import IntegrityError
 
-from poc.model_gateway.call_gate import CallGate, CallRequest, TransportReceipt
+from poc.model_gateway.call_gate import (
+    CallGate,
+    CallReference,
+    CallRejected,
+    CallRequest,
+    CallResult,
+    TransportReceipt,
+)
 from poc.model_gateway.lab_roles import _identifier
 from poc.model_gateway.offline import Fixture, Outcome, Usage
 from poc.model_gateway.research_roles import (
@@ -116,6 +123,10 @@ class ResearchRoleV2Rejected(RoleCallRejected):
 
 class RoleBudgetExhausted(RoleCallRejected):
     """Host-side MissionLimits quota; stops the mission, not a repair signal."""
+
+    def __init__(self, message: str, *, output_cap: int | None = None) -> None:
+        super().__init__(message)
+        self.output_cap = output_cap
 
 
 def _digest(raw: bytes) -> str:
@@ -430,21 +441,47 @@ def _parse(request: RoleRequestV2, raw: bytes) -> dict[str, object]:
         raise ResearchRoleV2Rejected(str(exc), exc.code) from None
     except InvalidStrategySpec as exc:
         raise ResearchRoleV2Rejected(str(exc), exc.code) from None
-    except ValueError:
+    except (TypeError, ValueError):
         raise ResearchRoleV2Rejected("role schema or reference rejected", "INVALID_OUTPUT") from None
+
+
+GATE_REASONS = {
+    "RESERVED": ("BOUND_RESERVED", "ZERO_COST_FACT"),
+    "DISPATCH_INTENT": ("ONE_SHOT_PERMIT_CONSUMED",),
+    "ACKNOWLEDGED": ("RECEIPT_INBOX",),
+    "SETTLED": ("ZERO_COST_SETTLED", "LEDGER_COMMITTED"),
+    "CANCELLED": ("PRE_DISPATCH_DENIED",),
+    "UNKNOWN": ("TRANSPORT_UNCERTAIN", "BOUND_VIOLATION", "UNACKNOWLEDGED_INTENT"),
+}
+
+
+def complete_gate_result(result: CallResult | None, intent_key: str) -> bool:
+    """Neither an empty return nor a receipt-less settlement proves an outcome."""
+    if (
+        not isinstance(result, CallResult)
+        or result.intent_key != intent_key
+        or not isinstance(result.state, str)
+        or result.reason not in GATE_REASONS.get(result.state, ())
+    ):
+        return False
+    if result.state in ("ACKNOWLEDGED", "SETTLED"):
+        return isinstance(result.receipt, TransportReceipt)
+    return result.receipt is None
 
 
 class V2CallLedger:
     """Durable per-round request/response ledger bounded by MissionLimits."""
 
     def __init__(
-        self, control: SafetyControl, *, fence: int, mission_id: str, limits: MissionLimits
+        self, control: SafetyControl, *, fence: int, mission_id: str, limits: MissionLimits,
+        legacy_claims: bool = False,
     ) -> None:
         if control.engine.dialect.name != "sqlite" or not _identifier(mission_id):
             raise ResearchRoleV2Rejected("V2 requires SQLite and a host-issued mission id")
         if not isinstance(limits, MissionLimits):
             raise ResearchRoleV2Rejected("V2 ledger requires MissionLimits")
         self._control, self._fence, self._mission, self._limits = control, fence, mission_id, limits
+        self._legacy_claims = legacy_claims
 
     @contextmanager
     def _authority(self) -> Iterator[Connection]:
@@ -483,6 +520,7 @@ class V2CallLedger:
         request_digest: str,
         prompt_digest: str,
         reserved_units: int,
+        output_cap: int | None = None,
     ) -> None:
         if (
             type(round_no) is not int
@@ -498,16 +536,26 @@ class V2CallLedger:
         ):
             raise ResearchRoleV2Rejected("invalid ledger reservation", "INVALID_REQUEST")
         with self._authority() as conn:
-            count, units = conn.execute(
+            rows = conn.execute(
                 text("""
-                SELECT COUNT(*), COALESCE(SUM(reserved_units), 0) FROM aqs_v33_role_calls
+                SELECT reserved_units, transport FROM aqs_v33_role_calls
                 WHERE mission = :mission AND round_no = :round
             """),
                 {"mission": self._mission, "round": round_no},
-            ).one()
-            refusal = reservation_refusal(self._limits, count, units + reserved_units)
+            ).all()
+            # BEGIN IMMEDIATE covers the read, decision and INSERT. A transport
+            # settlement replaces its hold even if the role rejected the output.
+            units = sum(
+                token_exposure(json.loads(row.transport) if row.transport else None, row.reserved_units)
+                for row in rows
+            )
+            if self._legacy_claims:
+                # v4 non-exploration hosts also enforce the original cumulative
+                # claim ceiling: their frozen role protocol cannot release holds.
+                units = max(units, sum(row.reserved_units for row in rows))
+            refusal = reservation_refusal(self._limits, len(rows), units + reserved_units)
             if refusal:
-                raise RoleBudgetExhausted(refusal)
+                raise RoleBudgetExhausted(refusal, output_cap=output_cap)
             try:
                 written = conn.execute(
                     text("""
@@ -566,6 +614,12 @@ class V2CallLedger:
             ).scalar_one()
             if projected > self._limits.cost_minor:
                 raise RoleBudgetExhausted("cost budget exhausted")
+            # Commit the role/intent/receipt binding before the host projects
+            # it into an archive. Do not export leases or authorization metadata.
+            transport = {
+                **transport,
+                "evidence_digest": transport_digest(self._mission, call_id, status, transport),
+            }
             updated = conn.execute(
                 text("""
                 UPDATE aqs_v33_role_calls SET status = :status, response_digest = :digest,
@@ -618,6 +672,34 @@ def role_reservation(messages: tuple[RoleMessage, ...]) -> tuple[int, int]:
     return cap, (cap + MAX_RESPONSE + 3) // 4
 
 
+# Local synthetic adapters only. This is an enforced request ceiling, not
+# an estimate of how a real provider would tokenize a long registry prompt.
+LAB_INPUT_CEILING = 8192
+
+
+def role_token_bounds(input_bytes: int, output_cap: int) -> tuple[int, int]:
+    if type(output_cap) is not int or not 1 <= output_cap <= MAX_RESPONSE:
+        raise ValueError("invalid role output limit")
+    input_cap = min(input_bytes, LAB_INPUT_CEILING)
+    return input_cap, input_cap + output_cap
+
+
+def transport_digest(mission, call_id, status, transport):
+    return _digest(_encode([mission, call_id, status, transport]))
+
+
+def token_exposure(transport, reserved_units):
+    """Return one debit per request, never both a settled receipt and its hold."""
+    if transport is None:
+        return reserved_units
+    if transport["state"] in ("NOT_SENT", "CANCELLED", "LOCAL_DENIAL"):
+        return 0
+    if transport["state"] != "SETTLED":
+        return reserved_units
+    receipt = TransportReceipt(**transport["receipt"])
+    return receipt.input_tokens + receipt.output_tokens
+
+
 def reservation_refusal(limits: MissionLimits, count: int, projected_units: int) -> str | None:
     if count >= limits.model_calls_per_round:
         return "model call limit exhausted"
@@ -646,10 +728,14 @@ class MockResearchRolesV2:
         mission_id: str,
         limits: MissionLimits,
         mock: V2MockFixture,
+        explore: bool = True,
     ) -> None:
+        self._explore = explore
         if not callable(mock):
             raise ResearchRoleV2Rejected("explicit V2 mock fixture required")
-        self._ledger = V2CallLedger(control, fence=fence, mission_id=mission_id, limits=limits)
+        self._ledger = V2CallLedger(
+            control, fence=fence, mission_id=mission_id, limits=limits, legacy_claims=not explore
+        )
         self._mission, self._mock = mission_id, mock
 
     def invoke(self, request: RoleRequestV2) -> V2RoleReply:
@@ -662,6 +748,8 @@ class MockResearchRolesV2:
         messages = messages_for(request)
         prompt_digest = messages_digest(messages)
         input_cap, reserved = role_reservation(messages)
+        if self._explore:
+            input_cap, reserved = role_token_bounds(input_cap, MAX_RESPONSE)
         self._ledger.reserve(
             round_no=request.round_no,
             call_id=request.call_id,
@@ -672,6 +760,7 @@ class MockResearchRolesV2:
             request_digest=request.digest,
             prompt_digest=prompt_digest,
             reserved_units=reserved,
+            output_cap=MAX_RESPONSE if self._explore else None,
         )
         started = monotonic()
         raw: str | None = None
@@ -739,6 +828,18 @@ class MockResearchRolesV2:
         )
 
 
+def controlled_payload(request, messages, header, bounds):
+    """Encode the same authorized wire content for dispatch and frozen verification."""
+    return _encode({
+        "schema": SCHEMA,
+        "role": request.role.value,
+        "call_id_digest": _digest(request.call_id.encode()),
+        **header,
+        "messages": [[message.role, message.content] for message in messages],
+        **({"role_limits": bounds} if bounds else {}),
+    })
+
+
 class ControlledResearchRolesV2:
     """Controlled TEST_TRANSPORT adapter through the existing CallGate seam."""
 
@@ -751,14 +852,18 @@ class ControlledResearchRolesV2:
         fence: int,
         mission_id: str,
         limits: MissionLimits,
+        explore: bool = True,
     ) -> None:
+        self._explore = explore
         if type(gate) is not CallGate or type(gate.transport) is not FixtureRoleTransport:
             raise ResearchRoleV2Rejected("only controlled TEST_TRANSPORT is available", "INVALID_TRANSPORT")
         if not _identifier(mission_id):
             raise ResearchRoleV2Rejected("invalid mission id", "INVALID_REQUEST")
         self._router = RoleModelRouter(configs)
         self._gate, self._transport, self._mission = gate, gate.transport, mission_id
-        self._ledger = V2CallLedger(control, fence=fence, mission_id=mission_id, limits=limits)
+        self._ledger = V2CallLedger(
+            control, fence=fence, mission_id=mission_id, limits=limits, legacy_claims=not explore
+        )
 
     def invoke(self, request: RoleRequestV2, *, permit: V2Permit) -> V2RoleReply:
         if (
@@ -771,20 +876,19 @@ class ControlledResearchRolesV2:
         endpoint, revision = config_binding(original)
         messages = messages_for(request)
         prompt_digest = messages_digest(messages)
-        _, reserved = role_reservation(messages)
-        payload = _encode(
-            {
-                "schema": SCHEMA,
-                "role": request.role.value,
-                "call_id_digest": _digest(request.call_id.encode()),
-                "model": original.model,
-                "endpoint": endpoint,
-                "config_revision": revision,
-                "timeout_seconds": original.timeout_seconds,
-                "temperature": original.temperature,
-                "messages": [[message.role, message.content] for message in messages],
-            }
-        )
+        input_cap, reserved = role_reservation(messages)
+        output_cap = min(original.max_tokens, MAX_RESPONSE)
+        if self._explore:
+            input_cap, reserved = role_token_bounds(input_cap, output_cap)
+        header = {
+            "model": original.model,
+            "endpoint": endpoint,
+            "config_revision": revision,
+            "timeout_seconds": original.timeout_seconds,
+            "temperature": original.temperature,
+        }
+        bounds = {"input": input_cap, "output": output_cap} if self._explore else None
+        payload = controlled_payload(request, messages, header, bounds)
         digest = _digest(payload)
         self._ledger.reserve(
             round_no=request.round_no,
@@ -796,9 +900,12 @@ class ControlledResearchRolesV2:
             request_digest=request.digest,
             prompt_digest=prompt_digest,
             reserved_units=reserved,
+            output_cap=output_cap if self._explore else None,
         )
         raw: bytes | None = None
         transport = {"state": "NOT_SENT", "intent_key": None, "receipt": None}
+        if self._explore:
+            transport["output_cap"] = output_cap
         try:
             authorization = permit(request, 1, digest)
             if (
@@ -814,35 +921,66 @@ class ControlledResearchRolesV2:
                 or authorization.permission_version != revision
                 or authorization.model != original.model
                 or authorization.purpose != "research-role"
+                or len(payload) > authorization.max_input_tokens
                 or authorization.max_output_tokens > original.max_tokens
                 or self._router.preflight_metadata(request.role) != original
             ):
                 raise ResearchRoleV2Rejected(
                     "permit or model configuration differs from exact request", "INVALID_PERMIT"
                 )
+            # Once the gate is entered, neither an exception nor an unavailable
+            # journal establishes that the transport did not run.
+            ref = CallReference.from_request(authorization)
+            pending = {
+                **transport,
+                "state": "UNKNOWN",
+                "reason": "RECEIPT_UNAVAILABLE",
+                "intent_key": ref.intent_key,
+                "request_hash": ref.request_hash,
+                "header": header,
+                "config_output": original.max_tokens,
+                "message_digest": digest,
+                "input_limit": authorization.max_input_tokens,
+                "output_limit": authorization.max_output_tokens,
+            }
             lost_return = False
             try:
                 result = self._gate.invoke(authorization, payload)
-            except Exception:
-                result = self._gate.recorded_result(authorization)
-                if result is None:
-                    raise
+                if not complete_gate_result(result, ref.intent_key):
+                    raise ResearchRoleV2Rejected("incomplete gate result", "CALL_UNSETTLED")
+            except Exception as failure:
+                try:
+                    result = self._gate.recorded_result(authorization)
+                except Exception as unavailable:
+                    transport = pending
+                    raise ResearchRoleV2Rejected(
+                        "original receipt unavailable", "CALL_UNSETTLED"
+                    ) from unavailable
+                if not complete_gate_result(result, ref.intent_key):
+                    if result is None and isinstance(failure, CallRejected):
+                        raise
+                    transport = pending
+                    raise ResearchRoleV2Rejected(
+                        "dispatch outcome not established", "CALL_UNSETTLED"
+                    ) from failure
                 lost_return = True
-            # The gate may already have settled the transport even if the role
-            # subsequently rejects the bytes. Never promote those bytes to a decision.
+            transport = pending
             transport.update(
                 state=result.state,
                 reason=result.reason,
-                intent_key=result.intent_key,
-                message_digest=digest,
-                input_limit=authorization.max_input_tokens,
-                output_limit=authorization.max_output_tokens,
                 receipt=asdict(result.receipt)
                 if result.state == "SETTLED" and result.receipt is not None
                 else None,
             )
             if result.state != "SETTLED" or result.receipt is None:
                 raise ResearchRoleV2Rejected("model call did not settle", "CALL_UNSETTLED")
+            if self._explore and (
+                result.receipt.input_tokens > input_cap
+                or result.receipt.output_tokens > output_cap
+            ):
+                raise ResearchRoleV2Rejected(
+                    "settled usage exceeded role authorization", "TOKEN_BOUND_EXCEEDED"
+                )
             if lost_return:
                 raise ResearchRoleV2Rejected("controlled call did not return", "CALL_REJECTED")
             receipt = result.receipt
@@ -867,7 +1005,9 @@ class ControlledResearchRolesV2:
                 rejected = ResearchRoleV2Rejected(message, getattr(exc, "code", "INVALID_OUTPUT"))
                 rejected.raw = None if raw is None else raw.decode("utf-8", errors="replace")
                 raise rejected from None
-            if any(word in message.lower() for word in ("budget", "cap exceeded", "quota")):
+            if isinstance(exc, CallRejected) and any(
+                word in message.lower() for word in ("budget", "cap exceeded", "quota")
+            ):
                 raise RoleBudgetExhausted(message) from None
             rejected = ResearchRoleV2Rejected("controlled call or output rejected", "CALL_REJECTED")
             rejected.raw = None if raw is None else raw.decode("utf-8", errors="replace")
