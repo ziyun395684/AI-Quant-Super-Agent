@@ -12,7 +12,7 @@ import json
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from decimal import Context, Decimal, DecimalException, ROUND_HALF_EVEN, localcontext
+from decimal import ROUND_HALF_EVEN, Context, Decimal, DecimalException, localcontext
 from hashlib import sha256
 
 from poc.research.feature_ops import (
@@ -779,7 +779,7 @@ def evaluate_strategy(
                         output = implementation(*args)
                     except ZeroDivisionError:
                         result = fail("DIV_ZERO")
-                    except Exception:
+                    except Exception:  # noqa: BLE001 - operator failures become a result code
                         result = fail("OPERATOR_RESULT_INVALID")
                     else:
                         if operator.result_type == "BOOL":
@@ -903,22 +903,33 @@ def strategy_prompt_schema(*, registry: OperatorRegistry = DEFAULT_REGISTRY) -> 
         (
             "You are A04. Produce only one StrategySpec.v2 object as JSON; no prose, no code.",
             f"schema: {SCHEMA}; compiler: {COMPILER}; period: 1d; markets: STOCK, FUTURES.",
-            "Top-level fields: schema, market, period, entry (BOOL tree), exit (BOOL tree), "
-            "sizing {\"kind\":\"target_weight_bps\",\"value\": integer 1..10000}, "
-            "execution_ref (host-approved immutable reference), risk_ref (host-approved immutable "
-            "reference); optional max_holding_sessions (integer 1..250).",
-            "Node grammar: [operator, args...]; arity counts arguments after the operator name. "
-            "Scalar constants are integers only; booleans are not numbers; no floats, NaN or "
-            "Infinity; no Python, eval/exec, reflection, files, shell, network or keys.",
-            f"Limits: depth <= {MAX_DEPTH}, total nodes <= {MAX_NODES}, each window/lag 1..{MAX_WINDOW}, "
-            f"total warmup <= {MAX_WARMUP} prior bars (requires_bars = warmup + 1), "
-            f"max_holding_sessions 1..{MAX_HELD_SESSIONS}, integer literal abs <= {MAX_INT}.",
+            (
+                "Top-level fields: schema, market, period, entry (BOOL tree), exit (BOOL tree), "
+                "sizing {\"kind\":\"target_weight_bps\",\"value\": integer 1..10000}, "
+                "execution_ref (host-approved immutable reference), risk_ref (host-approved "
+                "immutable reference); optional max_holding_sessions (integer 1..250)."
+            ),
+            (
+                "Node grammar: [operator, args...]; arity counts arguments after the operator "
+                "name. Scalar constants are integers only; booleans are not numbers; no floats, "
+                "NaN or Infinity; no Python, eval/exec, reflection, files, shell, network or keys."
+            ),
+            (
+                f"Limits: depth <= {MAX_DEPTH}, total nodes <= {MAX_NODES}, each window/lag "
+                f"1..{MAX_WINDOW}, total warmup <= {MAX_WARMUP} prior bars "
+                f"(requires_bars = warmup + 1), max_holding_sessions 1..{MAX_HELD_SESSIONS}, "
+                f"integer literal abs <= {MAX_INT}."
+            ),
             f"Field whitelist by market: {field_lines}. Cross-market fields are rejected.",
-            "Look-ahead is forbidden: windows use only the current and past visible bars; "
-            "lag(x,k) reads t-k; a prior-high breakout is lag(max(high,n),1). A session gap inside "
-            "a required window makes the evaluation unavailable.",
-            "Operators registered in the active registry (validator and prompt share these "
-            "descriptions):",
+            (
+                "Look-ahead is forbidden: windows use only the current and past visible bars; "
+                "lag(x,k) reads t-k; a prior-high breakout is lag(max(high,n),1). A session gap "
+                "inside a required window makes the evaluation unavailable."
+            ),
+            (
+                "Operators registered in the active registry (validator and prompt share these "
+                "descriptions):"
+            ),
             registry.prompt_text(),
             "Example (valid StrategySpec.v2):",
             json.dumps(EXAMPLE_SPEC, indent=2),

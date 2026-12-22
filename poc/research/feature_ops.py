@@ -10,8 +10,8 @@ never evaluates model-supplied Python.
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Callable
 
 RESULT_TYPES = ("NUMBER", "BOOL")
 KINDS = ("window", "binary", "unary", "value", "stateful", "field")
@@ -76,8 +76,10 @@ def _render(spec: OperatorSpec) -> str:
             f"{spec.name}: {spec.signature}",
             f"  description: {spec.description}",
             f"  result_type: {spec.result_type}; kind: {spec.kind}; arity: {spec.arity}",
-            f"  stateful: {'yes' if spec.stateful else 'no'}; "
-            f"requires_history: {'yes' if spec.requires_history else 'no'}",
+            (
+                f"  stateful: {'yes' if spec.stateful else 'no'}; "
+                f"requires_history: {'yes' if spec.requires_history else 'no'}"
+            ),
             f"  visibility: {spec.visibility}",
             f"  missing: {spec.missing}",
             f"  precision/version: {spec.precision}",
