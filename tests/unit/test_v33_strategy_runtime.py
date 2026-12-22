@@ -36,7 +36,9 @@ from poc.research.strategy_runtime import (
     seal_candidate,
 )
 from poc.research.synthetic_experiment_register import (
+    CandidateManifest,
     FrozenProtocol,
+    OutcomeKind,
     SyntheticExperimentRegister,
 )
 
@@ -52,7 +54,7 @@ _TMP_BASE = (
     Path(__file__).resolve().parents[2]
     / "artifacts"
     / "v33"
-    / "W02"
+    / "W02FIX"
     / "T15"
     / "_pytest_tmp"
 )
@@ -1281,3 +1283,412 @@ def test_v33_t15_negative_sell_proceeds_rejected(workdir) -> None:
             costs=CostModel(sell_fee_ticks_per_unit=300),
         )
     assert exc.value.code == "NEGATIVE_SELL_PROCEEDS"
+
+
+def test_v33_t15_caps_reduce_existing_position_and_keep_exit_priority() -> None:
+    base = {
+        "cash": 1_000_000,
+        "sellable_units": 200,
+        "lot_size": 100,
+        "max_portfolio_units": 500,
+        "max_single_units": 100,
+        "price_ticks": 100,
+    }
+    single = apply_position_limits(
+        PositionLimits(**base),
+        target_units=200,
+        current_units=200,
+        risk_exit=False,
+        exit_signal=False,
+    )
+    assert single.bounded_target_units == 100
+    assert single.order_intent == "SELL"
+    assert single.fill_units == -100
+    assert single.units_after == 100
+    assert single.cash_after == 1_010_000
+    assert "SINGLE_NAME_CAP" in single.difference_reason
+
+    portfolio = apply_position_limits(
+        PositionLimits(**{**base, "max_single_units": 500, "max_portfolio_units": 100}),
+        target_units=200,
+        current_units=200,
+        risk_exit=False,
+        exit_signal=False,
+    )
+    assert portfolio.bounded_target_units == 100
+    assert portfolio.fill_units == -100
+    assert "PORTFOLIO_CAP" in portfolio.difference_reason
+
+    both = apply_position_limits(
+        PositionLimits(**{**base, "max_single_units": 100, "max_portfolio_units": 80}),
+        target_units=200,
+        current_units=200,
+        risk_exit=False,
+        exit_signal=False,
+    )
+    assert both.bounded_target_units == 80
+    assert both.fill_units == -120
+    assert {"SINGLE_NAME_CAP", "PORTFOLIO_CAP"} <= set(both.difference_reason)
+
+    risk = apply_position_limits(
+        PositionLimits(**base),
+        target_units=200,
+        current_units=200,
+        risk_exit=True,
+        exit_signal=True,
+    )
+    assert risk.bounded_target_units == 0
+    assert risk.fill_units == -200
+    assert "RISK_EXIT" in risk.difference_reason
+    assert "EXIT_SIGNAL" not in risk.difference_reason
+
+    exit_signal = apply_position_limits(
+        PositionLimits(**base),
+        target_units=200,
+        current_units=200,
+        risk_exit=False,
+        exit_signal=True,
+    )
+    assert exit_signal.bounded_target_units == 0
+    assert exit_signal.fill_units == -200
+    assert "EXIT_SIGNAL" in exit_signal.difference_reason
+
+    limited = apply_position_limits(
+        PositionLimits(**{**base, "sellable_units": 50}),
+        target_units=200,
+        current_units=200,
+        risk_exit=False,
+        exit_signal=False,
+    )
+    assert limited.bounded_target_units == 150
+    assert limited.fill_units == -50
+    assert "SELLABLE_LIMIT" in limited.difference_reason
+    assert "SINGLE_NAME_CAP" in limited.difference_reason
+    assert limited.cash_after == 1_005_000
+
+    with pytest.raises(StrategyRuntimeRejected) as exc:
+        apply_position_limits(
+            PositionLimits(**{**base, "sell_fee_ticks_per_unit": 101}),
+            target_units=200,
+            current_units=200,
+            risk_exit=False,
+            exit_signal=False,
+        )
+    assert exc.value.code == "NEGATIVE_SELL_PROCEEDS"
+
+
+def _canonical_digest(value: object) -> str:
+    return sha256(
+        json.dumps(
+            value, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+        ).encode("utf-8")
+    ).hexdigest()
+
+
+def test_v33_t15_seal_and_oos_revalidate_artifact_against_scope(workdir) -> None:
+    db = workdir / "research.sqlite"
+    hypothesis = _hypothesis()
+    scope = _scope()
+    register, protocol = _freeze_protocol(db, hypothesis=hypothesis, scope=scope)
+    registry = LocalStrategyRegistry(db)
+    bad_spec = _spec(execution_ref="same-close-v1")
+    compiled = ss.compile_strategy_spec(bad_spec)
+    tests_digest = _canonical_digest(list(ss.self_test_vectors(compiled)))
+    artifact, created = register_artifact_v2(
+        registry,
+        "T15-BAD-SCOPE",
+        bad_spec,
+        compiler_version=compiled.compiler,
+        tests_digest=tests_digest,
+        model_call_ref="model-call-bad",
+        message="bad execution reference",
+        created_at=SEALED_AT,
+    )
+    assert created is True
+
+    parameters = {"threshold": 1000}
+    train_data = {"symbol": "SYNTH-T15", "bars": _hand_bars()[:4]}
+    costs = CostModel(0, 0)
+    with pytest.raises(StrategyRuntimeRejected) as exc:
+        seal_candidate(
+            register=register,
+            registry=registry,
+            candidate_id="CAND-T15-BAD-SCOPE-SEAL",
+            protocol_id=protocol.protocol_id,
+            artifact=artifact,
+            hypothesis=hypothesis,
+            scope=scope,
+            parameters=parameters,
+            costs_ref="COSTS-T15",
+            costs=costs,
+            train_data=train_data,
+            benchmark_ref="BENCH-T15",
+            engine_ref=ENGINE_REF,
+            sealed_at=SEALED_AT,
+        )
+    assert exc.value.code == "EXECUTION_REF_NOT_APPROVED"
+
+    manifests = register
+    candidate_id = "CAND-T15-BAD-SCOPE-OOS"
+    manifests.seal_candidate(
+        CandidateManifest(
+            candidate_id=candidate_id,
+            protocol_id=protocol.protocol_id,
+            strategy_id=artifact.strategy_id,
+            artifact_version=artifact.version,
+            hypothesis_ref=hypothesis_key(hypothesis),
+            search_scope_digest=scope.digest,
+            artifact_digest=artifact.artifact_digest,
+            parameters_digest=_canonical_digest(parameters),
+            costs_ref="COSTS-T15",
+            costs_digest=costs.digest,
+            train_data_digest=_canonical_digest(train_data),
+            benchmark_ref="BENCH-T15",
+            engine_ref=ENGINE_REF,
+            compiler_version=artifact.compiler_version,
+            tests_digest=artifact.tests_digest,
+            sealed_at=SEALED_AT,
+        )
+    )
+    with pytest.raises(StrategyRuntimeRejected) as exc:
+        evaluate_candidate_oos(
+            register=register,
+            registry=registry,
+            candidate_id=candidate_id,
+            hypothesis=hypothesis,
+            scope=scope,
+            artifact=artifact,
+            parameters=parameters,
+            costs_ref="COSTS-T15",
+            costs=costs,
+            train_data=train_data,
+            benchmark_ref="BENCH-T15",
+            engine_ref=ENGINE_REF,
+            bars=_hand_bars(),
+            replay_config=_config(),
+            attempt_id="SYNTH-T15-BAD-SCOPE",
+            started_at=START,
+            finished_at=END,
+        )
+    assert exc.value.code == "EXECUTION_REF_NOT_APPROVED"
+    assert register.attempts(protocol.protocol_id) == ()
+
+
+def test_v33_t15_oos_claims_frozen_inputs_and_reuses_or_records_failure(
+    workdir, monkeypatch
+) -> None:
+    import poc.research.strategy_runtime as runtime
+
+    db = workdir / "research.sqlite"
+    register, registry, hypothesis, scope, protocol, artifact, _candidate = _seal(db)
+    bars = _hand_bars()
+    config = _config(sellable_overrides=((6, 100),))
+    costs = CostModel(0, 0)
+    train_data = {"symbol": "SYNTH-T15", "bars": bars[:4]}
+    kwargs = {
+        "register": register,
+        "registry": registry,
+        "candidate_id": CANDIDATE,
+        "hypothesis": hypothesis,
+        "scope": scope,
+        "artifact": artifact,
+        "parameters": {"threshold": 1000},
+        "costs_ref": "COSTS-T15",
+        "costs": costs,
+        "train_data": train_data,
+        "benchmark_ref": "BENCH-T15",
+        "engine_ref": ENGINE_REF,
+        "bars": bars,
+        "replay_config": config,
+        "attempt_id": "SYNTH-T15-ATTEMPT",
+        "started_at": START,
+        "finished_at": END,
+    }
+    calls: list[str] = []
+    original = runtime.replay_strategy
+
+    def counted(*args, **inner):
+        calls.append("replay")
+        return original(*args, **inner)
+
+    monkeypatch.setattr(runtime, "replay_strategy", counted)
+    first = evaluate_candidate_oos(**kwargs)
+    assert calls == ["replay"]
+    frozen = json.loads(register.attempt_input("SYNTH-T15-ATTEMPT"))
+    assert frozen["bars_digest"] == _canonical_digest(bars)
+    assert frozen["replay_config"] == config.document
+    assert frozen["replay_config_digest"] == config.digest
+
+    second = evaluate_candidate_oos(**kwargs)
+    assert second == first
+    assert second["rows"] == first["rows"]
+    assert calls == ["replay"]
+    assert len(register.attempts(protocol.protocol_id)) == 1
+
+    changed_bars = [dict(bar) for bar in bars]
+    changed_bars[2]["close"] = 201
+    with pytest.raises(StrategyRuntimeRejected) as exc:
+        evaluate_candidate_oos(**{**kwargs, "bars": changed_bars})
+    assert exc.value.code == "ATTEMPT_CONFLICT"
+    assert calls == ["replay"]
+
+    failure_db = workdir / "failure.sqlite"
+    (
+        failure_register,
+        failure_registry,
+        failure_hypothesis,
+        failure_scope,
+        failure_protocol,
+        failure_artifact,
+        _failure_candidate,
+    ) = _seal(failure_db)
+    failure_kwargs = {
+        **kwargs,
+        "register": failure_register,
+        "registry": failure_registry,
+        "hypothesis": failure_hypothesis,
+        "scope": failure_scope,
+        "artifact": failure_artifact,
+    }
+
+    def fail(*args, **inner):
+        calls.append("failed")
+        raise RuntimeError("simulated replay failure")
+
+    monkeypatch.setattr(runtime, "replay_strategy", fail)
+    with pytest.raises(RuntimeError, match="simulated replay failure"):
+        evaluate_candidate_oos(**failure_kwargs)
+    attempts = failure_register.attempts(failure_protocol.protocol_id)
+    assert len(attempts) == 1 and attempts[0].outcome is not None
+    assert attempts[0].outcome.kind is OutcomeKind.FAILED
+    diagnostic = json.loads(failure_register.failure_diagnostic("SYNTH-T15-ATTEMPT"))
+    assert diagnostic["message"] == "simulated replay failure"
+    assert diagnostic["error_type"] == "RuntimeError"
+    assert attempts[0].outcome.kind is OutcomeKind.FAILED
+
+    failed_calls = list(calls)
+    monkeypatch.setattr(
+        runtime, "replay_strategy", lambda *a, **k: pytest.fail("must not replay")
+    )
+    with pytest.raises(StrategyRuntimeRejected) as exc:
+        evaluate_candidate_oos(**failure_kwargs)
+    assert exc.value.code == "ATTEMPT_FAILED"
+    assert calls == failed_calls
+
+
+def test_v33_t15_holding_limit_uses_strictest_frozen_source(workdir) -> None:
+    bars = _hand_bars()
+    never = ["lt", ["field", "close"], ["int", 0]]
+
+    def liquidation_session(rows) -> int | None:
+        for row in rows:
+            fill = row["fill"]
+            if fill is not None and fill["fill_units"] < 0 and row["units"] == 0:
+                return row["session"]
+        return None
+
+    compiled_four = ss.compile_strategy_spec(_spec(exit=never, max_holding_sessions=4))
+    scope_four = _scope(max_holding_sessions=4)
+    assert (
+        liquidation_session(
+            replay_strategy(
+                compiled_four,
+                bars,
+                _config(max_holding_sessions=4),
+                hypothesis=_hypothesis(holding=2),
+                scope=scope_four,
+            ).rows
+        )
+        == 4
+    )
+    assert (
+        liquidation_session(
+            replay_strategy(
+                compiled_four,
+                bars,
+                _config(max_holding_sessions=4),
+                hypothesis=_hypothesis(holding=4),
+                scope=_scope(max_holding_sessions=2),
+            ).rows
+        )
+        == 4
+    )
+    assert (
+        liquidation_session(
+            replay_strategy(
+                compiled_four,
+                bars,
+                _config(max_holding_sessions=2),
+                hypothesis=_hypothesis(holding=4),
+                scope=scope_four,
+            ).rows
+        )
+        == 4
+    )
+    compiled_two = ss.compile_strategy_spec(_spec(exit=never, max_holding_sessions=2))
+    assert (
+        liquidation_session(
+            replay_strategy(
+                compiled_two,
+                bars,
+                _config(max_holding_sessions=4),
+                hypothesis=_hypothesis(holding=4),
+                scope=scope_four,
+            ).rows
+        )
+        == 4
+    )
+
+    db = workdir / "hypothesis.sqlite"
+    hypothesis = _hypothesis(holding=2)
+    scope = _scope(max_holding_sessions=4)
+    register, protocol = _freeze_protocol(db, hypothesis=hypothesis, scope=scope)
+    registry = LocalStrategyRegistry(db)
+    artifact = compile_strategy_artifact(
+        register=register,
+        registry=registry,
+        protocol_id=protocol.protocol_id,
+        hypothesis=hypothesis,
+        scope=scope,
+        spec=_spec(exit=never, max_holding_sessions=4),
+        strategy_id="T15-HOLD",
+        model_call_ref="call-hold",
+        message="lenient spec and config",
+        created_at=SEALED_AT,
+    )
+    seal_candidate(
+        register=register,
+        registry=registry,
+        candidate_id="CAND-T15-HOLD",
+        protocol_id=protocol.protocol_id,
+        artifact=artifact,
+        hypothesis=hypothesis,
+        scope=scope,
+        parameters={"threshold": 1000},
+        costs_ref="COSTS-T15",
+        costs=CostModel(0, 0),
+        train_data={"symbol": "SYNTH-T15", "bars": bars[:4]},
+        benchmark_ref="BENCH-T15",
+        engine_ref=ENGINE_REF,
+        sealed_at=SEALED_AT,
+    )
+    result = evaluate_candidate_oos(
+        register=register,
+        registry=registry,
+        candidate_id="CAND-T15-HOLD",
+        hypothesis=hypothesis,
+        scope=scope,
+        artifact=artifact,
+        parameters={"threshold": 1000},
+        costs_ref="COSTS-T15",
+        costs=CostModel(0, 0),
+        train_data={"symbol": "SYNTH-T15", "bars": bars[:4]},
+        benchmark_ref="BENCH-T15",
+        engine_ref=ENGINE_REF,
+        bars=bars,
+        replay_config=_config(max_holding_sessions=4),
+        attempt_id="SYNTH-T15-HOLD",
+        started_at=START,
+        finished_at=END,
+    )
+    assert liquidation_session(result["rows"]) == 4

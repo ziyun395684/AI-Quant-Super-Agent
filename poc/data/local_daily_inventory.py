@@ -316,6 +316,7 @@ def _window_descriptor(
     *,
     side: str,
     split_date: str | None,
+    common_sessions: int,
 ) -> dict[str, object]:
     symbols = {}
     for code, bars in sorted(parts.items()):
@@ -345,11 +346,18 @@ def _window_descriptor(
         )
     else:
         raise LocalDailyInventoryRejected(f"unknown window side: {side}")
+    symbols_sufficient = (
+        bool(nonempty)
+        and globally_disjoint
+        and all(len(bars) >= minimum for bars in parts.values())
+    )
+    common_sufficient = common_sessions >= minimum
     return {
         "side": side,
-        "sufficient": bool(nonempty)
-        and globally_disjoint
-        and all(len(bars) >= minimum for bars in parts.values()),
+        "sufficient": symbols_sufficient and common_sufficient,
+        "symbols_sufficient": symbols_sufficient,
+        "common_sessions": common_sessions,
+        "common_sufficient": common_sufficient,
         "globally_disjoint": globally_disjoint,
         "split_date": split_date,
         "min_window_sessions": minimum,
@@ -426,9 +434,10 @@ def run_local_baseline(
     The accepted pool is always rebuilt from a full root inventory.  A caller-supplied
     inventory is only an assertion that must match that full scan; a subset or altered
     inventory is rejected instead of becoming the candidate pool.
-    PASS requires at least two accepted symbols and both windows long enough for every
-    accepted symbol.  Otherwise the result is WAIT_EXT with no ledger digest; no fake
-    rows or substituted data are created.
+    PASS requires at least two accepted symbols, at least min_window_sessions common
+    calendar sessions in each window, and both windows long enough for every accepted
+    symbol.  Otherwise the result is WAIT_EXT with no ledger digest; no fake rows or
+    substituted data are created.
     """
     if min_window_sessions < 2:
         raise LocalDailyInventoryRejected("min_window_sessions must be at least 2")
@@ -456,7 +465,10 @@ def run_local_baseline(
         else set()
     )
     common_calendar = sorted(common_dates)
-    split_index = len(common_calendar) // 2
+    common_sessions = len(common_calendar)
+    split_index = common_sessions // 2
+    train_common_sessions = split_index
+    validation_common_sessions = common_sessions - split_index
     split_day = common_calendar[split_index] if common_calendar else None
     split_date = split_day.isoformat() if split_day is not None else None
     train_parts: dict[str, tuple] = {}
@@ -471,18 +483,26 @@ def run_local_baseline(
                 bar for bar in bars if bar.available_at.date() >= split_day
             )
     train = _window_descriptor(
-        train_parts, min_window_sessions, side="train", split_date=split_date
+        train_parts,
+        min_window_sessions,
+        side="train",
+        split_date=split_date,
+        common_sessions=train_common_sessions,
     )
     validation = _window_descriptor(
-        validation_parts, min_window_sessions, side="validation", split_date=split_date
+        validation_parts,
+        min_window_sessions,
+        side="validation",
+        split_date=split_date,
+        common_sessions=validation_common_sessions,
     )
     windows = {
         "split": "global common-calendar half split; no global overlap",
         "split_rule": SPLIT_RULE_ID,
         "split_date": split_date,
-        "common_sessions": len(common_calendar),
-        "train_common_sessions": split_index,
-        "validation_common_sessions": len(common_calendar) - split_index,
+        "common_sessions": common_sessions,
+        "train_common_sessions": train_common_sessions,
+        "validation_common_sessions": validation_common_sessions,
         "min_window_sessions": min_window_sessions,
         "train": train,
         "validation": validation,
@@ -492,10 +512,14 @@ def run_local_baseline(
     reasons = []
     if len(codes) < 2:
         reasons.append(f"INSUFFICIENT_POOL:{len(codes)}")
-    if not train["sufficient"]:
+    if not train["symbols_sufficient"]:
         reasons.append("INSUFFICIENT_TRAIN_WINDOW")
-    if not validation["sufficient"]:
+    elif not train["common_sufficient"]:
+        reasons.append("INSUFFICIENT_COMMON_TRAIN_SESSIONS")
+    if not validation["symbols_sufficient"]:
         reasons.append("INSUFFICIENT_VALIDATION_WINDOW")
+    elif not validation["common_sufficient"]:
+        reasons.append("INSUFFICIENT_COMMON_VALIDATION_SESSIONS")
     result: dict[str, object] = {
         "format": LEDGER_FORMAT,
         "task_id": "T16",
