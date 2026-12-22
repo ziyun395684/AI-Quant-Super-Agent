@@ -1,3 +1,15 @@
+## 2026-12-21 — V3.3 T11 受限策略执行与版本化股票日线撮合（DEV PASS，B 线）
+
+- 新增 `poc/backtest/stock_daily_execution.py`（引擎 `stock-daily-execution-v1`）：受限特征视图只暴露复权特征价与信号可见时点，成交使用原始价并仅在严格晚于可见时点的下一根日线收盘完成；仅 `NEXT_CLOSE_V1` 开放，`NEXT_OPEN_V1` 等口径在未单独测试前拒绝。显式 `MarketRules` 校验手数、佣金率/最低佣金、印花税、过户费、滑点、成交量参与率与 T+1/部分成交参数；缺机构成本或复权依据时标 `EXPLORATORY` 并列出限制，不以默认零成本冒充可执行证据。
+- 支持 T+1 库存、停牌、单边涨跌停、拒单与部分成交、最低佣金、手数单位、分红送转及挂单重试；现金、预先固定持有、简单规则三基线使用相同初始现金、交易日、规则、成本、滑点与可交易性。事件与批量引擎独立逐日核对现金、持仓、费用、成交与权益，篡改后报告首个差异日期与字段。F3 手算金标准终点权益 10026/9966/10000/9993 分；次开 800/次收 900 反例验证次收盘成交且无同日观察即时成交；特征价 400/执行原始价 900 分离；成本例成交价 1051/1029、费用 5/6、权益 99967。
+- 定向 `tests/unit/test_m07_synthetic_close_accounting.py -k v33_t11` 12 passed（16 deselected），受影响回归 116 passed，Ruff check/format 2 文件、OpenSpec m07 strict 与全量 29 项 strict 通过；红测（基线树缺新模块）收集错误 1。摘要摘要值 `sha256:ebd77b964bc562e050ef8e63c1094a86a0ce75c870c318f270f7f8fe83b9346d`，命令、JUnit、手算差异表与业务摘要见 [T11 收据](artifacts/v33/T11/T11-20261221/result.json)。旧合成会计文件未改；仅 DEV/LAB 合成机制，真实市场制度、机构成本/复权依据、盲测/OOS 隔离与正式 AT04 未验。单独本地提交、不推送；B 线停在 T11 等待 A 集成。
+
+## 2026-12-21 — V3.3 T10 可追溯研究池分片快照（DEV PASS，B 线）
+
+- 新增 `poc/data/universe_snapshot.py`（`aqs-universe-snapshot-v1`）：从临时中文列 CSV 与冻结日历按日期和标的分片流式构建时点研究池，保留市场前缀/原始代码/时区/当日成分资格/来源/修订时点及 Bronze 源文件摘要、Silver 日分片、Gold 清单摘要三层引用；同日修订按可知时点选择版本，重复行归并去重，停牌/退市/未来加入/缺失显式分类，主源坏行由备用源回退、源冲突隔离，坏数据以显式排除或坏源条目保留在分母中。
+- 扩展 `local_daily.py`、`local_data_sources.py`、`local_incremental.py`、`research_windows.py`：接受并保留市场前缀代码；相同重复日线幂等跳过、不同重复仍拒绝；新增 `validate_scan_sessions` 限制 3–24 个有序时点且不得越过决策截止；`UniverseSnapshot.scan_view` 仅返回 1–16 个唯一合规标的的有界切片，摘要只覆盖所选可见记录，16/24 LAB 上限保留。改分片顺序不改变池快照/扫描摘要；追加未来数据不改变早期候选与 PIT 摘要（完整 Gold 引用因新增源分片而变化）。
+- 33 个标的、305 个合成交易日夹具覆盖同日修订、重复、停牌、退市、未来加入、坏源、主备回退及对照源冲突；原始分母 34 = 保留 30 + 排除 4（2 个源冲突、1 个坏数据、1 个坏源文件）。业务摘要记录数据版本、峰值内存（约 70.3 MiB，合成夹具测量）、首尾可用日、PIT/Gold 摘要与排除清单。定向 `-k v33_t10` 2 passed，受影响回归 148 passed，Ruff check/format 6 文件、OpenSpec m05 strict 通过；红测（基线树缺失新 API）收集错误 1。命令、JUnit 与摘要见 [T10 收据](artifacts/v33/T10/T10-20261221/result.json)。仅 DEV/LAB 合成机制，真实数据授权、盲测/OOS 隔离与正式 DATA 验收未扩大；单独本地提交，不推送。B 线下一项 T11。
+
 ## 2026-12-21 — W01 A / T09 研究角色适配与零外发联调（DEV PASS）
 
 - 在 A 独立工作树（BASE ebe6621）新增 `poc/model_gateway/research_roles.py`：ResearchRole.v1 五角色共用既有 LAB 决策校验，显式 MOCK 与 CallGate 计数传输 TEST_TRANSPORT；宿主授权精确 mission/round/task/role、opaque SHA-256 refs、端点及模型配置修订与请求摘要。元数据预检不读密钥；受控适配器不提供默认真实发送。输出可信收据用量、版本、模型/来源、prompt/response 摘要、决策及工件索引。

@@ -19,6 +19,7 @@ from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
 
 from poc.data.local_daily import SHANGHAI, LocalDailyRejected, read_daily_csv
+from poc.data.local_market_mapping import MappingRejected, to_synthetic_instrument
 from poc.replay.synthetic_matching import SyntheticBar
 
 CONFIG_FORMAT = "aqs-local-data-sources-v1"
@@ -27,7 +28,7 @@ _PRIMARY = "primary"
 _BACKUP = "backup"
 _LABEL = re.compile(r"[A-Za-z0-9._-]{1,48}")
 _STD_REQUIRED = ("date", "open", "close", "high", "low", "volume")
-_STD_CODE = re.compile(r"(?:^|_)(\d{6})$")
+_STD_CODE = re.compile(r"(?:^|_)((?:(?:SH|SZ|BJ)[._]?)?\d{6})$")
 _SPEC_KEYS = frozenset({"source_id", "provider", "format", "path"})
 _CONFIG_KEYS = frozenset({"format", "primary", "backups", "cross_checks"})
 
@@ -279,8 +280,15 @@ def _std_date(value: str, row: int) -> datetime:
 def _std_instrument(path: Path) -> str:
     match = _STD_CODE.search(path.stem)
     if match is None:
-        raise DataSourceRejected("standard CSV filename must end with a six-digit code")
-    return f"SYN_{match.group(1)}"
+        raise DataSourceRejected(
+            "standard CSV filename must end with a six-digit code or market-prefixed code"
+        )
+    try:
+        return to_synthetic_instrument(match.group(1))
+    except MappingRejected as exc:
+        raise DataSourceRejected(
+            "standard CSV filename must end with a six-digit code or market-prefixed code"
+        ) from exc
 
 
 def _read_standard_en_csv(path: Path) -> tuple[SyntheticBar, ...]:
