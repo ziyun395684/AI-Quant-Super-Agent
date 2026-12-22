@@ -1692,3 +1692,78 @@ def test_v33_t15_holding_limit_uses_strictest_frozen_source(workdir) -> None:
         finished_at=END,
     )
     assert liquidation_session(result["rows"]) == 4
+
+
+def test_v33_t15_oos_rejects_in_progress_attempt_without_replaying(
+    workdir, monkeypatch
+) -> None:
+    import poc.research.strategy_runtime as runtime
+
+    db = workdir / "research.sqlite"
+    register, registry, hypothesis, scope, protocol, artifact, candidate = _seal(db)
+    bars = _hand_bars()
+    config = _config(sellable_overrides=((6, 100),))
+    costs = CostModel(0, 0)
+    train_data = {"symbol": "SYNTH-T15", "bars": bars[:4]}
+    attempt_id = "SYNTH-T15-IN-PROGRESS"
+    inputs = {
+        "candidate_id": candidate.candidate_id,
+        "protocol_id": candidate.protocol_id,
+        "strategy_id": candidate.strategy_id,
+        "artifact_version": candidate.artifact_version,
+        "hypothesis_ref": candidate.hypothesis_ref,
+        "search_scope_digest": candidate.search_scope_digest,
+        "artifact_digest": candidate.artifact_digest,
+        "parameters_digest": candidate.parameters_digest,
+        "costs_ref": candidate.costs_ref,
+        "costs_digest": candidate.costs_digest,
+        "train_data_digest": candidate.train_data_digest,
+        "benchmark_ref": candidate.benchmark_ref,
+        "engine_ref": candidate.engine_ref,
+        "compiler_version": candidate.compiler_version,
+        "tests_digest": candidate.tests_digest,
+        "sealed_at": candidate.sealed_at.isoformat(timespec="microseconds"),
+        "attempt_id": attempt_id,
+        "started_at": START.isoformat(timespec="microseconds"),
+        "finished_at": END.isoformat(timespec="microseconds"),
+        "replay_config": config.document,
+        "replay_config_digest": config.digest,
+        "bars_digest": _canonical_digest(bars),
+    }
+    assert register.claim_start(
+        attempt_id,
+        protocol.protocol_id,
+        started_at=START,
+        inputs=json.dumps(
+            inputs, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+        ).encode("utf-8"),
+    )
+
+    monkeypatch.setattr(
+        runtime, "replay_strategy", lambda *a, **k: pytest.fail("must not replay")
+    )
+    with pytest.raises(StrategyRuntimeRejected) as exc:
+        evaluate_candidate_oos(
+            register=register,
+            registry=registry,
+            candidate_id=CANDIDATE,
+            hypothesis=hypothesis,
+            scope=scope,
+            artifact=artifact,
+            parameters={"threshold": 1000},
+            costs_ref="COSTS-T15",
+            costs=costs,
+            train_data=train_data,
+            benchmark_ref="BENCH-T15",
+            engine_ref=ENGINE_REF,
+            bars=bars,
+            replay_config=config,
+            attempt_id=attempt_id,
+            started_at=START,
+            finished_at=END,
+        )
+    assert exc.value.code == "ATTEMPT_IN_PROGRESS"
+    attempts = register.attempts(protocol.protocol_id)
+    assert len(attempts) == 1 and attempts[0].outcome is None
+    with pytest.raises(KeyError):
+        register.attempt_result(attempt_id)

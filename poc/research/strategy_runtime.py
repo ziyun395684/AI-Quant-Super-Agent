@@ -728,7 +728,7 @@ def evaluate_candidate_oos(
     }
     input_payload = _canonical(input_document).encode("utf-8")
     try:
-        register.claim_start(
+        claimed = register.claim_start(
             attempt_id,
             candidate.protocol_id,
             started_at=started,
@@ -746,6 +746,8 @@ def evaluate_candidate_oos(
     )
     if attempt is None:
         raise _reject("ATTEMPT_CONFLICT", "attempt was not registered")
+    if not claimed and attempt.outcome is None:
+        raise _reject("ATTEMPT_IN_PROGRESS", "existing attempt has no recorded outcome")
     if attempt.outcome is not None:
         if attempt.outcome.kind is not OutcomeKind.COMPLETED:
             raise _reject(
