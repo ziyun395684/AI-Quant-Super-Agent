@@ -317,3 +317,53 @@ def test_review_pool_and_call_integrity(loss_rounds, field):
             ).digest
     with pytest.raises(ValueError):
         mission.replay_frozen_round(_resign(archive))
+
+
+@pytest.mark.parametrize("index", [6, 7])
+@pytest.mark.parametrize("field", ["refs", "context"])
+def test_review_host_request_evidence(loss_rounds, index, field):
+    archive = deepcopy(loss_rounds[0])
+    node = archive["nodes"][index]
+    if field == "refs":
+        node["refs"] = ["OTHER"]
+    else:
+        node["context"]["candidate_id" if index == 6 else "risk_status"] = "OTHER"
+    with pytest.raises(ValueError):
+        mission.replay_frozen_round(_resign(archive))
+
+
+def test_review_stopped_revision_retains_verified_prefix(monkeypatch):
+    from . import test_v33_mission_e2e as e2e
+
+    original = e2e._role_body
+
+    def unchanged(variant, role, refs, context):
+        if role == "A04":
+            return original("normal", role, refs, {})
+        return original(variant, role, refs, context)
+
+    monkeypatch.setattr(e2e, "_role_body", unchanged)
+    first, second = _run("stopped_revision", rounds=2, prices=_LOSS_PRICES)
+    assert second["reason"] == "INEFFECTIVE_REVISION" and second["evaluation"] is None
+    assert mission.replay_frozen_round(second, parent=first)["parent_check"] == "VERIFIED"
+    accepted = []
+    for field in ("parent", "protocol", "lineage", "digest", "risk", "parent_version"):
+        archive = deepcopy(second)
+        if field == "parent":
+            archive["parent_artifact_digest"] = "1" * 64
+        if field == "protocol":
+            archive["protocol"]["hypothesis_ref"] = "2" * 64
+        if field == "lineage":
+            archive["lineage"] = []
+        if field == "digest":
+            archive["lineage"][0]["payload_digest"] = "4" * 64
+        if field == "risk":
+            archive["risk"] = first["risk"]
+        if field == "parent_version":
+            archive["parent_artifact_digest"] = None
+        try:
+            mission.replay_frozen_round(_resign(archive), parent=first)
+        except ValueError:
+            continue
+        accepted.append(field)
+    assert not accepted

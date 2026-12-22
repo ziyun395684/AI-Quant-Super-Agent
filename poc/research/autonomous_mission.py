@@ -36,6 +36,7 @@ from poc.research.feature_ops import MARKET_FIELDS
 from poc.research.frozen_round_checks import (
     check_envelope,
     check_execution,
+    check_lineage,
     check_parent,
     check_snapshots,
     check_window,
@@ -563,9 +564,32 @@ def _replay_frozen_round(archive, parent):
         if hypothesis_key(hypothesis) != hkey:
             raise ValueError("frozen hypothesis key mismatch")
     evaluation = archive.get("evaluation")
+    if evaluation is None and archive.get("feedback") is not None:
+        raise ValueError("frozen archive without an evaluation cannot carry feedback")
+    protocol = archive.get("protocol")
+    scope = search_scope()
+    if protocol is not None:
+        if _canon(archive["search_scope"]) != _canon(_scope_document(scope)):
+            raise ValueError("frozen search scope mismatch")
+        if protocol.get("frozen_at") != archive["window"]["cutoff"]:
+            raise ValueError("frozen protocol cutoff mismatch")
+        if protocol.get("parameters_ref") != scope.digest:
+            raise ValueError("frozen protocol search scope mismatch")
+        if protocol.get("hypothesis_ref") != hkey:
+            raise ValueError("frozen protocol hypothesis mismatch")
+        expected_protocol_id = (
+            "SYNTH-V33-"
+            + sha256(f"{mission_id}:{round_no}:{hkey}".encode()).hexdigest()[:32].upper()
+        )
+        if protocol.get("protocol_id") != expected_protocol_id:
+            raise ValueError("frozen protocol id mismatch")
+        if protocol.get("evaluation_ref") != _hex(f"v33-oos:{mission_id}:{round_no}:{hkey}"):
+            raise ValueError("frozen protocol evaluation ref mismatch")
+        if protocol.get("strategy_ref") != _hex(f"v33-strategy:{expected_protocol_id}"):
+            raise ValueError("frozen protocol strategy ref mismatch")
+    check_lineage(archive, parent, historical=historical)
     recomputed: dict[str, object] | None = None
     if isinstance(evaluation, Mapping):
-        protocol = archive.get("protocol")
         strategy = archive.get("strategy")
         candidate = archive.get("candidate")
         costs = archive.get("costs")
@@ -577,9 +601,6 @@ def _replay_frozen_round(archive, parent):
             raise ValueError("frozen evaluation lacks frozen bindings")
         if hypothesis is None or hkey is None:
             raise ValueError("frozen evaluation lacks a hypothesis")
-        scope = search_scope()
-        if _canon(scope_doc) != _canon(_scope_document(scope)):
-            raise ValueError("frozen search scope mismatch")
         spec = strategy.get("spec")
         if "A04" not in validated or validated["A04"] != spec:
             raise ValueError("frozen strategy spec disagrees with the A04 response")
@@ -615,20 +636,6 @@ def _replay_frozen_round(archive, parent):
             raise ValueError("frozen artifact digest mismatch")
         if artifact.artifact_digest != candidate.get("artifact_digest"):
             raise ValueError("frozen candidate artifact digest mismatch")
-        if protocol.get("parameters_ref") != scope.digest:
-            raise ValueError("frozen protocol search scope mismatch")
-        if protocol.get("hypothesis_ref") != hkey:
-            raise ValueError("frozen protocol hypothesis mismatch")
-        expected_protocol_id = (
-            "SYNTH-V33-"
-            + sha256(f"{mission_id}:{round_no}:{hkey}".encode()).hexdigest()[:32].upper()
-        )
-        if protocol.get("protocol_id") != expected_protocol_id:
-            raise ValueError("frozen protocol id mismatch")
-        if protocol.get("evaluation_ref") != _hex(f"v33-oos:{mission_id}:{round_no}:{hkey}"):
-            raise ValueError("frozen protocol evaluation ref mismatch")
-        if protocol.get("strategy_ref") != _hex(f"v33-strategy:{expected_protocol_id}"):
-            raise ValueError("frozen protocol strategy ref mismatch")
         frozen_at = _parse_time(protocol.get("frozen_at"), "protocol frozen_at")
         sealed_at = _parse_time(candidate.get("sealed_at"), "candidate sealed_at")
         started_at = _parse_time(evaluation.get("started_at"), "attempt started_at")
@@ -688,7 +695,7 @@ def _replay_frozen_round(archive, parent):
         train_bars = check_snapshots(archive, historical=historical)
         if train_bars is not None:
             _verify_revision(archive, train_bars, spec, scope)
-        check_execution(archive, parent, historical=historical)
+        check_execution(archive)
         result = replay_strategy(
             compiled,
             bars,
@@ -755,17 +762,9 @@ def _replay_frozen_round(archive, parent):
             raise ValueError("frozen evaluation lacks the A04 strategy response")
     elif evaluation is not None:
         raise ValueError("frozen evaluation must be a mapping")
-    else:
-        if any(archive.get(key) is not None for key in ("strategy", "candidate", "candidate_id")):
-            raise ValueError("frozen strategy without an evaluation")
-        if archive["reason"] == "INEFFECTIVE_REVISION" or archive.get("revision_probe") is not None:
-            scope = search_scope()
-            if _canon(archive["search_scope"]) != _canon(_scope_document(scope)):
-                raise ValueError("frozen search scope mismatch")
-            train_bars = check_snapshots(archive, historical=False)
-            _verify_revision(archive, train_bars, validated["A04"], scope)
-        if archive.get("feedback") is not None:
-            raise ValueError("frozen archive without an evaluation cannot carry feedback")
+    elif archive["reason"] == "INEFFECTIVE_REVISION" or archive.get("revision_probe") is not None:
+        train_bars = check_snapshots(archive, historical=False)
+        _verify_revision(archive, train_bars, validated["A04"], scope)
     return {
         "parent_check": "VERIFIED" if parent is not None else "NOT_RUN",
         "limitations": limitations,

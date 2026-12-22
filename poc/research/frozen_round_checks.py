@@ -496,6 +496,10 @@ def check_parent(archive, parent):
             strategy["parent_version"] == (prior["version"] if prior else None), "parent version"
         )
     context = calls.get("A04", {}).get("context", {})
+    if "parent_version" in context:
+        _require(
+            context["parent_version"] == (prior["version"] if prior else None), "A04 parent version"
+        )
     if context.get("parent_spec") is not None:
         _require(
             prior
@@ -506,10 +510,9 @@ def check_parent(archive, parent):
         )
 
 
-def check_execution(archive, parent, *, historical):
-    """Cross-check redundant claims against execution and the five registered stages."""
+def check_execution(archive):
+    """Cross-check completed host tasks against the archived execution."""
     evaluation = archive["evaluation"]
-    protocol = archive["protocol"]
     strategy = archive["strategy"]
     number = archive["round_no"]
     tag = sha256(archive["mission_id"].encode()).hexdigest()[:10].upper()
@@ -523,12 +526,13 @@ def check_execution(archive, parent, *, historical):
     calls = {call["role"]: call for call in archive["role_calls"]}
     _require(calls["A04"]["call_ref"] == strategy["model_call_ref"], "A04 receipt")
     nodes = {n["key"]: n for n in archive["nodes"]}
-    _require(nodes["split"]["result_digest"] == _digest(protocol), "protocol node")
     _require(nodes["strategy"]["result_digest"] == strategy["spec_digest"], "strategy node")
     fill_count = evaluation["summary"]["fills"]
     backtest = nodes["backtest"]
     _require(
-        backtest["result_digest"] == evaluation["evidence_digest"]
+        backtest["refs"] == [candidate]
+        and backtest["context"] == {"candidate_id": candidate}
+        and backtest["result_digest"] == evaluation["evidence_digest"]
         and backtest["role_output"]
         == {
             "ref": candidate,
@@ -542,15 +546,24 @@ def check_execution(archive, parent, *, historical):
     if "A09" in calls:
         context = calls["A09"]["context"]
         _require(
-            context["ledger_digest"] == evaluation["ledger_digest"]
+            calls["A09"]["refs"] == [candidate]
+            and context["ledger_digest"] == evaluation["ledger_digest"]
             and context["candidate_id"] == candidate
             and context["fills"] == fill_count,
             "archive role evidence",
         )
     risk = archive["risk"]
+    _require((risk is not None) == (nodes["risk"]["state"] == "SUCCEEDED"), "risk status")
     if risk is not None:
         _require(
             risk["ref"] == candidate
+            and (
+                nodes["risk"]["terminal_reason"]
+                or (
+                    nodes["risk"]["context"] == {"risk_status": risk["status"]}
+                    and nodes["risk"]["refs"] == [candidate]
+                )
+            )
             and nodes["risk"]["result_digest"] == _digest(risk)
             and nodes["risk"]["role_output"] == risk,
             "risk node",
@@ -565,57 +578,113 @@ def check_execution(archive, parent, *, historical):
         )
     if archive["reason"] == "A09_REJECTED":
         _require(archive["disposition"]["disposition"] == "REJECT", "rejection")
+
+
+def check_lineage(archive, parent, *, historical):
+    """Verify exactly the stages reached, even when a revision stops before OOS."""
+    nodes = {n["key"]: n for n in archive["nodes"]}
+    calls = {c["role"]: c for c in archive["role_calls"]}
     hkey = archive["hypothesis_key"]
+    protocol = archive["protocol"]
+    strategy = archive["strategy"]
+    evaluation = archive["evaluation"]
+    number = archive["round_no"]
+    tag = sha256(archive["mission_id"].encode()).hexdigest()[:10].upper()
+    _require(
+        (hkey is not None) == (nodes["hypothesis"]["state"] == "SUCCEEDED")
+        and (protocol is not None) == (nodes["split"]["state"] == "SUCCEEDED"),
+        "lineage state",
+    )
+    if evaluation is None:
+        _require(
+            all(
+                archive.get(key) is None
+                for key in (
+                    "strategy",
+                    "candidate_id",
+                    "candidate",
+                    "risk",
+                    "disposition",
+                    "parameters",
+                    "parameters_digest",
+                    "costs",
+                    "feedback",
+                )
+            ),
+            "unexecuted stage",
+        )
+    if not hkey:
+        _require(
+            archive["lineage"] == [] and not archive.get("parent_artifact_digest"),
+            "lineage without hypothesis",
+        )
+        return
     decision = archive["decision"]
     opportunity_id = archive["opportunity"].get("opportunity_id") or archive.get(
         "selected_opportunity_id"
     )
-    subject = {
-        "decision_id": decision["decision_id"],
-        "selected_ref": decision["selected_ref"],
-        "opportunity_id": opportunity_id,
-        "decision": decision,
-    }
-    parent_digest = archive.get("parent_artifact_digest")
-    if parent is not None:
-        actual = (parent.get("strategy") or {}).get("artifact_digest")
-        _require(historical or parent_digest == actual, "parent artifact")
-        parent_digest = actual
-    if strategy["parent_version"] is None:
-        _require(parent_digest is None and strategy["version"] == 1, "root strategy")
-    elif not historical:
-        _require(
-            number == 2
-            and strategy["version"] == 2
-            and strategy["parent_version"] == 1
-            and re.fullmatch("[0-9a-f]{64}", parent_digest),
-            "revision version",
-        )
     payloads = {
-        "TOPIC_SELECTION": subject,
+        "TOPIC_SELECTION": {
+            "decision_id": decision["decision_id"],
+            "selected_ref": decision["selected_ref"],
+            "opportunity_id": opportunity_id,
+            "decision": decision,
+        },
         "HYPOTHESIS": {
             "hypothesis_id": hkey,
             "hypothesis_key": hkey,
             "hypothesis": archive["hypothesis"],
         },
-        "PROTOCOL": {
+    }
+    if protocol:
+        _require(nodes["split"]["result_digest"] == _digest(protocol), "protocol node")
+        payloads["PROTOCOL"] = {
             **protocol,
             "hypothesis_id": hkey,
             "trial_cap": 1,
             "cost_ref": archive["costs_ref"],
-        },
-        "STRATEGY_PARAMS": {
-            "strategy_id": strategy["strategy_id"],
-            "protocol_id": protocol["protocol_id"],
-            "parameter_space": archive["hypothesis"]["parameter_space"],
-            "hypothesis_ref": hkey,
-            "spec": strategy["spec"],
-            "spec_digest": strategy["spec_digest"],
-            "parent_version": strategy["parent_version"] or 0,
-            "parent_artifact_digest": parent_digest or "",
-        },
-        "RESULT": {
-            "candidate_id": candidate,
+        }
+
+    proposal = nodes["strategy"]
+    parent_digest = archive.get("parent_artifact_digest")
+    parent_version = None
+    if proposal["state"] == "SUCCEEDED":
+        call = calls["A04"]
+        parent_version = (
+            strategy["parent_version"] if strategy else call["context"].get("parent_version")
+        )
+        if parent is not None:
+            actual = (parent.get("strategy") or {}).get("artifact_digest")
+            _require(historical or parent_digest == actual, "parent artifact")
+            parent_digest = actual
+        if not historical:
+            if parent_version is None:
+                _require(parent_digest is None, "unexpected parent artifact")
+            else:
+                _require(
+                    number == 2
+                    and parent_version == 1
+                    and re.fullmatch("[0-9a-f]{64}", parent_digest),
+                    "revision parent",
+                )
+        if strategy:
+            _require(strategy["version"] == (parent_version or 0) + 1, "strategy version")
+        if not proposal["terminal_reason"]:
+            payloads["STRATEGY_PARAMS"] = {
+                "strategy_id": f"V33-{tag}",
+                "protocol_id": protocol["protocol_id"],
+                "parameter_space": archive["hypothesis"]["parameter_space"],
+                "hypothesis_ref": hkey,
+                "spec": call["decision"],
+                "spec_digest": proposal["result_digest"],
+                "parent_version": parent_version or 0,
+                "parent_artifact_digest": parent_digest or "",
+            }
+    else:
+        _require(parent_digest is None, "unbound parent artifact")
+    if evaluation is not None:
+        payloads["RESULT"] = {
+            "candidate_id": archive["candidate_id"],
             "attempt_id": evaluation["attempt_id"],
             "strategy_id": strategy["strategy_id"],
             "terminal_reason": "BACKTESTED",
@@ -624,16 +693,16 @@ def check_execution(archive, parent, *, historical):
             "evidence_digest": evaluation["evidence_digest"],
             "summary": evaluation["summary"],
             "parent_archive_digest": archive["previous_archive_digest"] or "",
-        },
-    }
+        }
     _require([r["stage"] for r in archive["lineage"]] == list(payloads), "lineage order")
     for record in archive["lineage"]:
         stage = record["stage"]
+        # Historical A04 did not carry the parent version on a rejected proposal.
         if (
             historical
             and stage == "STRATEGY_PARAMS"
-            and strategy["parent_version"]
             and not parent_digest
+            and (parent_version or (not strategy and number == 2 and parent is None))
         ):
-            continue  # The parent artifact was never copied into this historical single-round file.
+            continue
         _require(record["payload_digest"] == _digest(payloads[stage]), f"{stage} lineage")
