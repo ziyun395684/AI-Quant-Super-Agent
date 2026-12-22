@@ -1,0 +1,1825 @@
+"""Autonomous V2 mission: fixed-version, host-validated research rounds.
+
+Each round is a new nine-node DAG recorded through the task request journal and
+the synthetic agent dispatcher. A round fixes the hypothesis and search scope
+before the strategy spec is written, seals one candidate before OOS exposure and
+only lets a diagnosed strategy rejection trigger a second round on unconsumed
+data. Unknown faults stop. Frozen role responses can be replayed without any
+transport or model call.
+"""
+
+from __future__ import annotations
+
+import csv
+import json
+from datetime import UTC, datetime
+from decimal import DecimalException
+from hashlib import sha256
+from pathlib import Path
+from time import time
+from typing import Any, Callable, Mapping
+
+from sqlalchemy import inspect as sqlalchemy_inspect
+from sqlalchemy import text
+
+from poc.security.sandbox_artifacts import ArtifactRejected
+
+from poc.data.synthetic_ohlcv import FrozenOHLCVStore
+from poc.model_gateway.research_roles_v2 import (
+    RoleBudgetExhausted,
+    RoleRequestV2,
+    V2RoleReply,
+    ResearchRoleV2Rejected,
+    read_role_calls,
+    validate_decision,
+)
+from poc.research.feature_ops import MARKET_FIELDS
+from poc.research.hypothesis_contract import (
+    HypothesisContractRejected,
+    LineageStage,
+    ResourceLimits,
+    assess_policy_risk,
+    hypothesis_from_raw,
+    hypothesis_key,
+    load_lineage,
+    opportunity_from_raw,
+    record_lineage,
+    research_decision_from_raw,
+)
+from poc.research.lab_stock_scan import StockOpportunity, scan_lab_stocks
+from poc.research.local_strategy_registry import LocalStrategyRegistry, StrategyArtifactV2
+from poc.research.mission_spec import MissionLimits
+from poc.research.strategy_runtime import (
+    ENGINE_REF,
+    CostModel,
+    ReplayConfig,
+    SearchScope,
+    StrategyRuntimeRejected,
+    compile_strategy_artifact,
+    evaluate_candidate_oos,
+    replay_strategy,
+    seal_candidate,
+)
+from poc.research.strategy_spec_v2 import (
+    DEFAULT_REGISTRY,
+    MAX_DEPTH,
+    MAX_HELD_SESSIONS,
+    MAX_NODES,
+    MAX_WARMUP,
+    MAX_WEIGHT_BPS,
+    MAX_WINDOW,
+    MIN_WEIGHT_BPS,
+    InvalidStrategySpec,
+    canonical_json,
+    compile_strategy_spec,
+    self_test_vectors,
+    strategy_digest,
+)
+from poc.research.synthetic_experiment_register import (
+    FrozenProtocol,
+    SyntheticExperimentRegister,
+)
+from poc.scheduler.agent_dispatcher import SyntheticAgentDispatcher
+from poc.scheduler.agent_roster import AgentId, WorkType
+from poc.scheduler.task_journal import Action, Command, SyntheticTaskJournal
+from poc.scheduler.task_requests import (
+    TaskExecutionResult,
+    failure_result,
+    load_task_request,
+    mission_node_payload,
+    record_task_result,
+    save_mission_node,
+)
+from poc.security.control import SafetyControl
+
+PIPELINE = "AUTONOMOUS_V2"
+BENCHMARK_REF = "V33-BENCH-SYNTH"
+COSTS_REF = "V33-COSTS-ZERO"
+RECOVERABLE_ROUND_REASONS = frozenset({"STRATEGY_REJECTED"})
+_STRATEGY_REJECTION_CODES = frozenset(
+    {
+        "INVALID_SPEC",
+        "EXECUTION_REF_NOT_APPROVED",
+        "RISK_REF_NOT_APPROVED",
+        "MARKET_NOT_IN_SCOPE",
+        "PERIOD_NOT_IN_SCOPE",
+        "SIZING_OUT_OF_SCOPE",
+        "HOLDING_EXCEEDS_SCOPE",
+        "WARMUP_EXCEEDS_SCOPE",
+        "OPERATOR_NOT_IN_SCOPE",
+        "FEATURE_NOT_PERMITTED",
+        "WINDOW_EXCEEDS_SCOPE",
+        "DEPTH_EXCEEDS_SCOPE",
+        "NODES_EXCEED_SCOPE",
+        "SHORT_NOT_ALLOWED",
+    }
+)
+_NODES = (
+    ("pool", AgentId.A03, WorkType.DATA_RESEARCH),
+    ("opportunity", AgentId.A01, WorkType.OPPORTUNITY_SCAN),
+    ("decision", AgentId.A00, WorkType.ORCHESTRATION),
+    ("hypothesis", AgentId.A02, WorkType.HYPOTHESIS),
+    ("split", AgentId.A03, WorkType.DATA_RESEARCH),
+    ("strategy", AgentId.A04, WorkType.STRATEGY_IMPLEMENTATION),
+    ("backtest", AgentId.A05, WorkType.BACKTEST),
+    ("risk", AgentId.A07, WorkType.RISK_REVIEW),
+    ("archive", AgentId.A09, WorkType.ASSET_KNOWLEDGE),
+)
+_ROUNDS_DDL = """CREATE TABLE IF NOT EXISTS aqs_v33_rounds (
+ mission TEXT NOT NULL, round_no INTEGER NOT NULL, status TEXT NOT NULL,
+ reason TEXT NOT NULL DEFAULT '', failure_codes TEXT NOT NULL DEFAULT '[]',
+ task_id TEXT, archive_digest TEXT, started_at TEXT NOT NULL, finished_at TEXT,
+ PRIMARY KEY(mission, round_no))"""
+_ARCHIVES_DDL = """CREATE TABLE IF NOT EXISTS aqs_lab_archives (
+ mission TEXT PRIMARY KEY, digest TEXT NOT NULL, payload BLOB NOT NULL)"""
+
+
+def _canon(value: object) -> str:
+    return json.dumps(
+        value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
+    )
+
+
+def _hex(value: str) -> str:
+    return sha256(value.encode("utf-8")).hexdigest()
+
+
+def _iso(moment: datetime) -> str:
+    return moment.astimezone(UTC).isoformat()
+
+
+def _iso_us(moment: datetime) -> str:
+    """Microsecond ISO form used by T15 register/evidence documents."""
+    return moment.astimezone(UTC).isoformat(timespec="microseconds")
+
+
+def _payload(stage: LineageStage, value: object) -> dict[str, object]:
+    if not isinstance(value, Mapping):
+        raise TypeError(f"lineage payload for {stage.value} must be a mapping")
+    return dict(value)
+
+
+def next_round_policy(reason: str) -> dict[str, object]:
+    """Pure round-2 policy: only a diagnosed strategy rejection is repairable."""
+    repairable = reason in RECOVERABLE_ROUND_REASONS
+    return {
+        "continue": repairable,
+        "required_actions": ("REVISE", "CHANGE_METHOD") if repairable else (),
+        "require_material_change": repairable,
+    }
+
+
+# Frozen data contract: the fields this mission's synthetic CSV window exposes.
+AUTHORIZED_FEATURES = tuple(sorted(MARKET_FIELDS["STOCK"]))
+
+
+def search_scope() -> SearchScope:
+    return SearchScope(
+        allowed_operators=tuple(DEFAULT_REGISTRY.names()),
+        max_depth=MAX_DEPTH,
+        max_nodes=MAX_NODES,
+        max_window=MAX_WINDOW,
+        max_warmup=MAX_WARMUP,
+        max_holding_sessions=MAX_HELD_SESSIONS,
+        markets=("STOCK",),
+        periods=("1d",),
+        sizing_min_bps=MIN_WEIGHT_BPS,
+        sizing_max_bps=MAX_WEIGHT_BPS,
+        allowed_features=AUTHORIZED_FEATURES,
+    )
+
+
+def _scope_parameters(scope: SearchScope) -> dict[str, object]:
+    return {
+        "allowed_operators": list(scope.allowed_operators),
+        "max_depth": scope.max_depth,
+        "max_nodes": scope.max_nodes,
+        "max_window": scope.max_window,
+        "max_warmup": scope.max_warmup,
+        "max_holding_sessions": scope.max_holding_sessions,
+        "markets": list(scope.markets),
+        "periods": list(scope.periods),
+        "sizing_min_bps": scope.sizing_min_bps,
+        "sizing_max_bps": scope.sizing_max_bps,
+        "allowed_features": list(scope.allowed_features),
+    }
+
+
+def scope_parameters(scope: SearchScope) -> bytes:
+    """Canonical scope bytes whose digest equals ``scope.digest``."""
+    return _canon(_scope_parameters(scope)).encode("utf-8")
+
+
+def _scope_document(scope: SearchScope) -> dict[str, object]:
+    document = _scope_parameters(scope)
+    document["digest"] = scope.digest
+    return document
+
+
+def _final_parameters(spec: Mapping[str, object], hypothesis: object) -> dict[str, object]:
+    """Explicit final parameter dict bound at seal and OOS evaluation."""
+    integers: list[int] = []
+
+    def walk(node: object) -> None:
+        if isinstance(node, list):
+            if len(node) == 2 and node[0] == "int" and type(node[1]) is int:
+                integers.append(node[1])
+                return
+            for item in node:
+                walk(item)
+
+    walk(spec["entry"])
+    walk(spec["exit"])
+    return {
+        "spec_integers": integers,
+        "target_weight_bps": int(spec["sizing"]["value"]),
+        "holding_sessions": int(getattr(hypothesis, "holding")),
+        "hypothesis_parameters": dict(getattr(hypothesis, "parameter_space")),
+    }
+
+
+def _parse_time(value: object, label: str) -> datetime:
+    if type(value) is not str:
+        raise ValueError(f"frozen {label} timestamp missing")
+    try:
+        moment = datetime.fromisoformat(value)
+    except ValueError:
+        raise ValueError(f"frozen {label} timestamp invalid") from None
+    if moment.tzinfo is None:
+        raise ValueError(f"frozen {label} timestamp must be aware")
+    return moment.astimezone(UTC)
+
+
+def _frozen_replay_digest(
+    archive: Mapping[str, object],
+    verified: list[dict[str, object]],
+    evaluation: dict[str, object] | None,
+) -> str:
+    facts = {
+        "mission_id": archive["mission_id"],
+        "round_no": archive["round_no"],
+        "terminal_status": archive["terminal_status"],
+        "reason": archive["reason"],
+        "failure_codes": list(archive.get("failure_codes") or ()),
+        "previous_archive_digest": archive.get("previous_archive_digest"),
+        "role_calls": verified,
+        "protocol": archive.get("protocol"),
+        "search_scope": archive.get("search_scope"),
+        "strategy": archive.get("strategy"),
+        "candidate": archive.get("candidate"),
+        "parameters_digest": archive.get("parameters_digest"),
+        "costs": archive.get("costs"),
+        "costs_ref": archive.get("costs_ref"),
+        "train_data": archive.get("train_data"),
+        "benchmark_ref": archive.get("benchmark_ref"),
+        "engine_ref": archive.get("engine_ref"),
+        "evaluation": evaluation,
+        "decision": archive.get("decision"),
+        "hypothesis_key": archive.get("hypothesis_key"),
+        "candidate_id": archive.get("candidate_id"),
+        "risk": archive.get("risk"),
+        "disposition": archive.get("disposition"),
+    }
+    return _hex(_canon(facts))
+
+
+def _evidence_document(
+    candidate: Mapping[str, object],
+    *,
+    attempt_id: str,
+    started_at: str,
+    finished_at: str,
+    replay_config: Mapping[str, object],
+    replay_config_digest: str,
+    bars_digest: str,
+    ledger_digest: str,
+    summary: Mapping[str, object],
+) -> dict[str, object]:
+    """T15 OOS evidence document recomputed from frozen archive fields."""
+    return {
+        "candidate_id": candidate["candidate_id"],
+        "protocol_id": candidate["protocol_id"],
+        "strategy_id": candidate["strategy_id"],
+        "artifact_version": candidate["artifact_version"],
+        "hypothesis_ref": candidate["hypothesis_ref"],
+        "search_scope_digest": candidate["search_scope_digest"],
+        "artifact_digest": candidate["artifact_digest"],
+        "parameters_digest": candidate["parameters_digest"],
+        "costs_ref": candidate["costs_ref"],
+        "costs_digest": candidate["costs_digest"],
+        "train_data_digest": candidate["train_data_digest"],
+        "benchmark_ref": candidate["benchmark_ref"],
+        "engine_ref": candidate["engine_ref"],
+        "compiler_version": candidate["compiler_version"],
+        "tests_digest": candidate["tests_digest"],
+        "sealed_at": candidate["sealed_at"],
+        "attempt_id": attempt_id,
+        "started_at": started_at,
+        "finished_at": finished_at,
+        "replay_config": dict(replay_config),
+        "replay_config_digest": replay_config_digest,
+        "bars_digest": bars_digest,
+        "ledger_digest": ledger_digest,
+        "summary": dict(summary),
+    }
+
+
+def replay_frozen_round(archive: Mapping[str, object]) -> dict[str, object]:
+    """Replay a stored round from frozen responses only; no transport is touched."""
+    if not isinstance(archive, Mapping):
+        raise ValueError("frozen round archive must be a mapping")
+    round_no = archive.get("round_no")
+    mission_id = archive.get("mission_id")
+    if type(mission_id) is not str or type(round_no) is not int or round_no not in (1, 2):
+        raise ValueError("invalid frozen archive identity")
+    previous = archive.get("previous_archive_digest")
+    if round_no == 1:
+        if previous is not None:
+            raise ValueError("round 1 archive cannot carry a parent digest")
+    elif type(previous) is not str or len(previous) != 64:
+        raise ValueError("round 2 archive lacks a parent digest")
+    calls = archive.get("role_calls") or []
+    if not isinstance(calls, list):
+        raise ValueError("frozen role calls must be a list")
+    verified: list[dict[str, object]] = []
+    validated: dict[str, object] = {}
+    for call in calls:
+        if not isinstance(call, Mapping):
+            raise ValueError("frozen role call must be a mapping")
+        try:
+            role = AgentId(str(call["role"]))
+        except ValueError as exc:
+            raise ValueError("unknown frozen role") from exc
+        refs = tuple(call.get("refs") or ())
+        context = dict(call.get("context") or {})
+        status = call.get("status")
+        record: dict[str, object] = {
+            "call_id": call["call_id"],
+            "role": role.value,
+            "status": status,
+            "raw": call.get("raw"),
+            "error_code": call.get("error_code"),
+        }
+        if status == "SETTLED":
+            raw = call.get("raw")
+            if type(raw) is not str or _hex(raw) != call.get("response_digest"):
+                raise ValueError("frozen response digest mismatch")
+            try:
+                body = json.loads(raw)
+                outcome = validate_decision(role, body, refs, context)
+            except (
+                ResearchRoleV2Rejected,
+                HypothesisContractRejected,
+                InvalidStrategySpec,
+                TypeError,
+                ValueError,
+                KeyError,
+            ) as exc:
+                raise ValueError(f"frozen role output rejected: {exc}") from None
+            if role.value in validated:
+                raise ValueError("duplicate frozen role call")
+            validated[role.value] = outcome
+        elif status != "REJECTED":
+            raise ValueError("unknown frozen role call status")
+        verified.append(record)
+    for key, role in (
+        ("opportunity", "A01"), ("decision", "A00"),
+        ("hypothesis", "A02"), ("disposition", "A09"),
+    ):
+        stored = archive.get(key)
+        if stored is None:
+            if role in validated:
+                raise ValueError(f"frozen {role} call has no archived output")
+        elif role not in validated or validated[role] != stored:
+            raise ValueError(f"frozen {role} output mismatch")
+    hkey = archive.get("hypothesis_key")
+    hypothesis = None
+    if hkey is not None:
+        if type(hkey) is not str:
+            raise ValueError("invalid frozen hypothesis key")
+        try:
+            hypothesis = hypothesis_from_raw(
+                archive.get("hypothesis"), allowed_refs=AUTHORIZED_FEATURES
+            )
+        except HypothesisContractRejected as exc:
+            raise ValueError(f"frozen hypothesis rejected: {exc.code}") from None
+        if hypothesis_key(hypothesis) != hkey:
+            raise ValueError("frozen hypothesis key mismatch")
+    evaluation = archive.get("evaluation")
+    recomputed: dict[str, object] | None = None
+    if isinstance(evaluation, Mapping):
+        protocol = archive.get("protocol")
+        strategy = archive.get("strategy")
+        candidate = archive.get("candidate")
+        costs = archive.get("costs")
+        scope_doc = archive.get("search_scope")
+        if not all(
+            isinstance(item, Mapping)
+            for item in (protocol, strategy, candidate, costs, scope_doc)
+        ):
+            raise ValueError("frozen evaluation lacks frozen bindings")
+        if hypothesis is None or hkey is None:
+            raise ValueError("frozen evaluation lacks a hypothesis")
+        scope = search_scope()
+        if _canon(scope_doc) != _canon(_scope_document(scope)):
+            raise ValueError("frozen search scope mismatch")
+        spec = strategy.get("spec")
+        if "A04" not in validated or validated["A04"] != spec:
+            raise ValueError("frozen strategy spec disagrees with the A04 response")
+        try:
+            compiled = compile_strategy_spec(spec)
+        except InvalidStrategySpec as exc:
+            raise ValueError(f"frozen strategy spec rejected: {exc.code}") from None
+        if compiled.spec != spec:
+            raise ValueError("frozen strategy spec is not canonical")
+        spec_digest = strategy_digest(compiled.spec)
+        if spec_digest != strategy.get("spec_digest") or strategy.get("spec_json") != canonical_json(compiled.spec):
+            raise ValueError("frozen strategy spec digest mismatch")
+        created_at = _parse_time(strategy.get("created_at"), "strategy created_at")
+        try:
+            artifact = StrategyArtifactV2(
+                strategy_id=str(strategy["strategy_id"]),
+                version=int(strategy["version"]),
+                spec_json=strategy["spec_json"],
+                spec_digest=spec_digest,
+                compiler_version=str(strategy["compiler"]),
+                tests_digest=str(strategy["tests_digest"]),
+                model_call_ref=str(strategy["model_call_ref"]),
+                message=str(strategy["message"]),
+                parent_version=strategy.get("parent_version"),
+                created_at=created_at,
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError("frozen strategy artifact invalid") from exc
+        self_test_digest = _hex(_canon(list(self_test_vectors(compiled))))
+        if self_test_digest != artifact.tests_digest:
+            raise ValueError("frozen artifact self-test digest mismatch")
+        if artifact.artifact_digest != strategy.get("artifact_digest"):
+            raise ValueError("frozen artifact digest mismatch")
+        if artifact.artifact_digest != candidate.get("artifact_digest"):
+            raise ValueError("frozen candidate artifact digest mismatch")
+        if protocol.get("parameters_ref") != scope.digest:
+            raise ValueError("frozen protocol search scope mismatch")
+        if protocol.get("hypothesis_ref") != hkey:
+            raise ValueError("frozen protocol hypothesis mismatch")
+        expected_protocol_id = (
+            "SYNTH-V33-"
+            + sha256(f"{mission_id}:{round_no}:{hkey}".encode()).hexdigest()[:32].upper()
+        )
+        if protocol.get("protocol_id") != expected_protocol_id:
+            raise ValueError("frozen protocol id mismatch")
+        if protocol.get("evaluation_ref") != _hex(f"v33-oos:{mission_id}:{round_no}:{hkey}"):
+            raise ValueError("frozen protocol evaluation ref mismatch")
+        if protocol.get("strategy_ref") != _hex(f"v33-strategy:{expected_protocol_id}"):
+            raise ValueError("frozen protocol strategy ref mismatch")
+        frozen_at = _parse_time(protocol.get("frozen_at"), "protocol frozen_at")
+        sealed_at = _parse_time(candidate.get("sealed_at"), "candidate sealed_at")
+        started_at = _parse_time(evaluation.get("started_at"), "attempt started_at")
+        finished_at = _parse_time(evaluation.get("finished_at"), "attempt finished_at")
+        if not (frozen_at <= created_at <= sealed_at <= started_at <= finished_at):
+            raise ValueError("frozen binding timestamps are out of order")
+        cost_model = CostModel(**dict(costs.get("costs") or {}))
+        if cost_model.digest != costs.get("digest"):
+            raise ValueError("frozen costs digest mismatch")
+        if costs.get("ref") != COSTS_REF or archive.get("costs_ref") != COSTS_REF:
+            raise ValueError("frozen costs reference mismatch")
+        if candidate.get("costs_ref") != COSTS_REF or candidate.get("costs_digest") != cost_model.digest:
+            raise ValueError("frozen candidate costs mismatch")
+        if candidate.get("candidate_id") != archive.get("candidate_id") or candidate.get("candidate_id") != evaluation.get("candidate_id"):
+            raise ValueError("frozen candidate id mismatch")
+        if candidate.get("protocol_id") != protocol.get("protocol_id"):
+            raise ValueError("frozen candidate protocol mismatch")
+        if candidate.get("strategy_id") != artifact.strategy_id or candidate.get("artifact_version") != artifact.version:
+            raise ValueError("frozen candidate strategy binding mismatch")
+        if candidate.get("hypothesis_ref") != hkey:
+            raise ValueError("frozen candidate hypothesis mismatch")
+        if candidate.get("search_scope_digest") != scope.digest:
+            raise ValueError("frozen candidate search scope mismatch")
+        if candidate.get("compiler_version") != artifact.compiler_version or candidate.get("tests_digest") != artifact.tests_digest:
+            raise ValueError("frozen candidate compiler binding mismatch")
+        parameters = archive.get("parameters")
+        parameters_digest = _hex(_canon(parameters))
+        if parameters_digest != archive.get("parameters_digest") or parameters_digest != candidate.get("parameters_digest"):
+            raise ValueError("frozen parameters digest mismatch")
+        train_data = archive.get("train_data")
+        if _hex(_canon(train_data)) != candidate.get("train_data_digest"):
+            raise ValueError("frozen train data digest mismatch")
+        if candidate.get("benchmark_ref") != BENCHMARK_REF or archive.get("benchmark_ref") != BENCHMARK_REF:
+            raise ValueError("frozen benchmark mismatch")
+        if candidate.get("engine_ref") != ENGINE_REF or archive.get("engine_ref") != ENGINE_REF:
+            raise ValueError("frozen engine mismatch")
+        config_data = dict(evaluation.get("replay_config") or {})
+        overrides = config_data.get("sellable_overrides")
+        if overrides is not None:
+            config_data["sellable_overrides"] = tuple(overrides)
+        config = ReplayConfig(**config_data)
+        if _canon(evaluation.get("replay_config")) != _canon(config.document):
+            raise ValueError("frozen replay config document mismatch")
+        if config.digest != evaluation.get("replay_config_digest"):
+            raise ValueError("frozen replay config digest mismatch")
+        bars = evaluation.get("bars")
+        oos_dates = evaluation.get("oos_dates")
+        if not isinstance(bars, list) or not isinstance(oos_dates, list) or len(bars) != len(oos_dates):
+            raise ValueError("frozen OOS bars/dates mismatch")
+        if [bar.get("session_date") if isinstance(bar, Mapping) else None for bar in bars] != oos_dates:
+            raise ValueError("frozen OOS bars are not bound to their session dates")
+        bars_digest = _hex(_canon(bars))
+        if bars_digest != evaluation.get("bars_digest"):
+            raise ValueError("frozen bars digest mismatch")
+        result = replay_strategy(compiled, bars, config, costs=cost_model)
+        if (
+            result.ledger_digest != evaluation.get("ledger_digest")
+            or result.summary != evaluation.get("summary")
+        ):
+            raise ValueError("frozen replay evaluation mismatch")
+        expected_doc = _evidence_document(
+            candidate,
+            attempt_id=str(evaluation.get("attempt_id")),
+            started_at=str(evaluation.get("started_at")),
+            finished_at=str(evaluation.get("finished_at")),
+            replay_config=config.document,
+            replay_config_digest=config.digest,
+            bars_digest=bars_digest,
+            ledger_digest=result.ledger_digest,
+            summary=result.summary,
+        )
+        stored_doc = evaluation.get("evidence_document")
+        if not isinstance(stored_doc, Mapping) or _canon(stored_doc) != _canon(expected_doc):
+            raise ValueError("frozen evidence document mismatch")
+        evidence_digest = _hex(_canon(expected_doc))
+        if evidence_digest != evaluation.get("evidence_digest"):
+            raise ValueError("frozen evidence digest mismatch")
+        recomputed = {
+            "summary": result.summary,
+            "ledger_digest": result.ledger_digest,
+            "evidence_digest": evidence_digest,
+            "bars_digest": bars_digest,
+            "replay_config_digest": config.digest,
+            "attempt_id": evaluation.get("attempt_id"),
+            "candidate_id": evaluation.get("candidate_id"),
+            "started_at": evaluation.get("started_at"),
+            "finished_at": evaluation.get("finished_at"),
+            "oos_refs": list(evaluation.get("oos_refs") or ()),
+            "oos_dates": list(oos_dates),
+        }
+        if "A04" not in validated:
+            raise ValueError("frozen evaluation lacks the A04 strategy response")
+    elif evaluation is not None:
+        raise ValueError("frozen evaluation must be a mapping")
+    else:
+        if archive.get("strategy") is not None:
+            raise ValueError("frozen strategy without an evaluation")
+    digest = _frozen_replay_digest(archive, verified, recomputed)
+    stored = archive.get("replay")
+    if not isinstance(stored, Mapping) or stored.get("digest") != digest:
+        raise ValueError("frozen replay digest mismatch")
+    return {
+        "digest": digest,
+        "role_calls": verified,
+        "evaluation": recomputed,
+        "terminal_status": archive.get("terminal_status"),
+        "reason": archive.get("reason"),
+    }
+
+
+class _NodeAbort(Exception):
+    """Controlled end of a round; not an infrastructure fault."""
+
+    def __init__(
+        self,
+        *,
+        status: str,
+        reason: str,
+        codes: tuple[str, ...],
+        ok: bool,
+        digest: str | None = None,
+        summary: str = "",
+        role_output: Mapping[str, object] | None = None,
+        top_task: str | None = None,
+    ) -> None:
+        super().__init__(reason)
+        self.status = status
+        self.reason = reason
+        self.codes = codes
+        self.ok = ok
+        self.digest = digest
+        self.summary = summary
+        self.role_output = dict(role_output) if role_output is not None else None
+        self.top_task = top_task
+
+
+class AutonomousMission:
+    """Bounded V2 runner invoked through MissionService only."""
+
+    def __init__(
+        self,
+        journal: SyntheticTaskJournal,
+        control: SafetyControl,
+        store: FrozenOHLCVStore,
+        *,
+        fence: int,
+        mission_id: str,
+        root: Path,
+        symbols: tuple[str, ...],
+        windows: tuple[tuple[tuple[datetime, ...], tuple[datetime, ...]], ...],
+        limits: MissionLimits,
+        model_source: str,
+        call_role: Callable[[RoleRequestV2], V2RoleReply],
+        memory_database: Path | None,
+        pool_ref: str,
+        execution_ref: str,
+        evaluation_ref: str,
+    ) -> None:
+        if model_source not in ("MOCK", "TEST_TRANSPORT") or not callable(call_role):
+            raise ValueError("V2 requires an explicit controlled role adapter")
+        self._journal, self._control, self._store = journal, control, store
+        self._fence, self._mission_id, self._root = fence, mission_id, root
+        self._symbols, self._windows, self._limits = symbols, windows, limits
+        self._model_source, self._call_role = model_source, call_role
+        self._memory_database = memory_database
+        self._pool_ref, self._execution_ref, self._evaluation_ref = (
+            pool_ref, execution_ref, evaluation_ref,
+        )
+        self._dispatcher = SyntheticAgentDispatcher(journal)
+        self._tag = sha256(mission_id.encode()).hexdigest()[:10]
+        self._db = Path(journal.engine.url.database or "")
+
+    # -- persistence ---------------------------------------------------------
+    def _authority(self):
+        return self._control.engine.begin()
+
+    def start(self) -> None:
+        with self._control.engine.begin() as conn:
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
+            self._control.assert_allowed(conn, self._fence)
+            conn.exec_driver_sql(_ROUNDS_DDL)
+            conn.exec_driver_sql(_ARCHIVES_DDL)
+            if conn.execute(
+                text("SELECT 1 FROM aqs_v33_rounds WHERE mission=:m"), {"m": self._mission_id}
+            ).scalar():
+                raise ValueError("autonomous mission already has rounds")
+
+    def _rows(self) -> list[dict[str, object]]:
+        with self._journal.engine.connect() as conn:
+            if not sqlalchemy_inspect(conn).has_table("aqs_v33_rounds"):
+                raise KeyError("autonomous mission not started")
+            rows = conn.execute(
+                text(
+                    "SELECT mission, round_no, status, reason, failure_codes, task_id, "
+                    "archive_digest, started_at, finished_at FROM aqs_v33_rounds "
+                    "WHERE mission=:m ORDER BY round_no"
+                ),
+                {"m": self._mission_id},
+            ).mappings().all()
+        return [dict(row) for row in rows]
+
+    def _archive(self, round_no: int) -> dict[str, object]:
+        key = self._mission_id if round_no == 1 else f"r2:{self._mission_id}"
+        with self._journal.engine.connect() as conn:
+            row = conn.execute(
+                text("SELECT digest, payload FROM aqs_lab_archives WHERE mission=:id"),
+                {"id": key},
+            ).one_or_none()
+        if row is None:
+            raise KeyError("round archive not published")
+        if sha256(row.payload).hexdigest() != row.digest:
+            raise ValueError("round archive evidence mismatch")
+        return {"digest": row.digest, "archive": json.loads(row.payload)}
+
+    def status(self):
+        from poc.research.lab_mission import MissionState
+
+        rows = self._rows()
+        if not rows:
+            return MissionState("RUNNING", "", None)
+        last = rows[-1]
+        status, reason = str(last["status"]), str(last["reason"])
+        task_id = last["task_id"]
+        if status == "RUNNING":
+            return MissionState("BLOCKED", "ROUND_INTERRUPTED", task_id)
+        if status == "BACKTESTED":
+            if int(last["round_no"]) >= self._limits.rounds:
+                return MissionState("COMPLETED", "", task_id)
+            return MissionState("RUNNING", "", task_id)
+        if status == "NO_OP":
+            return MissionState("WAITING", reason, None)
+        if status == "CANCELLED":
+            if reason == "A00_PAUSE":
+                return MissionState("WAITING", reason, None)
+            return MissionState("STOPPED", reason, None)
+        policy = next_round_policy(reason)
+        if int(last["round_no"]) < self._limits.rounds and policy["continue"]:
+            return MissionState("RUNNING", "", task_id)
+        return MissionState("FAILED", reason, task_id)
+
+    # -- round orchestration -------------------------------------------------
+    def _task_id(self, round_no: int, seq: int, key: str) -> str:
+        return f"v33-{self._tag}-r{round_no}-{seq}-{key}"
+
+    def _insert_running(self, round_no: int, now: int) -> None:
+        with self._control.engine.begin() as conn:
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
+            self._control.assert_allowed(conn, self._fence)
+            conn.execute(
+                text(
+                    "INSERT INTO aqs_v33_rounds(mission,round_no,status,reason,failure_codes,"
+                    "started_at) VALUES(:m,:r,'RUNNING','','[]',:t)"
+                ),
+                {"m": self._mission_id, "r": round_no, "t": _iso(datetime.now(UTC))},
+            )
+
+    def tick(self):
+        rows = self._rows()
+        if rows and rows[-1]["status"] == "RUNNING":
+            raise RuntimeError("autonomous round already running")
+        if not rows:
+            round_no, parent = 1, None
+        else:
+            last = rows[-1]
+            if int(last["round_no"]) >= self._limits.rounds:
+                return self.status()
+            if last["status"] == "BACKTESTED":
+                round_no = int(last["round_no"]) + 1
+                stored = self._archive(int(last["round_no"]))
+                parent = {
+                    "archive_digest": last["archive_digest"],
+                    "reason": "",
+                    "required_actions": (),
+                    "require_change_from_parent": False,
+                    "require_material_change": False,
+                    "parent_hypothesis": None,
+                    "parent_strategy": stored["archive"].get("strategy"),
+                }
+            elif last["status"] == "FAILED" and next_round_policy(str(last["reason"]))["continue"]:
+                policy = next_round_policy(str(last["reason"]))
+                stored = self._archive(int(last["round_no"]))
+                archive = stored["archive"]
+                round_no = int(last["round_no"]) + 1
+                parent = {
+                    "archive_digest": last["archive_digest"],
+                    "reason": last["reason"],
+                    "required_actions": policy["required_actions"],
+                    "require_change_from_parent": policy["require_material_change"],
+                    "require_material_change": policy["require_material_change"],
+                    "parent_hypothesis": archive.get("hypothesis"),
+                    "parent_decision": archive.get("decision"),
+                    "parent_strategy": archive.get("strategy"),
+                }
+            else:
+                return self.status()
+        self._run_round(round_no, parent)
+        return self.status()
+
+    def _run_round(
+        self, round_no: int, parent: dict[str, object] | None
+    ) -> None:
+        train, oos = self._windows[round_no - 1]
+        if not train or not oos:
+            raise ValueError("authorized window missing")
+        now = int(time())
+        self._insert_running(round_no, now)
+        tasks: list[tuple[str, int, str, AgentId, WorkType]] = []
+        previous = None
+        for seq, (key, owner, work_type) in enumerate(_NODES, 1):
+            task_id = self._task_id(round_no, seq, key)
+            self._journal.create(
+                task_id, max_attempts=1, lease_duration=600, retry_delay=1, now=now,
+                depends_on=(previous,) if previous else (),
+            )
+            tasks.append((task_id, seq, key, owner, work_type))
+            previous = task_id
+        parent_ref = str(parent["archive_digest"]) if parent else None
+        prev_id: str | None = None
+        prev_digest = parent_ref or _hex(f"v33:{self._mission_id}:r{round_no}:seed")
+        nodes: list[dict[str, object]] = []
+        calls: list[dict[str, object]] = []
+        stage: dict[str, object] = {}
+        aborted: tuple[str, str, tuple[str, ...], str | None] | None = None
+        lineage_db = Path(self._memory_database or self._db)
+        for task_id, seq, key, owner, work_type in tasks:
+            input_digest = _hex(f"{self._mission_id}:{round_no}:{seq}:{prev_digest}")
+            node_record: dict[str, object] = {
+                "task_id": task_id, "seq": seq, "key": key, "owner": owner.value,
+                "work_type": work_type.value,
+            }
+            if aborted is not None:
+                status, reason, codes, top_task = aborted
+                payload = mission_node_payload(
+                    task_id=task_id, mission_id=self._mission_id, round_no=round_no,
+                    seq=seq, owner=owner.value, work_type=work_type.value,
+                    upstream_task_ids=(prev_id,) if prev_id else (),
+                    upstream_artifacts=(
+                        ({"task_id": prev_id, "digest": prev_digest},) if prev_id else ()
+                    ),
+                    lease_fence=self._fence,
+                    deadline_at=int(time()) + int(self._limits.wall_seconds),
+                    resource_limit=self._resource_limit(),
+                    input_digest=input_digest, terminal_reason="UPSTREAM_NOT_EXECUTED",
+                )
+                save_mission_node(self._journal, task_id, payload=payload)
+                task = self._journal.load(task_id)
+                self._journal.transition(
+                    task_id, Command(Action.CANCEL, task.revision, int(time()))
+                )
+                result = failure_result(f"UPSTREAM_NOT_EXECUTED:{reason}")
+                record_task_result(self._journal, task_id, result)
+                node_record.update(
+                    state="CANCELLED", terminal_reason="UPSTREAM_NOT_EXECUTED",
+                    result_digest=result.digest, summary=result.summary,
+                )
+                nodes.append(node_record)
+                prev_id, prev_digest = task_id, result.digest
+                continue
+            payload = mission_node_payload(
+                task_id=task_id, mission_id=self._mission_id, round_no=round_no,
+                seq=seq, owner=owner.value, work_type=work_type.value,
+                upstream_task_ids=(prev_id,) if prev_id else (),
+                upstream_artifacts=(
+                    ({"task_id": prev_id, "digest": prev_digest},) if prev_id else ()
+                ),
+                lease_fence=self._fence,
+                deadline_at=int(time()) + int(self._limits.wall_seconds),
+                resource_limit=self._resource_limit(),
+                input_digest=input_digest,
+            )
+            save_mission_node(self._journal, task_id, payload=payload)
+            task = self._journal.load(task_id)
+            dispatch = self._dispatcher.claim_mission_node(
+                task_id, revision=task.revision, now=int(time())
+            )
+            node_record["refs"] = None
+            try:
+                digest, summary, role_output, refs, context = self._execute_node(
+                    key, round_no, seq, task_id, train, oos, parent, stage, calls, lineage_db
+                )
+                result = TaskExecutionResult(
+                    ok=True, digest=digest, summary=summary[:2000],
+                    evidence_digest=_hex(f"{digest}:{key}"),
+                )
+                record_task_result(self._journal, task_id, result)
+                self._dispatcher.succeed(dispatch, digest, now=int(time()))
+                node_record.update(
+                    state="SUCCEEDED", terminal_reason="", result_digest=digest,
+                    summary=summary[:2000], role_output=role_output,
+                    refs=list(refs), context=context,
+                )
+                nodes.append(node_record)
+                prev_id, prev_digest = task_id, digest
+                if key == "pool" and not summary.startswith("POOL_AVAILABLE"):
+                    aborted = ("NO_OP", "NO_OPPORTUNITY", ("NO_OPPORTUNITY",), None)
+                elif key == "decision":
+                    action = str(stage.get("decision_action", ""))
+                    if action in ("NO_OP", "WAIT_NEW_DATA"):
+                        aborted = ("NO_OP", f"A00_{action}", (action,), None)
+                    elif action == "PAUSE":
+                        aborted = ("CANCELLED", "A00_PAUSE", ("A00_PAUSE",), None)
+                    elif action == "STOP":
+                        aborted = ("CANCELLED", "A00_STOP", ("A00_STOP",), None)
+                elif key == "archive" and str(stage.get("disposition_value", "")) == "REJECT":
+                    aborted = ("FAILED", "A09_REJECTED", ("A09_REJECTED",), task_id)
+                elif key == "risk" and stage.get("risk_status") == "REJECT":
+                    aborted = (
+                        "FAILED", "RISK_REJECTED",
+                        tuple(stage.get("risk_reasons") or ("RISK_REJECTED",)), task_id,
+                    )
+            except _NodeAbort as exc:
+                digest = exc.digest or failure_result(
+                    f"{exc.reason}:{exc.codes[0] if exc.codes else 'REJECTED'}"
+                ).digest
+                summary = exc.summary or exc.reason
+                if exc.ok:
+                    result = TaskExecutionResult(
+                        ok=True, digest=digest, summary=summary[:2000],
+                        evidence_digest=_hex(f"{digest}:{key}"),
+                    )
+                    record_task_result(self._journal, task_id, result)
+                    self._dispatcher.succeed(dispatch, digest, now=int(time()))
+                    node_state = "SUCCEEDED"
+                else:
+                    result = TaskExecutionResult(
+                        ok=False, digest=digest, summary=summary[:2000],
+                        evidence_digest=_hex(f"{digest}:{key}"),
+                    )
+                    record_task_result(self._journal, task_id, result)
+                    self._dispatcher.fail(dispatch, now=int(time()))
+                    node_state = "FAILED"
+                top_task = exc.top_task if exc.top_task is not None else (
+                    task_id if node_state == "FAILED" else None
+                )
+                node_record.update(
+                    state=node_state, terminal_reason=exc.reason, result_digest=digest,
+                    summary=summary[:2000], role_output=exc.role_output,
+                    refs=list(getattr(exc, "refs", ()) or ()),
+                    context=getattr(exc, "context", None),
+                )
+                aborted = (exc.status, exc.reason, exc.codes, top_task)
+                nodes.append(node_record)
+                prev_id, prev_digest = task_id, digest
+            except RoleBudgetExhausted as exc:
+                digest = failure_result("BUDGET_EXHAUSTED").digest
+                record_task_result(
+                    self._journal, task_id,
+                    TaskExecutionResult(
+                        ok=False, digest=digest, summary=f"BUDGET_EXHAUSTED:{exc}",
+                        evidence_digest=_hex(f"{digest}:{key}"),
+                    ),
+                )
+                self._dispatcher.fail(dispatch, now=int(time()))
+                node_record.update(
+                    state="FAILED", terminal_reason="BUDGET_EXHAUSTED",
+                    result_digest=digest, summary=f"BUDGET_EXHAUSTED:{exc}",
+                )
+                aborted = ("FAILED", "BUDGET_EXHAUSTED", ("BUDGET_EXHAUSTED",), task_id)
+                nodes.append(node_record)
+                prev_id, prev_digest = task_id, digest
+            except ResearchRoleV2Rejected as exc:
+                reason = "STRATEGY_REJECTED" if key == "strategy" else "ROLE_REJECTED"
+                digest = failure_result(f"{reason}:{exc.code}").digest
+                summary = f"{reason}:{exc.code}"
+                record_task_result(
+                    self._journal, task_id,
+                    TaskExecutionResult(
+                        ok=False, digest=digest, summary=summary,
+                        evidence_digest=_hex(f"{digest}:{key}"),
+                    ),
+                )
+                self._dispatcher.fail(dispatch, now=int(time()))
+                node_record.update(
+                    state="FAILED", terminal_reason=reason, result_digest=digest,
+                    summary=summary,
+                )
+                aborted = ("FAILED", reason, (exc.code,), task_id)
+                nodes.append(node_record)
+                prev_id, prev_digest = task_id, digest
+            except StrategyRuntimeRejected as exc:
+                reason = (
+                    "STRATEGY_REJECTED"
+                    if exc.code in _STRATEGY_REJECTION_CODES
+                    else "STRATEGY_RUNTIME_ERROR"
+                )
+                digest = failure_result(f"{reason}:{exc.code}").digest
+                summary = f"{reason}:{exc.code}"
+                record_task_result(
+                    self._journal, task_id,
+                    TaskExecutionResult(
+                        ok=False, digest=digest, summary=summary,
+                        evidence_digest=_hex(f"{digest}:{key}"),
+                    ),
+                )
+                self._dispatcher.fail(dispatch, now=int(time()))
+                node_record.update(
+                    state="FAILED", terminal_reason=reason, result_digest=digest,
+                    summary=summary,
+                )
+                aborted = ("FAILED", reason, (exc.code,), task_id)
+                nodes.append(node_record)
+                prev_id, prev_digest = task_id, digest
+            except HypothesisContractRejected as exc:
+                digest = failure_result(f"UNKNOWN_FAULT:{exc.code}").digest
+                summary = f"UNKNOWN_FAULT:{exc.code}"
+                record_task_result(
+                    self._journal, task_id,
+                    TaskExecutionResult(
+                        ok=False, digest=digest, summary=summary,
+                        evidence_digest=_hex(f"{digest}:{key}"),
+                    ),
+                )
+                self._dispatcher.fail(dispatch, now=int(time()))
+                node_record.update(
+                    state="FAILED", terminal_reason="UNKNOWN_FAULT",
+                    result_digest=digest, summary=summary,
+                )
+                aborted = ("FAILED", "UNKNOWN_FAULT", (exc.code,), task_id)
+                nodes.append(node_record)
+                prev_id, prev_digest = task_id, digest
+        if aborted is None:
+            terminal_status, reason, codes, top_task = "BACKTESTED", "", (), tasks[-1][0]
+        else:
+            terminal_status, reason, codes, top_task = aborted
+        self._publish_round(
+            round_no=round_no, status=terminal_status, reason=reason, codes=codes,
+            top_task=top_task, parent=parent, nodes=nodes, calls=calls, stage=stage,
+            train=train, oos=oos, lineage_db=lineage_db,
+        )
+
+    def _resource_limit(self) -> dict[str, int]:
+        return {
+            "model_calls": int(self._limits.model_calls_per_round),
+            "tokens": int(self._limits.tokens_per_round),
+            "cost_minor": int(self._limits.cost_minor),
+            "compute_runs": int(self._limits.max_compute_runs),
+        }
+
+    # -- node implementations ------------------------------------------------
+    def _model(
+        self,
+        round_no: int,
+        seq: int,
+        task_id: str,
+        role: AgentId,
+        refs: tuple[str, ...],
+        context: dict[str, object],
+        calls: list[dict[str, object]],
+    ) -> V2RoleReply:
+        call_id = f"v2-r{round_no}-{seq}-{role.value}"
+        request = RoleRequestV2(
+            mission_id=self._mission_id, round_no=round_no, task_id=task_id,
+            call_id=call_id, role=role, refs=tuple(refs), context=context,
+        )
+        record: dict[str, object] = {
+            "call_id": call_id, "round_no": round_no, "task_id": task_id,
+            "role": role.value, "refs": list(refs),
+            "context": json.loads(_canon(context)), "request_digest": request.digest,
+            "status": "REJECTED", "raw": None, "response_digest": None,
+            "prompt_digest": None, "model": None, "model_source": self._model_source,
+            "input_tokens": None, "output_tokens": None, "cost_minor": 0,
+            "call_ref": None, "decision": None, "error_code": None,
+        }
+        try:
+            reply = self._call_role(request)
+        except RoleBudgetExhausted:
+            record["error_code"] = "BUDGET_EXHAUSTED"
+            calls.append(record)
+            raise
+        except ResearchRoleV2Rejected as exc:
+            record["error_code"] = exc.code
+            record["raw"] = exc.raw
+            calls.append(record)
+            raise
+        record.update(
+            status="SETTLED", raw=reply.raw, response_digest=reply.response_digest,
+            prompt_digest=reply.prompt_digest, model=reply.model,
+            model_source=reply.model_source, input_tokens=reply.usage.input_tokens,
+            output_tokens=reply.usage.output_tokens, call_ref=reply.artifact_ref,
+            decision=reply.decision,
+        )
+        calls.append(record)
+        return reply
+
+    def _record_lineage(
+        self,
+        db: Path,
+        *,
+        hypothesis_id: str,
+        decision_id: str,
+        opportunity_id: str,
+        stage: LineageStage,
+        value: object,
+    ) -> None:
+        stored = _payload(stage, value)
+        record_lineage(
+            db,
+            hypothesis_id=hypothesis_id,
+            decision_id=decision_id,
+            opportunity_id=opportunity_id,
+            stage=stage,
+            payload_digest=_hex(_canon(stored)),
+            payload=stored,
+        )
+
+    def _execute_node(
+        self,
+        key: str,
+        round_no: int,
+        seq: int,
+        task_id: str,
+        train: tuple[datetime, ...],
+        oos: tuple[datetime, ...],
+        parent: dict[str, object] | None,
+        stage: dict[str, object],
+        calls: list[dict[str, object]],
+        lineage_db: Path,
+    ) -> tuple[str, str, Mapping[str, object] | None, tuple[str, ...], dict[str, object]]:
+        if key == "pool":
+            return self._node_pool(round_no, train, oos, stage)
+        if key == "opportunity":
+            return self._node_opportunity(round_no, seq, task_id, train, stage, calls)
+        if key == "decision":
+            return self._node_decision(round_no, seq, task_id, train, parent, stage, calls)
+        if key == "hypothesis":
+            return self._node_hypothesis(
+                round_no, seq, task_id, train, parent, stage, calls, lineage_db
+            )
+        if key == "split":
+            return self._node_split(round_no, task_id, train, stage, lineage_db)
+        if key == "strategy":
+            return self._node_strategy(
+                round_no, seq, task_id, parent, stage, calls, lineage_db
+            )
+        if key == "backtest":
+            return self._node_backtest(
+                round_no, task_id, oos, stage, lineage_db, parent
+            )
+        if key == "risk":
+            return self._node_risk(task_id, stage)
+        if key == "archive":
+            return self._node_archive(round_no, seq, task_id, stage, calls)
+        raise ValueError(f"unknown V2 node {key}")
+
+    def _window(self, train: tuple[datetime, ...], oos: tuple[datetime, ...]) -> dict[str, str]:
+        return {
+            "as_of": _iso(train[-1]),
+            "train_end": _iso(train[-1]),
+            "oos_end": _iso(oos[-1]),
+        }
+
+    def _node_pool(self, round_no, train, oos, stage):
+        window = self._window(train, oos)
+        ref = f"WINDOW-R{round_no}"
+        refs = (ref,)
+        context: dict[str, object] = {"window": window}
+        try:
+            scan = scan_lab_stocks(
+                self._root, self._symbols, sessions=train, as_of=train[-1],
+                store=self._store, max_sessions=max(3, len(train)),
+            )
+        except (OSError, ValueError, ArtifactRejected, DecimalException, csv.Error) as exc:
+            body = {
+                "ref": ref, "status": "REJECT", "quality_flags": [],
+                "reason_codes": ["DATA_UNAVAILABLE"], "window": window,
+            }
+            validate_decision(AgentId.A03, body, refs, context)
+            raise _NodeAbort(
+                status="FAILED", reason="DATA_UNAVAILABLE",
+                codes=("DATA_UNAVAILABLE",), ok=True, summary="DATA_UNAVAILABLE",
+                role_output=body,
+            ) from exc
+        if not scan.candidates:
+            body = {
+                "ref": ref, "status": "REJECT", "quality_flags": [],
+                "reason_codes": ["NO_OPPORTUNITY"], "window": window,
+            }
+            validate_decision(AgentId.A03, body, refs, context)
+            raise _NodeAbort(
+                status="NO_OP", reason="NO_OPPORTUNITY", codes=("NO_OPPORTUNITY",),
+                ok=True, summary="NO_OPPORTUNITY", role_output=body,
+            )
+        candidate = scan.candidates[0]
+        body = {
+            "ref": ref, "status": "AVAILABLE", "quality_flags": [],
+            "reason_codes": [], "window": window,
+        }
+        validate_decision(AgentId.A03, body, refs, context)
+        stage.update(
+            scan=scan, candidate=candidate, window=window,
+            window_context=context, window_ref=ref,
+            train_sessions=train, oos_sessions=oos,
+        )
+        digest = _hex(_canon({
+            "pool_ref": self._pool_ref, "symbol": candidate.symbol,
+            "data_digest": candidate.data_digest,
+            "snapshot_refs": list(candidate.snapshot_refs),
+        }))
+        return digest, f"POOL_AVAILABLE:{candidate.symbol}:{len(scan.candidates)}", body, refs, context
+
+    def _node_opportunity(self, round_no, seq, task_id, train, stage, calls):
+        candidate: StockOpportunity = stage["candidate"]  # type: ignore[assignment]
+        refs = tuple(candidate.snapshot_refs) + (
+            "volume_lots", "close", "open", "high", "low", self._pool_ref,
+        )
+        context: dict[str, object] = {
+            "decision_time": _iso(train[-1]), "market": "STOCK", "period": "1d",
+            "pool_ref": self._pool_ref,
+        }
+        try:
+            reply = self._model(
+                round_no, seq, task_id, AgentId.A01, refs, context, calls
+            )
+        except ResearchRoleV2Rejected:
+            raise
+        body = reply.decision
+        try:
+            opportunity = opportunity_from_raw(
+                body, allowed_refs=refs, decision_time=context["decision_time"]
+            )
+        except HypothesisContractRejected as exc:
+            raise ResearchRoleV2Rejected(str(exc), exc.code) from None
+        snapshot_refs = set(candidate.snapshot_refs)
+        if not set(opportunity.candidate_refs) <= snapshot_refs:
+            raise _NodeAbort(
+                status="FAILED", reason="ROLE_REJECTED",
+                codes=("OPPORTUNITY_NOT_AVAILABLE",), ok=False,
+                summary="OPPORTUNITY_NOT_AVAILABLE", role_output=body,
+                top_task=task_id,
+            )
+        stage.update(opportunity=body, opportunity_obj=opportunity)
+        digest = _hex(_canon(body))
+        return digest, f"OPPORTUNITY:{opportunity.opportunity_id}:{candidate.symbol}", body, refs, context
+
+    def _node_decision(self, round_no, seq, task_id, train, parent, stage, calls):
+        opportunity = stage["opportunity_obj"]
+        symbol = stage["candidate"].symbol  # type: ignore[union-attr]
+        parent_ref = str(parent["archive_digest"]) if parent else None
+        refs: tuple[str, ...] = (
+            f"TOPIC-{symbol}", "METHOD-VOLUME-FILTER", opportunity.opportunity_id,
+            *((parent_ref,) if parent_ref else ()),
+        )
+        context: dict[str, object] = {
+            "decision_time": _iso(train[-1]),
+            "resource_limits": {
+                "max_cost_ceiling": float(self._limits.cost_minor),
+                "max_alternatives": 3,
+                "max_memory_refs": 4,
+            },
+        }
+        if parent and parent_ref:
+            context["parent_ref"] = parent_ref
+            context["required_actions"] = list(parent["required_actions"] or ())
+            context["require_change_from_parent"] = bool(parent["require_change_from_parent"])
+            context["parent_reason"] = str(parent["reason"])
+        reply = self._model(
+            round_no, seq, task_id, AgentId.A00, refs, context, calls
+        )
+        body = reply.decision
+        limits = ResourceLimits(
+            max_cost_ceiling=float(self._limits.cost_minor),
+            max_alternatives=3,
+            max_memory_refs=4,
+        )
+        decision = research_decision_from_raw(body, allowed_refs=refs, resource_limits=limits)
+        stage.update(decision=body, decision_obj=decision, decision_action=decision.action)
+        digest = _hex(_canon(body))
+        if decision.action in ("NO_OP", "WAIT_NEW_DATA", "PAUSE", "STOP"):
+            raise _NodeAbort(
+                status="NO_OP" if decision.action in ("NO_OP", "WAIT_NEW_DATA") else "CANCELLED",
+                reason=f"A00_{decision.action}",
+                codes=(decision.action,), ok=True, digest=digest,
+                summary=f"A00_{decision.action}", role_output=body,
+            )
+        return digest, f"DECISION:{decision.action}:{decision.selected_ref}", body, refs, context
+
+    def _node_hypothesis(
+        self, round_no, seq, task_id, train, parent, stage, calls, lineage_db
+    ):
+        opportunity = stage["opportunity_obj"]
+        decision = stage["decision_obj"]
+        parent_raw = parent.get("parent_hypothesis") if parent else None
+        require_change = bool(parent and parent.get("require_material_change"))
+        parent_key = None
+        parent_hyp = None
+        if isinstance(parent_raw, Mapping):
+            try:
+                parent_hyp = hypothesis_from_raw(
+                    dict(parent_raw), allowed_refs=AUTHORIZED_FEATURES
+                )
+                parent_key = hypothesis_key(parent_hyp)
+            except HypothesisContractRejected:
+                parent_hyp = None
+        refs: tuple[str, ...] = tuple(AUTHORIZED_FEATURES) + (
+            opportunity.opportunity_id,
+        )
+        if parent_key:
+            refs = refs + (parent_key,)
+        if parent and parent.get("archive_digest"):
+            refs = refs + (str(parent["archive_digest"]),)
+        context: dict[str, object] = {
+            "decision_time": _iso(train[-1]), "market": "STOCK",
+            "round_no": round_no,
+            "require_material_change": require_change,
+        }
+        if isinstance(parent_raw, Mapping):
+            context["parent_hypothesis"] = dict(parent_raw)
+        reply = self._model(
+            round_no, seq, task_id, AgentId.A02, refs, context, calls
+        )
+        body = reply.decision
+        h = hypothesis_from_raw(
+            body, allowed_refs=refs, parent=(parent_hyp if require_change else None)
+        )
+        if set(h.permitted_features) - set(AUTHORIZED_FEATURES) or h.direction == "SHORT":
+            raise ResearchRoleV2Rejected(
+                "hypothesis asks for features or direction outside the frozen scope",
+                "HYPOTHESIS_NOT_ALLOWED",
+            )
+        key_value = hypothesis_key(h)
+        stage.update(hypothesis_raw=dict(body), hypothesis=h, hypothesis_key=key_value)
+        self._record_lineage(
+            lineage_db, hypothesis_id=key_value, decision_id=decision.decision_id,
+            opportunity_id=opportunity.opportunity_id, stage=LineageStage.TOPIC_SELECTION,
+            value={"decision_id": decision.decision_id,
+                   "selected_ref": decision.selected_ref,
+                   "opportunity_id": opportunity.opportunity_id,
+                   "decision": stage["decision"]},
+        )
+        self._record_lineage(
+            lineage_db, hypothesis_id=key_value, decision_id=decision.decision_id,
+            opportunity_id=opportunity.opportunity_id, stage=LineageStage.HYPOTHESIS,
+            value={"hypothesis_id": key_value, "hypothesis_key": key_value,
+                   "hypothesis": dict(body)},
+        )
+        digest = _hex(_canon(body))
+        return digest, f"HYPOTHESIS:{key_value[:12]}", body, refs, context
+
+    def _node_split(self, round_no, task_id, train, stage, lineage_db):
+        h = stage["hypothesis"]
+        key_value = str(stage["hypothesis_key"])
+        hkey = key_value
+        candidate: StockOpportunity = stage["candidate"]  # type: ignore[assignment]
+        scope = search_scope()
+        protocol_id = (
+            "SYNTH-V33-"
+            + sha256(f"{self._mission_id}:{round_no}:{hkey}".encode()).hexdigest()[:32].upper()
+        )
+        protocol = FrozenProtocol(
+            protocol_id=protocol_id,
+            frozen_at=train[-1],
+            hypothesis_ref=hkey,
+            evaluation_ref=_hex(f"v33-oos:{self._mission_id}:{round_no}:{hkey}"),
+            strategy_ref=_hex(f"v33-strategy:{protocol_id}"),
+            parameters_ref=scope.digest,
+            snapshot_ids=tuple(candidate.snapshot_refs),
+        )
+        register = SyntheticExperimentRegister(self._db)
+        with self._control.engine.begin() as conn:
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
+            self._control.assert_allowed(conn, self._fence)
+            register.freeze_ohlcv(
+                protocol, parameters=scope_parameters(scope), store=self._store,
+                connection=conn.connection.driver_connection,
+            )
+        registry = LocalStrategyRegistry(self._db)
+        stage.update(
+            protocol=protocol, register=register, registry=registry, search_scope=scope
+        )
+        window = stage["window"]
+        ref = protocol_id
+        refs = (ref,)
+        context: dict[str, object] = {"window": window}
+        body = {
+            "ref": ref, "status": "AVAILABLE", "quality_flags": [],
+            "reason_codes": [], "window": window,
+        }
+        validate_decision(AgentId.A03, body, refs, context)
+        self._record_lineage(
+            lineage_db, hypothesis_id=hkey, decision_id=stage["decision_obj"].decision_id,
+            opportunity_id=stage["opportunity_obj"].opportunity_id,
+            stage=LineageStage.PROTOCOL,
+            value={
+                "protocol_id": protocol.protocol_id,
+                "hypothesis_id": hkey,
+                "trial_cap": 1,
+                "cost_ref": COSTS_REF,
+                "frozen_at": _iso(protocol.frozen_at),
+                "hypothesis_ref": protocol.hypothesis_ref,
+                "evaluation_ref": protocol.evaluation_ref,
+                "strategy_ref": protocol.strategy_ref,
+                "parameters_ref": protocol.parameters_ref,
+                "snapshot_ids": list(protocol.snapshot_ids),
+            },
+        )
+        digest = _hex(_canon({
+            "protocol_id": protocol.protocol_id, "frozen_at": _iso(protocol.frozen_at),
+            "hypothesis_ref": protocol.hypothesis_ref,
+            "evaluation_ref": protocol.evaluation_ref,
+            "strategy_ref": protocol.strategy_ref,
+            "parameters_ref": protocol.parameters_ref,
+            "snapshot_ids": list(protocol.snapshot_ids),
+        }))
+        return digest, f"PROTOCOL_FROZEN:{protocol.protocol_id}", body, refs, context
+
+    def _node_strategy(self, round_no, seq, task_id, parent, stage, calls, lineage_db):
+        h = stage["hypothesis"]
+        hkey = str(stage["hypothesis_key"])
+        tag = sha256(self._mission_id.encode()).hexdigest()[:10].upper()
+        strategy_id = f"V33-{tag}"
+        parent_strategy = parent.get("parent_strategy") if parent else None
+        parent_version = None
+        parent_artifact_digest = None
+        if isinstance(parent_strategy, Mapping) and parent_strategy.get("strategy_id") == strategy_id:
+            parent_version = int(parent_strategy["version"])
+            parent_artifact_digest = str(parent_strategy["artifact_digest"])
+        if parent_version is not None:
+            message = (
+                "Round 2 repair of diagnosed strategy rejection"
+                if parent and parent.get("reason") == "STRATEGY_REJECTED"
+                else "Round 2 fixed-version rerun on unconsumed window"
+            )
+        else:
+            message = "Fixed-version V2 round 1"
+        refs = (hkey,)
+        context: dict[str, object] = {
+            "market": "STOCK", "period": "1d", "execution_ref": "next-close-v2",
+            "repair": bool(round_no > 1),
+        }
+        try:
+            reply = self._model(
+                round_no, seq, task_id, AgentId.A04, refs, context, calls
+            )
+        except ResearchRoleV2Rejected as exc:
+            raise _NodeAbort(
+                status="FAILED", reason="STRATEGY_REJECTED", codes=(exc.code,),
+                ok=False, summary=f"STRATEGY_REJECTED:{exc.code}", top_task=task_id,
+            ) from exc
+        spec = reply.decision
+        compiled = compile_strategy_spec(spec)
+        digest = strategy_digest(spec)
+        stage.update(
+            spec=spec, spec_json=canonical_json(spec), spec_digest=digest,
+            compiled=compiled, model_call_ref=reply.artifact_ref,
+            strategy_id=strategy_id, parent_version=parent_version,
+            parent_artifact_digest=parent_artifact_digest, strategy_message=message,
+        )
+        self._record_lineage(
+            lineage_db, hypothesis_id=hkey, decision_id=stage["decision_obj"].decision_id,
+            opportunity_id=stage["opportunity_obj"].opportunity_id,
+            stage=LineageStage.STRATEGY_PARAMS,
+            value={
+                "strategy_id": strategy_id,
+                "protocol_id": stage["protocol"].protocol_id,
+                "parameter_space": h.parameter_space,
+                "hypothesis_ref": hkey,
+                "spec": spec,
+                "spec_digest": digest,
+                "parent_version": parent_version if parent_version is not None else 0,
+                "parent_artifact_digest": parent_artifact_digest or "",
+            },
+        )
+        return digest, f"STRATEGY_SPEC_V2:{digest[:12]}", reply.decision, refs, context
+
+    def _node_backtest(self, round_no, task_id, oos, stage, lineage_db, parent):
+        h = stage["hypothesis"]
+        hkey = str(stage["hypothesis_key"])
+        symbol = stage["candidate"].symbol  # type: ignore[union-attr]
+        protocol: FrozenProtocol = stage["protocol"]  # type: ignore[assignment]
+        register: SyntheticExperimentRegister = stage["register"]  # type: ignore[assignment]
+        registry: LocalStrategyRegistry = stage["registry"]  # type: ignore[assignment]
+        scope = stage["search_scope"]
+        spec = stage["spec"]
+        model_call_ref = str(stage["model_call_ref"])
+        tag = sha256(self._mission_id.encode()).hexdigest()[:10].upper()
+        candidate_id = f"CAND-V33-{tag}-{round_no}"
+        attempt_id = f"SYNTH-V33-{tag}-{round_no}"
+        strategy_id = str(stage["strategy_id"])
+        parent_version = stage.get("parent_version")
+        message = str(stage.get("strategy_message", "Fixed-version V2 round 1"))
+        created_at = datetime.now(UTC)
+        artifact = compile_strategy_artifact(
+            register=register, registry=registry, protocol_id=protocol.protocol_id,
+            hypothesis=h, scope=scope, spec=spec, strategy_id=strategy_id,
+            model_call_ref=model_call_ref, parent_version=parent_version,
+            message=message, created_at=created_at,
+        )
+        parameters = _final_parameters(spec, h)
+        costs = CostModel(0, 0)
+        train_data = {
+            "symbol": symbol,
+            "sessions": [_iso(day) for day in stage["train_sessions"]],
+            "snapshot_refs": list(stage["candidate"].snapshot_refs),  # type: ignore[union-attr]
+        }
+        sealed_at = datetime.now(UTC)
+        manifest = seal_candidate(
+            register=register, registry=registry, candidate_id=candidate_id,
+            protocol_id=protocol.protocol_id, artifact=artifact, hypothesis=h,
+            scope=scope, parameters=parameters, costs_ref=COSTS_REF,
+            costs=costs, train_data=train_data, benchmark_ref=BENCHMARK_REF,
+            engine_ref=ENGINE_REF, sealed_at=sealed_at,
+        )
+        try:
+            oos_scan = scan_lab_stocks(
+                self._root, (symbol,), sessions=oos, as_of=oos[-1],
+                store=self._store, max_sessions=max(3, len(oos)),
+            )
+            if not oos_scan.candidates:
+                raise ValueError("OOS data unavailable")
+            oos_refs = oos_scan.candidates[0].snapshot_refs
+            bars = self._bars(oos_refs, oos[-1], oos)
+        except (OSError, ValueError, ArtifactRejected, DecimalException, csv.Error) as exc:
+            raise _NodeAbort(
+                status="FAILED", reason="DATA_UNAVAILABLE",
+                codes=("DATA_UNAVAILABLE",), ok=False, summary="DATA_UNAVAILABLE",
+                top_task=task_id,
+            ) from exc
+        replay_config = ReplayConfig(
+            initial_cash=10_000_000, initial_units=0, lot_size=100,
+            max_portfolio_units=100_000, max_single_units=100_000,
+            price_field="close",
+        )
+        started_at = datetime.now(UTC)
+        finished_at = datetime.now(UTC)
+        outcome = evaluate_candidate_oos(
+            register=register, registry=registry, candidate_id=candidate_id,
+            hypothesis=h, scope=scope, artifact=artifact, parameters=parameters,
+            costs_ref=COSTS_REF, costs=costs, train_data=train_data,
+            benchmark_ref=BENCHMARK_REF, engine_ref=ENGINE_REF, bars=bars,
+            replay_config=replay_config, attempt_id=attempt_id,
+            started_at=started_at, finished_at=finished_at,
+        )
+        evidence_document = json.loads(
+            register.evidence(str(outcome["evidence_digest"])).decode("utf-8")
+        )
+        fills = int(outcome["summary"]["fills"])
+        refs = (candidate_id,)
+        context: dict[str, object] = {"candidate_id": candidate_id}
+        body = {
+            "ref": candidate_id, "status": "COMPLETED", "candidate_id": candidate_id,
+            "fill_count": fills, "reason_codes": [],
+        }
+        validate_decision(AgentId.A05, body, refs, context)
+        self._record_lineage(
+            lineage_db, hypothesis_id=hkey, decision_id=stage["decision_obj"].decision_id,
+            opportunity_id=stage["opportunity_obj"].opportunity_id,
+            stage=LineageStage.RESULT,
+            value={
+                "candidate_id": candidate_id, "attempt_id": attempt_id,
+                "strategy_id": strategy_id, "terminal_reason": "BACKTESTED",
+                "ledger_ref": outcome["ledger_digest"],
+                "ledger_digest": outcome["ledger_digest"],
+                "evidence_digest": outcome["evidence_digest"],
+                "summary": outcome["summary"],
+                "parent_archive_digest": str(parent["archive_digest"]) if parent else "",
+            },
+        )
+        stage.update(
+            artifact=artifact, manifest=manifest, candidate_id=candidate_id,
+            attempt_id=attempt_id, strategy_id=strategy_id, costs=costs,
+            train_data=train_data, outcome=outcome, oos_refs=oos_refs, bars=bars,
+            parameters=parameters, parameters_digest=_hex(_canon(parameters)),
+            created_at=created_at, sealed_at=sealed_at,
+            attempt_started_at=started_at, attempt_finished_at=finished_at,
+            replay_config=replay_config.document,
+            replay_config_digest=replay_config.digest,
+            bars_digest=_hex(_canon(bars)),
+            evidence_document=evidence_document,
+        )
+        return (
+            str(outcome["evidence_digest"]),
+            f"BACKTEST_COMPLETED:{candidate_id}:fills={fills}",
+            body, refs, context,
+        )
+
+    def _bars(
+        self,
+        refs: tuple[str, ...],
+        decision_time: datetime,
+        sessions: tuple[datetime, ...],
+    ) -> list[dict[str, object]]:
+        bars: list[dict[str, object]] = []
+        for index, ref in enumerate(refs):
+            frozen = self._store.get(ref, decision_time=decision_time)
+            bar = frozen.bar
+            tick = frozen.tick_size
+            row: dict[str, object] = {
+                "session": index,
+                "session_date": _iso(sessions[index]),
+                "open": int((bar.open / tick).to_integral_value()),
+                "high": int((bar.high / tick).to_integral_value()),
+                "low": int((bar.low / tick).to_integral_value()),
+                "close": int((bar.close / tick).to_integral_value()),
+                "volume_lots": int(bar.volume_lots),
+            }
+            bars.append(row)
+        return bars
+
+    def _node_risk(self, task_id, stage):
+        opportunity = stage["opportunity_obj"]
+        candidate_id = str(stage["candidate_id"])
+        risk = assess_policy_risk(
+            opportunity, allow_live_orders=False, allow_real_transport=False, restricted=False
+        )
+        refs = (candidate_id,)
+        context: dict[str, object] = {"risk_status": risk.status.value}
+        body = {
+            "ref": candidate_id, "status": risk.status.value,
+            "reason_codes": list(risk.reason_codes),
+        }
+        validate_decision(AgentId.A07, body, refs, context)
+        stage["risk"] = body
+        stage["risk_status"] = risk.status.value
+        stage["risk_reasons"] = list(risk.reason_codes)
+        digest = _hex(_canon(body))
+        if risk.status.value != "PASS":
+            raise _NodeAbort(
+                status="FAILED", reason="RISK_REJECTED",
+                codes=tuple(risk.reason_codes) or ("RISK_REJECTED",), ok=True,
+                digest=digest, summary="RISK_REJECTED", role_output=body,
+                top_task=task_id,
+            )
+        return digest, "RISK_PASS", body, refs, context
+
+    def _node_archive(self, round_no, seq, task_id, stage, calls):
+        candidate_id = str(stage["candidate_id"])
+        refs = (candidate_id,)
+        outcome = stage["outcome"]
+        context: dict[str, object] = {
+            "candidate_id": candidate_id,
+            "fills": int(outcome["summary"]["fills"]),
+            "ledger_digest": outcome["ledger_digest"],
+        }
+        reply = self._model(
+            round_no, seq, task_id, AgentId.A09, refs, context, calls
+        )
+        body = reply.decision
+        stage["disposition"] = body
+        stage["disposition_value"] = body["disposition"]
+        digest = _hex(_canon(body))
+        if body["disposition"] == "REJECT":
+            raise _NodeAbort(
+                status="FAILED", reason="A09_REJECTED", codes=("A09_REJECTED",),
+                ok=True, digest=digest, summary="ARCHIVE_REJECTED",
+                role_output=body, top_task=task_id,
+            )
+        return digest, "ARCHIVED_KEEP", body, refs, context
+
+    # -- archive publication -------------------------------------------------
+    def _publish_round(
+        self, *, round_no, status, reason, codes, top_task, parent, nodes, calls,
+        stage, train, oos, lineage_db,
+    ) -> None:
+        ledger = {row["call_id"]: row for row in read_role_calls(self._control, self._mission_id)}
+        for call in calls:
+            row = ledger.get(str(call["call_id"]))
+            if row is not None:
+                call["cost_minor"] = int(row.get("cost_minor") or 0)
+                call["call_ref"] = row.get("call_ref")
+                call["request_digest"] = row.get("request_digest", call.get("request_digest"))
+                if row.get("status") == "SETTLED" and call.get("status") == "SETTLED":
+                    call["status"] = "SETTLED"
+        protocol = stage.get("protocol")
+        scope = stage.get("search_scope")
+        artifact = stage.get("artifact")
+        outcome = stage.get("outcome")
+        manifest = stage.get("manifest")
+        evaluation = None
+        recomputed = None
+        if isinstance(outcome, Mapping):
+            started_at = _iso_us(stage["attempt_started_at"])
+            finished_at = _iso_us(stage["attempt_finished_at"])
+            oos_dates = [_iso(day) for day in stage["oos_sessions"]]
+            oos_refs = list(stage["oos_refs"])
+            evaluation = {
+                "summary": outcome["summary"],
+                "ledger_digest": outcome["ledger_digest"],
+                "evidence_digest": outcome["evidence_digest"],
+                "evidence_document": stage["evidence_document"],
+                "rows": outcome["rows"],
+                "bars": stage["bars"],
+                "bars_digest": stage["bars_digest"],
+                "replay_config": stage["replay_config"],
+                "replay_config_digest": stage["replay_config_digest"],
+                "candidate_id": stage["candidate_id"],
+                "attempt_id": stage["attempt_id"],
+                "started_at": started_at,
+                "finished_at": finished_at,
+                "oos_refs": oos_refs,
+                "oos_dates": oos_dates,
+            }
+            recomputed = {
+                "summary": outcome["summary"],
+                "ledger_digest": outcome["ledger_digest"],
+                "evidence_digest": outcome["evidence_digest"],
+                "bars_digest": stage["bars_digest"],
+                "replay_config_digest": stage["replay_config_digest"],
+                "attempt_id": stage["attempt_id"],
+                "candidate_id": stage["candidate_id"],
+                "started_at": started_at,
+                "finished_at": finished_at,
+                "oos_refs": oos_refs,
+                "oos_dates": oos_dates,
+            }
+        hkey = stage.get("hypothesis_key")
+        archive: dict[str, object] = {
+            "mission_id": self._mission_id,
+            "round_no": round_no,
+            "scope": "LAB_OFFLINE",
+            "pipeline": PIPELINE,
+            "model_source": self._model_source,
+            "terminal_status": status,
+            "reason": reason,
+            "failure_codes": list(codes),
+            "task_id": top_task,
+            "previous_archive_digest": parent["archive_digest"] if parent else None,
+            "limits": {
+                "rounds": self._limits.rounds,
+                "candidate_count": self._limits.candidate_count,
+                "strategy_trials_per_round": self._limits.strategy_trials_per_round,
+                "max_compute_runs": self._limits.max_compute_runs,
+                "model_calls_per_round": self._limits.model_calls_per_round,
+                "tokens_per_round": self._limits.tokens_per_round,
+                "repair_per_artifact": self._limits.repair_per_artifact,
+                "concurrency": self._limits.concurrency,
+                "wall_seconds": self._limits.wall_seconds,
+                "cost_minor": self._limits.cost_minor,
+            },
+            "window": {
+                "train": [_iso(day) for day in train],
+                "oos": [_iso(day) for day in oos],
+                "cutoff": _iso(train[-1]),
+            },
+            "pool_ref": self._pool_ref,
+            "execution_ref": self._execution_ref,
+            "evaluation_scope_ref": self._evaluation_ref,
+            "opportunity": stage.get("opportunity"),
+            "decision": stage.get("decision"),
+            "hypothesis": stage.get("hypothesis_raw"),
+            "hypothesis_key": hkey,
+            "protocol": None if protocol is None else {
+                "protocol_id": protocol.protocol_id,
+                "frozen_at": _iso(protocol.frozen_at),
+                "hypothesis_ref": protocol.hypothesis_ref,
+                "evaluation_ref": protocol.evaluation_ref,
+                "strategy_ref": protocol.strategy_ref,
+                "parameters_ref": protocol.parameters_ref,
+                "snapshot_ids": list(protocol.snapshot_ids),
+            },
+            "search_scope": None if scope is None else _scope_document(scope),
+            "strategy": None if artifact is None else {
+                "strategy_id": artifact.strategy_id,
+                "version": artifact.version,
+                "spec": stage.get("spec"),
+                "spec_json": artifact.spec_json,
+                "spec_digest": artifact.spec_digest,
+                "artifact_digest": artifact.artifact_digest,
+                "compiler": artifact.compiler_version,
+                "tests_digest": artifact.tests_digest,
+                "model_call_ref": artifact.model_call_ref,
+                "message": artifact.message,
+                "parent_version": artifact.parent_version,
+                "created_at": _iso_us(artifact.created_at),
+            },
+            "candidate_id": stage.get("candidate_id"),
+            "candidate": None if manifest is None else {
+                "candidate_id": manifest.candidate_id,
+                "protocol_id": manifest.protocol_id,
+                "strategy_id": manifest.strategy_id,
+                "artifact_version": manifest.artifact_version,
+                "hypothesis_ref": manifest.hypothesis_ref,
+                "search_scope_digest": manifest.search_scope_digest,
+                "artifact_digest": manifest.artifact_digest,
+                "parameters_digest": manifest.parameters_digest,
+                "costs_ref": manifest.costs_ref,
+                "costs_digest": manifest.costs_digest,
+                "train_data_digest": manifest.train_data_digest,
+                "benchmark_ref": manifest.benchmark_ref,
+                "engine_ref": manifest.engine_ref,
+                "compiler_version": manifest.compiler_version,
+                "tests_digest": manifest.tests_digest,
+                "sealed_at": _iso_us(manifest.sealed_at),
+            },
+            "parameters": stage.get("parameters"),
+            "parameters_digest": stage.get("parameters_digest"),
+            "costs_ref": COSTS_REF,
+            "costs": None if stage.get("costs") is None else {
+                "ref": COSTS_REF,
+                "costs": {
+                    "buy_fee_ticks_per_unit": stage["costs"].buy_fee_ticks_per_unit,
+                    "sell_fee_ticks_per_unit": stage["costs"].sell_fee_ticks_per_unit,
+                },
+                "digest": stage["costs"].digest,
+            },
+            "train_data": stage.get("train_data"),
+            "benchmark_ref": BENCHMARK_REF,
+            "engine_ref": ENGINE_REF,
+            "evaluation": evaluation,
+            "risk": stage.get("risk"),
+            "disposition": stage.get("disposition"),
+            "role_calls": calls,
+            "nodes": nodes,
+            "lineage": [
+                {"stage": str(record.stage), "payload_digest": record.payload_digest}
+                for record in (
+                    load_lineage(lineage_db, str(hkey)) if hkey else ()
+                )
+            ],
+            "gates": {"G6": "NOT_RUN", "G7": "NOT_RUN"},
+            "admitted_count": 0,
+            "audit": {
+                "independent_audit": "NOT_RUN",
+                "blind_test": "NOT_RUN",
+                "replay": "NOT_RUN",
+                "research_grade": "INELIGIBLE",
+            },
+        }
+        archive = json.loads(_canon(archive))
+        verified = [
+            {
+                "call_id": call["call_id"], "role": call["role"],
+                "status": call["status"], "raw": call.get("raw"),
+                "error_code": call.get("error_code"),
+            }
+            for call in archive["role_calls"]
+        ]
+        digest = _frozen_replay_digest(archive, verified, recomputed)
+        archive["replay"] = {"digest": digest}
+        payload = _canon(archive).encode("utf-8")
+        archive_digest = sha256(payload).hexdigest()
+        key = self._mission_id if round_no == 1 else f"r2:{self._mission_id}"
+        with self._control.engine.begin() as conn:
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
+            self._control.assert_allowed(conn, self._fence)
+            conn.exec_driver_sql(_ARCHIVES_DDL)
+            conn.execute(
+                text("INSERT INTO aqs_lab_archives VALUES(:id,:digest,:payload)"),
+                {"id": key, "digest": archive_digest, "payload": payload},
+            )
+            conn.execute(
+                text(
+                    "UPDATE aqs_v33_rounds SET status=:st, reason=:rs, failure_codes=:fc, "
+                    "task_id=:tid, archive_digest=:ad, finished_at=:fin "
+                    "WHERE mission=:m AND round_no=:r"
+                ),
+                {
+                    "m": self._mission_id, "r": round_no, "st": status, "rs": reason,
+                    "fc": _canon(list(codes)), "tid": top_task, "ad": archive_digest,
+                    "fin": _iso(datetime.now(UTC)),
+                },
+            )
