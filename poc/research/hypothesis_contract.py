@@ -11,6 +11,7 @@ import json
 import math
 import sqlite3
 from collections.abc import Mapping, Sequence
+from contextlib import closing
 from dataclasses import dataclass, fields
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -510,7 +511,36 @@ _HYPOTHESIS_CORE = (
 )
 _NO_CONTROL = frozenset({"none", "n/a", "na", "null", "无", "无对照", "without control", "no control"})
 _NO_BENCHMARK = frozenset({"none", "n/a", "na", "null", "无"})
-_NO_FALSIFIER = frozenset({"none", "n/a", "na", "null", "无", "无证伪", "tbd"})
+_NO_FALSIFIER = frozenset(
+    {
+        "none",
+        "n/a",
+        "na",
+        "n.a",
+        "n.a.",
+        "null",
+        "nil",
+        "无",
+        "无证伪",
+        "无证伪条件",
+        "无法证伪",
+        "不可证伪",
+        "tbd",
+        "tba",
+        "todo",
+        "待定",
+        "未定",
+        "待补充",
+        "待补",
+        "暂无",
+        "unknown",
+        "未知",
+        "notapplicable",
+        "notfalsifiable",
+        "unfalsifiable",
+    }
+)
+_FALSIFIER_PUNCTUATION = " \t\r\n.。;；,，:：-—–_/?？!！'\"`"
 
 
 def _normalised_text(value: str) -> str:
@@ -519,6 +549,12 @@ def _normalised_text(value: str) -> str:
 
 def _squashed_text(value: str) -> str:
     return "".join(value.split()).casefold()
+
+
+def _is_placeholder_falsifier(value: str) -> bool:
+    squashed = _squashed_text(value)
+    stripped = squashed.strip(_FALSIFIER_PUNCTUATION)
+    return not stripped or squashed in _NO_FALSIFIER or stripped in _NO_FALSIFIER
 
 
 @dataclass(frozen=True)
@@ -548,7 +584,7 @@ class Hypothesis:
             "negative_control",
         ):
             object.__setattr__(self, name, _text(getattr(self, name), name))
-        if _squashed_text(self.falsifier) in _NO_FALSIFIER:
+        if _is_placeholder_falsifier(self.falsifier):
             _fail("FALSIFIER_REQUIRED", "a data-observable falsifier is required")
         benchmark = _text(self.benchmark, "benchmark", maximum=256)
         if _normalised_text(benchmark) in _NO_BENCHMARK:
@@ -1052,6 +1088,34 @@ _LINEAGE_ORDER = (
 )
 _LINEAGE_STAGE_VALUES = tuple(stage.value for stage in _LINEAGE_ORDER)
 
+LINEAGE_REQUIRED_FIELDS: Mapping[str, tuple[str, ...]] = MappingProxyType(
+    {
+        LineageStage.TOPIC_SELECTION.value: (
+            "decision_id",
+            "opportunity_id",
+            "selected_ref",
+        ),
+        LineageStage.HYPOTHESIS.value: ("hypothesis_id", "hypothesis_key"),
+        LineageStage.PROTOCOL.value: (
+            "protocol_id",
+            "hypothesis_id",
+            "trial_cap",
+            "cost_ref",
+        ),
+        LineageStage.STRATEGY_PARAMS.value: (
+            "strategy_id",
+            "protocol_id",
+            "parameter_space",
+        ),
+        LineageStage.RESULT.value: (
+            "attempt_id",
+            "strategy_id",
+            "terminal_reason",
+            "ledger_ref",
+        ),
+    }
+)
+
 
 @dataclass(frozen=True)
 class LineageRecord:
@@ -1076,6 +1140,156 @@ def _lineage_stage(value: object) -> LineageStage:
             except ValueError:
                 pass
     raise LineageRejected("unknown lineage stage", code="INVALID_STAGE")
+
+
+def _lineage_payload(stage: LineageStage, payload: object) -> dict:
+    if not isinstance(payload, Mapping) or not payload:
+        raise LineageRejected(
+            "lineage payload must be a non-empty JSON object", code="INVALID_PAYLOAD"
+        )
+    body = dict(payload)
+    required = LINEAGE_REQUIRED_FIELDS[stage.value]
+    missing = [name for name in required if name not in body]
+    if missing:
+        raise LineageRejected(
+            f"{stage.value} payload missing required fields: {', '.join(missing)}",
+            code="INVALID_PAYLOAD",
+        )
+    for name in required:
+        value = body[name]
+        if name == "trial_cap":
+            if type(value) is not int or value < 0:
+                raise LineageRejected(
+                    "PROTOCOL trial_cap must be a non-negative integer",
+                    code="INVALID_PAYLOAD",
+                )
+        elif name == "parameter_space":
+            if value is None:
+                raise LineageRejected(
+                    "STRATEGY_PARAMS parameter_space is required",
+                    code="INVALID_PAYLOAD",
+                )
+        elif not isinstance(value, str) or not value.strip():
+            raise LineageRejected(
+                f"{stage.value} {name} must be non-empty text",
+                code="INVALID_PAYLOAD",
+            )
+    try:
+        _canonical_json(body)
+    except HypothesisContractRejected as exc:
+        raise LineageRejected(str(exc), code=exc.code) from None
+    return body
+
+
+def _validate_lineage_links(records: Sequence[LineageRecord]) -> None:
+    if not records:
+        return
+    decision_id = records[0].decision_id
+    opportunity_id = records[0].opportunity_id
+    payloads = {record.stage: record.payload for record in records}
+    for record in records:
+        if record.decision_id != decision_id or record.opportunity_id != opportunity_id:
+            raise LineageRejected(
+                "lineage stages must share one decision_id and opportunity_id",
+                code="LINEAGE_LINK_MISMATCH",
+            )
+        if record.stage == LineageStage.TOPIC_SELECTION.value:
+            if (
+                record.payload["decision_id"] != record.decision_id
+                or record.payload["opportunity_id"] != record.opportunity_id
+            ):
+                raise LineageRejected(
+                    "TOPIC_SELECTION payload must match its decision_id and opportunity_id",
+                    code="LINEAGE_LINK_MISMATCH",
+                )
+        elif (
+            record.stage
+            in (LineageStage.HYPOTHESIS.value, LineageStage.PROTOCOL.value)
+            and record.payload["hypothesis_id"] != record.hypothesis_id
+        ):
+            raise LineageRejected(
+                f"{record.stage} payload hypothesis_id must match the lineage",
+                code="LINEAGE_LINK_MISMATCH",
+            )
+    hypothesis = payloads.get(LineageStage.HYPOTHESIS.value)
+    protocol = payloads.get(LineageStage.PROTOCOL.value)
+    if hypothesis is not None and protocol is not None:
+        if hypothesis["hypothesis_id"] != protocol["hypothesis_id"]:
+            raise LineageRejected(
+                "PROTOCOL hypothesis_id must match HYPOTHESIS",
+                code="LINEAGE_LINK_MISMATCH",
+            )
+    strategy = payloads.get(LineageStage.STRATEGY_PARAMS.value)
+    if protocol is not None and strategy is not None:
+        if strategy["protocol_id"] != protocol["protocol_id"]:
+            raise LineageRejected(
+                "STRATEGY_PARAMS protocol_id must match PROTOCOL",
+                code="LINEAGE_LINK_MISMATCH",
+            )
+    result = payloads.get(LineageStage.RESULT.value)
+    if strategy is not None and result is not None:
+        if result["strategy_id"] != strategy["strategy_id"]:
+            raise LineageRejected(
+                "RESULT strategy_id must match STRATEGY_PARAMS",
+                code="LINEAGE_LINK_MISMATCH",
+            )
+
+
+def _parse_lineage_rows(rows: Sequence[Sequence[object]]) -> tuple[LineageRecord, ...]:
+    records: list[LineageRecord] = []
+    for row in rows:
+        stored_hypothesis, decision, opportunity, stage, digest, body, created_at = row
+        for value, label in (
+            (stored_hypothesis, "hypothesis_id"),
+            (decision, "decision_id"),
+            (opportunity, "opportunity_id"),
+        ):
+            if not isinstance(value, str) or not value.strip():
+                raise LineageRejected(f"stored {label} is missing", code="TAMPERED")
+        try:
+            parsed = json.loads(
+                body, object_pairs_hook=_unique_fields, parse_constant=_reject_constant
+            )
+        except (ValueError, TypeError, HypothesisContractRejected):
+            raise LineageRejected(
+                "stored payload is not valid JSON", code="TAMPERED"
+            ) from None
+        if not isinstance(parsed, dict) or not parsed:
+            raise LineageRejected("stored payload is missing", code="TAMPERED")
+        expected = _canonical_json(parsed)
+        if expected.decode("ascii") != body:
+            raise LineageRejected("stored payload is not canonical", code="TAMPERED")
+        computed = sha256(expected).hexdigest()
+        if computed != digest:
+            raise LineageRejected("stored payload digest mismatch", code="TAMPERED")
+        if not isinstance(stage, str) or stage not in _LINEAGE_STAGE_VALUES:
+            raise LineageRejected("stored stage is invalid", code="TAMPERED")
+        try:
+            moment = datetime.fromisoformat(created_at)
+        except (TypeError, ValueError):
+            raise LineageRejected("stored timestamp is invalid", code="TAMPERED") from None
+        if moment.tzinfo is None or moment.utcoffset() is None:
+            raise LineageRejected(
+                "stored timestamp is not timezone-aware", code="TAMPERED"
+            )
+        payload = _lineage_payload(LineageStage(stage), parsed)
+        records.append(
+            LineageRecord(
+                hypothesis_id=stored_hypothesis,
+                decision_id=decision,
+                opportunity_id=opportunity,
+                stage=stage,
+                payload_digest=digest,
+                payload=payload,
+                created_at=moment,
+            )
+        )
+    if tuple(record.stage for record in records) != _LINEAGE_STAGE_VALUES[: len(records)]:
+        raise LineageRejected(
+            "stored lineage stages are duplicated or out of order", code="TAMPERED"
+        )
+    _validate_lineage_links(records)
+    return tuple(records)
 
 
 def _payload_digest(digest: object, payload: object) -> tuple[str, str]:
@@ -1108,11 +1322,8 @@ def record_lineage(
     decision = _text(decision_id, "decision_id", maximum=256)
     opportunity = _text(opportunity_id, "opportunity_id", maximum=256)
     stage_value = _lineage_stage(stage)
-    if not isinstance(payload, Mapping) or not payload:
-        raise LineageRejected(
-            "lineage payload must be a non-empty JSON object", code="INVALID_PAYLOAD"
-        )
-    digest, body = _payload_digest(payload_digest, payload)
+    payload_object = _lineage_payload(stage_value, payload)
+    digest, body = _payload_digest(payload_digest, payload_object)
     stamp = datetime.now(UTC)
     created_at = stamp.isoformat(timespec="microseconds")
     path = Path(database)
@@ -1127,17 +1338,18 @@ def record_lineage(
             " UNIQUE(hypothesis_id, stage))"
         )
         existing_rows = connection.execute(
-            "SELECT stage FROM m04_hypothesis_lineage WHERE hypothesis_id=? ORDER BY row_id",
+            "SELECT hypothesis_id,decision_id,opportunity_id,stage,payload_digest,payload,"
+            "created_at FROM m04_hypothesis_lineage WHERE hypothesis_id=? ORDER BY row_id",
             (hypothesis,),
         ).fetchall()
-        existing = tuple(row[0] for row in existing_rows)
+        try:
+            existing_records = _parse_lineage_rows(existing_rows)
+        except LineageRejected as exc:
+            raise LineageTampered(str(exc), code=exc.code) from None
+        existing = tuple(record.stage for record in existing_records)
         if stage_value.value in existing:
             raise LineageConflict(
                 "stage is already recorded for this hypothesis", code="DUPLICATE_STAGE"
-            )
-        if existing != _LINEAGE_STAGE_VALUES[: len(existing)]:
-            raise LineageTampered(
-                "stored lineage stages are duplicated or out of order", code="TAMPERED"
             )
         next_index = len(existing)
         if (
@@ -1149,6 +1361,16 @@ def record_lineage(
                 + " -> ".join(_LINEAGE_STAGE_VALUES),
                 code="STAGE_ORDER_INVALID",
             )
+        candidate = LineageRecord(
+            hypothesis_id=hypothesis,
+            decision_id=decision,
+            opportunity_id=opportunity,
+            stage=stage_value.value,
+            payload_digest=digest,
+            payload=payload_object,
+            created_at=stamp,
+        )
+        _validate_lineage_links((*existing_records, candidate))
         try:
             connection.execute(
                 "INSERT INTO m04_hypothesis_lineage(hypothesis_id,decision_id,opportunity_id,"
@@ -1180,7 +1402,7 @@ def record_lineage(
         opportunity_id=opportunity,
         stage=stage_value.value,
         payload_digest=digest,
-        payload=payload,
+        payload=payload_object,
         created_at=stamp,
     )
 
@@ -1193,7 +1415,7 @@ def load_lineage(
     path = Path(database)
     if not path.exists():
         return ()
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path)) as conn:
         exists = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='m04_hypothesis_lineage'"
         ).fetchone()
@@ -1204,52 +1426,10 @@ def load_lineage(
             "created_at FROM m04_hypothesis_lineage WHERE hypothesis_id=? ORDER BY row_id",
             (hypothesis,),
         ).fetchall()
-    records: list[LineageRecord] = []
-    for row in rows:
-        stored_hypothesis, decision, opportunity, stage, digest, body, created_at = row
-        for value, label in (
-            (stored_hypothesis, "hypothesis_id"),
-            (decision, "decision_id"),
-            (opportunity, "opportunity_id"),
-        ):
-            if not isinstance(value, str) or not value.strip():
-                raise LineageTampered(f"stored {label} is missing", code="TAMPERED")
-        try:
-            parsed = json.loads(body, parse_constant=_reject_constant)
-        except (ValueError, TypeError, HypothesisContractRejected):
-            raise LineageTampered("stored payload is not valid JSON", code="TAMPERED") from None
-        if not isinstance(parsed, dict) or not parsed:
-            raise LineageTampered("stored payload is missing", code="TAMPERED")
-        expected = _canonical_json(parsed)
-        if expected.decode("ascii") != body:
-            raise LineageTampered("stored payload is not canonical", code="TAMPERED")
-        computed = sha256(expected).hexdigest()
-        if computed != digest:
-            raise LineageTampered("stored payload digest mismatch", code="TAMPERED")
-        if not isinstance(stage, str) or stage not in _LINEAGE_STAGE_VALUES:
-            raise LineageTampered("stored stage is invalid", code="TAMPERED")
-        try:
-            moment = datetime.fromisoformat(created_at)
-        except (TypeError, ValueError):
-            raise LineageTampered("stored timestamp is invalid", code="TAMPERED") from None
-        if moment.tzinfo is None or moment.utcoffset() is None:
-            raise LineageTampered("stored timestamp is not timezone-aware", code="TAMPERED")
-        records.append(
-            LineageRecord(
-                hypothesis_id=stored_hypothesis,
-                decision_id=decision,
-                opportunity_id=opportunity,
-                stage=stage,
-                payload_digest=digest,
-                payload=parsed,
-                created_at=moment,
-            )
-        )
-    if tuple(record.stage for record in records) != _LINEAGE_STAGE_VALUES[: len(records)]:
-        raise LineageTampered(
-            "stored lineage stages are duplicated or out of order", code="TAMPERED"
-        )
-    return tuple(records)
+    try:
+        return _parse_lineage_rows(rows)
+    except LineageRejected as exc:
+        raise LineageTampered(str(exc), code=exc.code) from None
 
 
 __all__ = [
@@ -1260,6 +1440,7 @@ __all__ = [
     "HYPOTHESIS_DIRECTIONS",
     "Hypothesis",
     "HypothesisContractRejected",
+    "LINEAGE_REQUIRED_FIELDS",
     "LineageConflict",
     "LineageRecord",
     "LineageRejected",

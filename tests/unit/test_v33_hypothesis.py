@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import shutil
 import sqlite3
+import tempfile
 import uuid
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
@@ -691,7 +693,39 @@ def test_v33_t13_hypothesis_rejects_missing_falsifier_benchmark_control_and_bad_
 
 @pytest.mark.parametrize(
     "placeholder",
-    ["NONE", " none ", "N/A", "na", "NULL", "无", "无证伪", "TBD", "无 证伪"],
+    [
+        "NONE",
+        " none ",
+        "N/A",
+        "N.A.",
+        "na",
+        "NULL",
+        "nil",
+        "无",
+        "无证伪",
+        "无 证伪",
+        "无证伪条件",
+        "无法证伪",
+        "不可证伪",
+        "TBD",
+        "TBA",
+        "todo",
+        "待定",
+        "未定",
+        "待补充",
+        "待补",
+        "暂无",
+        "unknown",
+        "UNKNOWN",
+        "not applicable",
+        "Not Applicable",
+        "not falsifiable",
+        "unfalsifiable",
+        "-",
+        "?",
+        "？",
+        "—",
+    ],
 )
 def test_v33_t13_hypothesis_rejects_placeholder_falsifiers(placeholder):
     _rejects(
@@ -704,6 +738,20 @@ def test_v33_t13_hypothesis_rejects_placeholder_falsifiers(placeholder):
         "FALSIFIER_REQUIRED",
         lambda: Hypothesis(**_hypothesis_raw(falsifier=placeholder)),
     )
+
+
+@pytest.mark.parametrize(
+    "falsifier",
+    [
+        "若未来 5 个交易日扣费后相对基准超额收益不大于 0，则假设不成立",
+        "If the 5-day net return is not above the benchmark, the hypothesis is false.",
+    ],
+)
+def test_v33_t13_hypothesis_accepts_observable_falsifiers(falsifier):
+    hypothesis = hypothesis_from_raw(
+        _hypothesis_raw(falsifier=falsifier), allowed_refs=ALLOWED_REFS
+    )
+    assert hypothesis.falsifier == falsifier
 
 
 def test_v33_t13_title_only_derivation_is_rejected_and_title_is_not_in_key():
@@ -964,6 +1012,9 @@ _LINEAGE_PAYLOADS = (
 def _record_all_lineage(database, *, hypothesis_id: str = "HYP-1"):
     records = []
     for stage, payload in _LINEAGE_PAYLOADS:
+        payload = dict(payload)
+        if "hypothesis_id" in payload:
+            payload["hypothesis_id"] = hypothesis_id
         digest = _digest(payload)
         if stage is LineageStage.RESULT:
             digest = "sha256:" + digest
@@ -979,6 +1030,26 @@ def _record_all_lineage(database, *, hypothesis_id: str = "HYP-1"):
             )
         )
     return records
+
+
+def _record_stage(
+    database,
+    stage,
+    payload,
+    *,
+    hypothesis_id="HYP-1",
+    decision_id="DEC-1",
+    opportunity_id="OPP-1",
+):
+    return record_lineage(
+        database,
+        hypothesis_id=hypothesis_id,
+        decision_id=decision_id,
+        opportunity_id=opportunity_id,
+        stage=stage,
+        payload_digest=_digest(payload),
+        payload=payload,
+    )
 
 
 def test_v33_t13_lineage_five_stage_roundtrip_rejects_tampering_and_duplicate(work_tmp):
@@ -1228,3 +1299,233 @@ def test_v33_t13_lineage_rejects_missing_ids_bad_stage_order_and_missing_payload
             stage=LineageStage.TOPIC_SELECTION,
             payload_digest=_digest(topic_payload),
         )  # type: ignore[call-arg]
+
+
+@pytest.mark.parametrize(
+    ("stage", "missing_field"),
+    [
+        (LineageStage.TOPIC_SELECTION, "decision_id"),
+        (LineageStage.TOPIC_SELECTION, "opportunity_id"),
+        (LineageStage.TOPIC_SELECTION, "selected_ref"),
+        (LineageStage.HYPOTHESIS, "hypothesis_id"),
+        (LineageStage.HYPOTHESIS, "hypothesis_key"),
+        (LineageStage.PROTOCOL, "protocol_id"),
+        (LineageStage.PROTOCOL, "hypothesis_id"),
+        (LineageStage.PROTOCOL, "trial_cap"),
+        (LineageStage.PROTOCOL, "cost_ref"),
+        (LineageStage.STRATEGY_PARAMS, "strategy_id"),
+        (LineageStage.STRATEGY_PARAMS, "protocol_id"),
+        (LineageStage.STRATEGY_PARAMS, "parameter_space"),
+        (LineageStage.RESULT, "attempt_id"),
+        (LineageStage.RESULT, "strategy_id"),
+        (LineageStage.RESULT, "terminal_reason"),
+        (LineageStage.RESULT, "ledger_ref"),
+    ],
+)
+def test_v33_t13_lineage_rejects_missing_stage_payload_fields(
+    work_tmp, stage, missing_field
+):
+    database = work_tmp / f"missing-{stage.value}-{missing_field}.sqlite3"
+    index = [candidate for candidate, _ in _LINEAGE_PAYLOADS].index(stage)
+    for prior_stage, prior_payload in _LINEAGE_PAYLOADS[:index]:
+        _record_stage(database, prior_stage, prior_payload)
+    malformed = {
+        key: value
+        for key, value in _LINEAGE_PAYLOADS[index][1].items()
+        if key != missing_field
+    }
+    _rejects(
+        "INVALID_PAYLOAD",
+        lambda: _record_stage(database, stage, malformed),
+    )
+
+
+def test_v33_t13_lineage_rejects_wrapped_instead_of_flat_payload(work_tmp):
+    database = work_tmp / "lineage-wrapped.sqlite3"
+    stage, payload = _LINEAGE_PAYLOADS[0]
+    _rejects(
+        "INVALID_PAYLOAD",
+        lambda: _record_stage(
+            database,
+            stage,
+            {"stage": stage.value, "payload": payload},
+        ),
+    )
+
+
+def test_v33_t13_lineage_rejects_cross_stage_link_mismatch(work_tmp):
+    database = work_tmp / "lineage-link.sqlite3"
+    topic_payload = _LINEAGE_PAYLOADS[0][1]
+    hypothesis_payload = _LINEAGE_PAYLOADS[1][1]
+    protocol_payload = _LINEAGE_PAYLOADS[2][1]
+    strategy_payload = _LINEAGE_PAYLOADS[3][1]
+    result_payload = _LINEAGE_PAYLOADS[4][1]
+
+    _rejects(
+        "LINEAGE_LINK_MISMATCH",
+        lambda: _record_stage(
+            database,
+            LineageStage.TOPIC_SELECTION,
+            {**topic_payload, "opportunity_id": "OPP-2"},
+        ),
+    )
+    _record_stage(database, LineageStage.TOPIC_SELECTION, topic_payload)
+    _rejects(
+        "LINEAGE_LINK_MISMATCH",
+        lambda: _record_stage(
+            database,
+            LineageStage.HYPOTHESIS,
+            hypothesis_payload,
+            decision_id="DEC-2",
+        ),
+    )
+    _rejects(
+        "LINEAGE_LINK_MISMATCH",
+        lambda: _record_stage(
+            database,
+            LineageStage.HYPOTHESIS,
+            hypothesis_payload,
+            opportunity_id="OPP-2",
+        ),
+    )
+    _rejects(
+        "LINEAGE_LINK_MISMATCH",
+        lambda: _record_stage(
+            database,
+            LineageStage.HYPOTHESIS,
+            {**hypothesis_payload, "hypothesis_id": "HYP-2"},
+        ),
+    )
+    _record_stage(database, LineageStage.HYPOTHESIS, hypothesis_payload)
+    _rejects(
+        "LINEAGE_LINK_MISMATCH",
+        lambda: _record_stage(
+            database,
+            LineageStage.PROTOCOL,
+            {**protocol_payload, "hypothesis_id": "HYP-2"},
+        ),
+    )
+    _rejects(
+        "LINEAGE_LINK_MISMATCH",
+        lambda: _record_stage(
+            database,
+            LineageStage.PROTOCOL,
+            protocol_payload,
+            decision_id="DEC-2",
+        ),
+    )
+    _record_stage(database, LineageStage.PROTOCOL, protocol_payload)
+    _rejects(
+        "LINEAGE_LINK_MISMATCH",
+        lambda: _record_stage(
+            database,
+            LineageStage.STRATEGY_PARAMS,
+            {**strategy_payload, "protocol_id": "PROTO-2"},
+        ),
+    )
+    _record_stage(database, LineageStage.STRATEGY_PARAMS, strategy_payload)
+    _rejects(
+        "LINEAGE_LINK_MISMATCH",
+        lambda: _record_stage(
+            database,
+            LineageStage.RESULT,
+            {**result_payload, "strategy_id": "STRAT-2"},
+        ),
+    )
+    _record_stage(database, LineageStage.RESULT, result_payload)
+
+
+@pytest.mark.parametrize(
+    ("column", "value"),
+    [("decision_id", "DEC-2"), ("opportunity_id", "OPP-2")],
+)
+def test_v33_t13_lineage_load_rejects_row_link_mismatch(work_tmp, column, value):
+    database = work_tmp / f"lineage-load-{column}.sqlite3"
+    _record_all_lineage(database)
+    with closing(sqlite3.connect(database)) as conn:
+        conn.execute(
+            f"UPDATE m04_hypothesis_lineage SET {column}=? WHERE stage='HYPOTHESIS'",
+            (value,),
+        )
+        conn.commit()
+    with pytest.raises(LineageTampered) as excinfo:
+        load_lineage(database, "HYP-1")
+    assert excinfo.value.code == "LINEAGE_LINK_MISMATCH"
+
+
+@pytest.mark.parametrize(
+    ("stage", "changes"),
+    [
+        (LineageStage.TOPIC_SELECTION, {"decision_id": "DEC-2"}),
+        (LineageStage.PROTOCOL, {"hypothesis_id": "HYP-2"}),
+        (LineageStage.STRATEGY_PARAMS, {"protocol_id": "PROTO-2"}),
+        (LineageStage.RESULT, {"strategy_id": "STRAT-2"}),
+    ],
+)
+def test_v33_t13_lineage_load_rejects_payload_link_mismatch(
+    work_tmp, stage, changes
+):
+    database = work_tmp / f"lineage-load-payload-{stage.value}.sqlite3"
+    _record_all_lineage(database)
+    original = next(
+        payload for candidate, payload in _LINEAGE_PAYLOADS if candidate is stage
+    )
+    tampered = {**original, **changes}
+    body = json.dumps(
+        tampered, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+    )
+    with closing(sqlite3.connect(database)) as conn:
+        conn.execute(
+            "UPDATE m04_hypothesis_lineage SET payload=?, payload_digest=? "
+            "WHERE stage=?",
+            (body, _digest(tampered), stage.value),
+        )
+        conn.commit()
+    with pytest.raises(LineageTampered) as excinfo:
+        load_lineage(database, "HYP-1")
+    assert excinfo.value.code == "LINEAGE_LINK_MISMATCH"
+
+
+def test_v33_t13_lineage_load_rejects_tampered_missing_payload_fields(work_tmp):
+    database = work_tmp / "lineage-load-missing.sqlite3"
+    _record_all_lineage(database)
+    tampered = {"hypothesis_id": "HYP-1"}
+    body = json.dumps(
+        tampered, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+    )
+    with closing(sqlite3.connect(database)) as conn:
+        conn.execute(
+            "UPDATE m04_hypothesis_lineage SET payload=?, payload_digest=? "
+            "WHERE stage='HYPOTHESIS'",
+            (body, _digest(tampered)),
+        )
+        conn.commit()
+    with pytest.raises(LineageTampered) as excinfo:
+        load_lineage(database, "HYP-1")
+    assert excinfo.value.code == "INVALID_PAYLOAD"
+
+
+def test_v33_t13_lineage_load_closes_database_handle_for_directory_cleanup(work_tmp):
+    with tempfile.TemporaryDirectory(dir=work_tmp) as temporary:
+        database = Path(temporary) / "lineage.sqlite3"
+        _record_all_lineage(database)
+        assert len(load_lineage(database, "HYP-1")) == 5
+
+    with tempfile.TemporaryDirectory(dir=work_tmp) as temporary:
+        database = Path(temporary) / "lineage.sqlite3"
+        _record_all_lineage(database)
+        protocol_payload = _LINEAGE_PAYLOADS[2][1]
+        tampered = {**protocol_payload, "protocol_id": "PROTO-2"}
+        body = json.dumps(
+            tampered, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+        )
+        with closing(sqlite3.connect(database)) as conn:
+            conn.execute(
+                "UPDATE m04_hypothesis_lineage SET payload=?, payload_digest=? "
+                "WHERE stage='PROTOCOL'",
+                (body, _digest(tampered)),
+            )
+            conn.commit()
+        with pytest.raises(LineageTampered) as excinfo:
+            load_lineage(database, "HYP-1")
+        assert excinfo.value.code == "LINEAGE_LINK_MISMATCH"
