@@ -1,0 +1,774 @@
+"""End-to-end checks for the T17 autonomous V2 mission chain.
+
+Fixtures are synthetic; nothing about trades, reports or the second round is
+pre-filled here. Every artifact is produced by the host chain from the same
+frozen responses, and the replay checks re-read only those frozen responses.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from hashlib import sha256
+from pathlib import Path
+
+import pytest
+from sqlalchemy import create_engine
+
+from poc.data.local_daily import SHANGHAI
+from poc.data.synthetic_ohlcv import FrozenOHLCVStore
+from poc.model_gateway.offline import Fixture, Outcome, Usage
+from poc.model_gateway.research_roles import FixtureRoleTransport, config_binding
+from poc.model_gateway.role_model_config import RoleModelConfigService
+from poc.research.autonomous_mission import (
+    AUTHORIZED_FEATURES,
+    next_round_policy,
+    replay_frozen_round,
+    scope_parameters,
+    search_scope,
+)
+from poc.research.mission_service import LabHostScope, MissionService
+from poc.research.mission_spec import parse_mission_spec
+from poc.research.strategy_runtime import ENGINE_REF
+from poc.scheduler.task_journal import SyntheticTaskJournal
+from poc.scheduler.task_requests import load_task_request, load_task_result
+from poc.security.authz import Principal, Role, ServerAuthorizer
+from poc.security.control import SafetyControl
+from poc.security.model_secret_store import LocalModelSecretStore
+
+_ROOT = Path(__file__).resolve().parents[2]
+_TMP = _ROOT / "artifacts" / "v33" / "W02" / "T17" / "_pytest_tmp"
+_SECRET = "sk-fixture-t17-aaaa-1111"
+_ROLES = ("A00", "A01", "A02", "A04", "A09")
+
+
+def _raw(body: dict) -> str:
+    return json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+
+
+def _scope() -> LabHostScope:
+    calendar = tuple(datetime(2025, 1, 1, 15, tzinfo=SHANGHAI) + timedelta(days=i) for i in range(40))
+    return LabHostScope(
+        "fixture-stock-v33",
+        "fixture-calendar-v33",
+        "rolling-split-v2",
+        "next-close-fixture-v2",
+        "provisional-v33",
+        ("000001",),
+        calendar,
+    )
+
+
+def _spec(*, rounds=1, calls=12, tokens=9000, cost_minor=0, mode="MOCK", mission_id="v33-t17"):
+    raw = {
+        "schema": "MissionSpec.v33",
+        "mission_id": mission_id,
+        "mode": "AUTONOMOUS",
+        "market": "STOCK",
+        "periods": ["1d"],
+        "model_source": mode,
+        "data_kind": "SYNTHETIC",
+        "pool_ref": "fixture-stock-v33",
+        "calendar_ref": "fixture-calendar-v33",
+        "clock_policy_ref": "rolling-split-v2",
+        "execution_ref": "next-close-fixture-v2",
+        "evaluation_ref": "provisional-v33",
+        "memory_mode": "VALIDATED_PLUS_OWN_PREVIOUS",
+        "limits": {
+            "rounds": rounds,
+            "candidate_count": 1,
+            "strategy_trials_per_round": 1,
+            "max_compute_runs": 120,
+            "model_calls_per_round": calls,
+            "tokens_per_round": tokens,
+            "repair_per_artifact": 1,
+            "concurrency": 1,
+            "wall_seconds": 1800,
+            "cost_minor": cost_minor,
+        },
+        "allow_real_transport": False,
+        "allow_blind": False,
+        "allow_live_orders": False,
+    }
+    return parse_mission_spec(json.dumps(raw))
+
+
+def _snapshot_ref(refs) -> str:
+    return next(ref for ref in refs if len(ref) == 64 and all(c in "0123456789abcdef" for c in ref))
+
+
+def _decision_context(context: dict) -> dict:
+    required = list(context.get("required_actions") or [])
+    parent = context.get("parent_ref")
+    action = "CHANGE_METHOD" if required else "NEW_TOPIC"
+    selected = "METHOD-VOLUME-FILTER" if required else "TOPIC-000001"
+    alternatives = ["METHOD-VOLUME-FILTER", "TOPIC-000001"] if required else ["TOPIC-000001"]
+    rejected = (
+        {"TOPIC-000001": {"code": "LOWER_NOVELTY", "detail": "Keep the diagnosed path"}}
+        if required
+        else {}
+    )
+    return {
+        "decision_id": "DEC-V33-R2" if parent else "DEC-V33-R1",
+        "action": action,
+        "selected_ref": selected,
+        "alternatives": alternatives,
+        "rejected_reasons": rejected,
+        "memory_refs": [parent] if parent else [],
+        "expected_information": 0.5,
+        "cost_ceiling": 0.0,
+        "change_from_parent": (
+            "Rebuild with the single diagnosed method change" if required else None
+        ),
+    }
+
+
+def _role_body(variant: str, role: str, refs, context: dict) -> dict:
+    """Deterministic fixture answers derived only from the request they receive."""
+    if role == "A01":
+        ref = _snapshot_ref(refs)
+        return {
+            "opportunity_id": "OPP-000001",
+            "market": "STOCK",
+            "pool_ref": context["pool_ref"],
+            "candidate_refs": [ref],
+            "as_of": context["decision_time"],
+            "period": "1d",
+            "feature_refs": ["volume_lots"],
+            "observed_facts": [
+                {"text": "Volume and close trend", "evidence_refs": [ref]},
+            ],
+            "regime": "SYNTH",
+            "quality_flags": [],
+        }
+    if role == "A00":
+        if variant == "no_op" and not context.get("required_actions"):
+            parent = context.get("parent_ref")
+            return {
+                "decision_id": "DEC-V33-R1",
+                "action": "NO_OP",
+                "selected_ref": None,
+                "alternatives": [],
+                "rejected_reasons": {},
+                "memory_refs": [parent] if parent else [],
+                "expected_information": 0.0,
+                "cost_ceiling": 0.0,
+                "change_from_parent": None,
+            }
+        return _decision_context(context)
+    if role == "A02":
+        holding = 3 if (
+            context.get("require_material_change") or context.get("round_no", 1) > 1
+        ) else 2
+        return {
+            "mechanism": "Volume expansion predicts next-close strength.",
+            "alternative": "Volume spikes may be noise.",
+            "domain": "STOCK",
+            "signal_time": "next-close",
+            "direction": "SHORT" if variant == "short_hypothesis" else "LONG",
+            "holding": holding,
+            "benchmark": "V33-BENCH",
+            "prediction": "High volume closes higher next bar.",
+            "falsifier": "No entries or negative return.",
+            "permitted_features": ["close", "volume_lots"],
+            "parameter_space": {"min_volume_lots": 50},
+            "negative_control": "Shuffled volume series.",
+        }
+    if role == "A04":
+        threshold = {"always": 1, "zero_fill": 1_000_000}.get(variant, 50)
+        entry = ["gt", ["field", "volume_lots"], ["int", threshold]]
+        if variant == "invalid_strategy_round1" and not context.get("repair"):
+            entry = ["nope", ["field", "volume_lots"], ["int", 50]]
+        return {
+            "schema": "StrategySpec.v2",
+            "market": "STOCK",
+            "period": "1d",
+            "entry": entry,
+            "exit": [
+                "or",
+                ["ge", ["held_sessions"], ["int", 1]],
+                ["lt", ["field", "close"], ["int", 1]],
+            ],
+            "sizing": {"kind": "target_weight_bps", "value": 5000},
+            "execution_ref": "next-close-v2",
+            "risk_ref": "host-policy-fixture-v2",
+        }
+    if role == "A09":
+        if variant == "archive_reject":
+            return {
+                "ref": refs[0],
+                "disposition": "REJECT",
+                "reason": "Candidate overlaps known evidence",
+            }
+        return {"ref": refs[0], "disposition": "KEEP", "reason": "Frozen candidate archived"}
+    raise AssertionError(f"unexpected role {role}")
+
+
+def _env(
+    name: str,
+    *,
+    variant: str = "normal",
+    mode: str = "MOCK",
+    rounds: int = 1,
+    calls: int = 12,
+    tokens: int = 9000,
+    cost_minor: int = 0,
+    volume: int = 100,
+    monkeypatch=None,
+    mission_id: str = "v33-t17",
+) -> dict:
+    work = _TMP / name
+    if work.exists():
+        shutil.rmtree(work)
+    work.mkdir(parents=True)
+
+    engine = create_engine(f"sqlite:///{work / 'tasks.db'}")
+    journal = SyntheticTaskJournal(engine)
+    journal.initialize()
+    services = ("executor", "scheduler")
+    control = SafetyControl(engine, services=services, local_fixture=True)
+    control.initialize()
+    from poc.budget.ledger import BudgetLedger
+    from poc.model_gateway.call_gate import CallGate, CallPolicy, CallRequest, PriceQuote
+    from poc.security.approval import BoundApprovalLedger
+
+    approvals = BoundApprovalLedger(
+        engine,
+        ServerAuthorizer(lambda _: None),
+        verify_execution_start=lambda *_: True,
+        verify_execution_result=lambda *_: True,
+    )
+    approvals.initialize()
+    budget = BudgetLedger(engine)
+    budget.initialize()
+    for service_name in services:
+        control.acknowledge_stopped(service_id=service_name, fencing_token=0)
+    fence = control.recover(actor="fixture", reason="offline", human_confirmed=True).fencing_token
+    control.set_operation_mode("AUTONOMOUS", actor="fixture", reason="fixture", human_confirmed=True)
+
+    calendar = tuple(datetime(2025, 1, 1, 15, tzinfo=SHANGHAI) + timedelta(days=i) for i in range(40))
+    root = work / "data"
+    root.mkdir()
+    rows = [f"{d.date()},000001,{p},{p},{p},{p},{volume}\n" for d, p in zip(calendar, range(10, 50))]
+    (root / "000001.csv").write_text(
+        "日期,股票代码,开盘,收盘,最高,最低,成交量\n" + "".join(rows), encoding="utf-8"
+    )
+    store = FrozenOHLCVStore(work / "bars.db")
+    seen: list[str] = []
+
+    def mock(request, messages):
+        raw = _raw(_role_body(variant, request.role.value, request.refs, dict(request.context)))
+        seen.append(raw)
+        return Fixture(Outcome.RESPONSE, "v33-review", raw, Usage(8, 8))
+
+    extra: dict = {}
+    sent: list[str] = []
+    if mode == "TEST_TRANSPORT":
+        if monkeypatch is not None:
+            forbidden = lambda *args, **kwargs: pytest.fail("actual HTTP or secret read attempted")
+            monkeypatch.setattr("urllib.request.build_opener", forbidden)
+            monkeypatch.setattr("socket.socket.connect", forbidden)
+            monkeypatch.setattr(LocalModelSecretStore, "get", forbidden)
+        configs = RoleModelConfigService(work / "config.sqlite3", LocalModelSecretStore(work / "secrets"))
+        for role in _ROLES:
+            configs.update_role(
+                role,
+                provider="openai_compatible",
+                base_url="https://api.example.com/v1",
+                model="model-a",
+                temperature=0.3,
+                max_tokens=256,
+                timeout_seconds=5.0,
+                enabled=True,
+                api_key=_SECRET,
+            )
+        now = datetime.now(UTC)
+        scopes = {
+            "project": "project-v33",
+            "task": "task-v33",
+            "global_monthly": now.strftime("%Y-%m"),
+            "global_daily": now.date().isoformat(),
+        }
+        for tier, key in scopes.items():
+            budget.configure(tier, key, 100)
+
+        def transport_fixture(request, payload):
+            data = json.loads(payload)
+            user = json.loads(data["messages"][1][1])
+            raw = _raw(_role_body(variant, data["role"], tuple(user["refs"]), dict(user["context"])))
+            sent.append(raw)
+            return raw.encode("utf-8"), 8, 8
+
+        transport = FixtureRoleTransport(transport_fixture)
+        permits: dict[int, CallRequest] = {}
+
+        def policy(conn, request):
+            return CallPolicy(
+                permits[request.attempt].authorization_digest,
+                PriceQuote("v1", 0, 0, 0),
+                True,
+                "l1",
+                50,
+                1_000_000,
+            )
+
+        gate = CallGate(control, approvals, budget, policy=policy, transport=transport)
+        gate.initialize()
+
+        def permit(request, attempt, digest):
+            config = configs.get_role(request.role.value)
+            endpoint, version = config_binding(config)
+            authorization = CallRequest(
+                request.mission_id,
+                str(request.round_no),
+                request.task_id,
+                request.role.value,
+                attempt,
+                "fixture",
+                endpoint,
+                config.model,
+                "research-role",
+                digest,
+                tuple(sorted(scopes.items())),
+                version,
+                "v1",
+                fence,
+                "l1",
+                now + timedelta(minutes=10),
+                None,
+                60_000,
+                config.max_tokens,
+            )
+            permits[attempt] = authorization
+            return authorization
+
+        extra = dict(v2_role_configs=configs, v2_call_gate=gate, v2_permit=permit)
+
+    host = replace(
+        _scope(),
+        calendar=calendar,
+        root=root,
+        journal=journal,
+        control=control,
+        store=store,
+        memory_database=work / "memory.db",
+        v2_mock=mock,
+        **extra,
+    )
+    authorizer = ServerAuthorizer(
+        lambda credential: (
+            Principal("fixture", Role.HUMAN_ADMIN, "fixture") if credential == "local-fixture" else None
+        )
+    )
+    service = MissionService((host,), authorizer, "local-fixture", pipeline="AUTONOMOUS_V2")
+    spec = _spec(rounds=rounds, calls=calls, tokens=tokens, cost_minor=cost_minor, mode=mode, mission_id=mission_id)
+    return {
+        "work": work,
+        "engine": engine,
+        "host": host,
+        "authorizer": authorizer,
+        "service": service,
+        "spec": spec,
+        "seen": seen,
+        "sent": sent,
+    }
+
+
+def test_v33_t17_full_chain_readback_and_frozen_replay():
+    env = _env("full", variant="normal")
+    result = env["service"].run(env["spec"])
+    assert result["state"] == "COMPLETED"
+    assert result["admitted_count"] == 0
+    assert len(result["round_refs"]) == 1
+    archive = result["archives"][0]["archive"]
+    assert archive["scope"] == "LAB_OFFLINE"
+    assert archive["pipeline"] == "AUTONOMOUS_V2"
+    assert archive["terminal_status"] == "BACKTESTED"
+    assert archive["reason"] == ""
+    assert [call["role"] for call in archive["role_calls"]] == ["A01", "A00", "A02", "A04", "A09"]
+    assert all(call["status"] == "SETTLED" for call in archive["role_calls"])
+    assert [node["owner"] for node in archive["nodes"]] == [
+        "A03", "A01", "A00", "A02", "A03", "A04", "A05", "A07", "A09"
+    ]
+    assert [node["state"] for node in archive["nodes"]] == ["SUCCEEDED"] * 9
+    assert archive["evaluation"]["summary"]["fills"] > 0
+    assert archive["engine_ref"] == ENGINE_REF
+    assert archive["protocol"]["parameters_ref"] == archive["search_scope"]["digest"]
+    assert archive["gates"] == {"G6": "NOT_RUN", "G7": "NOT_RUN"}
+    assert archive["admitted_count"] == 0
+    assert archive["audit"] == {
+        "independent_audit": "NOT_RUN",
+        "blind_test": "NOT_RUN",
+        "replay": "NOT_RUN",
+        "research_grade": "INELIGIBLE",
+    }
+    assert [record["stage"] for record in archive["lineage"]] == [
+        "TOPIC_SELECTION", "HYPOTHESIS", "PROTOCOL", "STRATEGY_PARAMS", "RESULT"
+    ]
+    for node in archive["nodes"]:
+        request = load_task_request(env["host"].journal, node["task_id"])
+        assert request.kind == "v33_mission_node"
+        assert request.payload["owner"] == node["owner"]
+        assert request.payload["mission_id"] == "v33-t17"
+        assert request.payload["round_no"] == 1
+        outcome = load_task_result(env["host"].journal, node["task_id"])
+        assert outcome.ok is True
+        assert env["host"].journal.load(node["task_id"]).state.value == "succeeded"
+
+    seen_before = list(env["seen"])
+    replayed = replay_frozen_round(archive)
+    assert replayed["digest"] == archive["replay"]["digest"]
+    assert replayed["evaluation"]["summary"] == archive["evaluation"]["summary"]
+    assert replayed["evaluation"]["ledger_digest"] == archive["evaluation"]["ledger_digest"]
+    assert replayed["terminal_status"] == "BACKTESTED"
+    assert env["seen"] == seen_before
+
+
+def test_v33_t17_no_opportunity_is_legal_no_op():
+    env = _env("no_opportunity", volume=0)
+    result = env["service"].run(env["spec"])
+    assert result["state"] == "WAITING"
+    assert result["reason"] == "NO_OPPORTUNITY"
+    archive = result["archives"][0]["archive"]
+    assert archive["terminal_status"] == "NO_OP"
+    assert archive["reason"] == "NO_OPPORTUNITY"
+    assert archive["task_id"] is None
+    assert archive["role_calls"] == []
+    assert env["seen"] == []
+
+
+def test_v33_t17_a00_no_op_is_not_a_backtest():
+    env = _env("a00_no_op", variant="no_op")
+    result = env["service"].run(env["spec"])
+    assert result["state"] == "WAITING"
+    assert result["reason"] == "A00_NO_OP"
+    archive = result["archives"][0]["archive"]
+    assert archive["terminal_status"] == "NO_OP"
+    assert archive["task_id"] is None
+    assert [call["role"] for call in archive["role_calls"]] == ["A01", "A00"]
+    assert archive["evaluation"] is None
+    assert archive["candidate_id"] is None
+
+
+def test_v33_t17_invalid_strategy_round2_repairs_same_path():
+    env = _env("repair", variant="invalid_strategy_round1", rounds=2)
+    result = env["service"].run(env["spec"])
+    assert result["state"] == "COMPLETED"
+    assert len(result["archives"]) == 2
+    first = result["archives"][0]["archive"]
+    second = result["archives"][1]["archive"]
+    assert first["terminal_status"] == "FAILED"
+    assert first["reason"] == "STRATEGY_REJECTED"
+    assert second["terminal_status"] == "BACKTESTED"
+    assert second["previous_archive_digest"] == result["archives"][0]["digest"]
+    assert second["decision"]["action"] == "CHANGE_METHOD"
+    assert result["archives"][0]["digest"] in second["decision"]["memory_refs"]
+    assert second["hypothesis_key"] != first["hypothesis_key"]
+    assert second["hypothesis"]["holding"] != first["hypothesis"]["holding"]
+    a00 = next(call for call in second["role_calls"] if call["role"] == "A00")
+    assert a00["context"]["required_actions"] == ["REVISE", "CHANGE_METHOD"]
+    assert a00["context"]["parent_reason"] == "STRATEGY_REJECTED"
+    a02 = next(call for call in second["role_calls"] if call["role"] == "A02")
+    assert a02["context"]["require_material_change"] is True
+    assert a02["context"]["parent_hypothesis"] == first["hypothesis"]
+    a04 = next(call for call in second["role_calls"] if call["role"] == "A04")
+    assert a04["context"]["repair"] is True
+    assert [record["stage"] for record in first["lineage"]] == [
+        "TOPIC_SELECTION", "HYPOTHESIS", "PROTOCOL"
+    ]
+    assert [record["stage"] for record in second["lineage"]] == [
+        "TOPIC_SELECTION", "HYPOTHESIS", "PROTOCOL", "STRATEGY_PARAMS", "RESULT"
+    ]
+    assert replay_frozen_round(second)["digest"] == second["replay"]["digest"]
+
+
+def test_v33_t17_budget_stop_at_call_limit():
+    env = _env("budget", calls=1)
+    result = env["service"].run(env["spec"])
+    assert result["state"] == "FAILED"
+    assert result["reason"] == "BUDGET_EXHAUSTED"
+    archive = result["archives"][0]["archive"]
+    assert archive["terminal_status"] == "FAILED"
+    assert archive["reason"] == "BUDGET_EXHAUSTED"
+    assert [call["role"] for call in archive["role_calls"]] == ["A01", "A00"]
+    assert archive["role_calls"][0]["status"] == "SETTLED"
+    assert archive["role_calls"][1]["status"] == "REJECTED"
+    assert archive["role_calls"][1]["error_code"] == "BUDGET_EXHAUSTED"
+    assert result["usage"]["model_calls"] == 1
+    assert result["usage"]["cost_minor"] == 0
+
+
+def test_v33_t17_legal_zero_fills_are_not_an_error():
+    env = _env("zero_fill", variant="zero_fill")
+    result = env["service"].run(env["spec"])
+    assert result["state"] == "COMPLETED"
+    archive = result["archives"][0]["archive"]
+    assert archive["terminal_status"] == "BACKTESTED"
+    assert archive["reason"] == ""
+    assert archive["evaluation"]["summary"]["fills"] == 0
+    a05 = next(node for node in archive["nodes"] if node["owner"] == "A05")
+    assert a05["role_output"]["status"] == "COMPLETED"
+    assert a05["role_output"]["fill_count"] == 0
+    assert archive["risk"]["status"] == "PASS"
+
+
+def test_v33_t17_test_transport_uses_same_chain(monkeypatch):
+    mock_env = _env("mock_chain", variant="normal")
+    transport_env = _env("transport_chain", variant="normal", mode="TEST_TRANSPORT", monkeypatch=monkeypatch)
+    mock_result = mock_env["service"].run(mock_env["spec"])
+    transport_result = transport_env["service"].run(transport_env["spec"])
+    assert mock_result["state"] == transport_result["state"] == "COMPLETED"
+    mock_archive = mock_result["archives"][0]["archive"]
+    transport_archive = transport_result["archives"][0]["archive"]
+    assert transport_archive["model_source"] == "TEST_TRANSPORT"
+    assert mock_archive["model_source"] == "MOCK"
+    assert [call["role"] for call in transport_archive["role_calls"]] == [
+        call["role"] for call in mock_archive["role_calls"]
+    ]
+    assert all(call["model_source"] == "TEST_TRANSPORT" for call in transport_archive["role_calls"])
+    assert all(call["model_source"] == "MOCK" for call in mock_archive["role_calls"])
+    for key in ("decision", "hypothesis_key"):
+        assert transport_archive[key] == mock_archive[key]
+    assert [r["stage"] for r in transport_archive["lineage"]] == [
+        r["stage"] for r in mock_archive["lineage"]
+    ]
+    for left, right in zip(transport_archive["lineage"][:4], mock_archive["lineage"][:4]):
+        assert left == right
+    assert transport_archive["evaluation"]["summary"] == mock_archive["evaluation"]["summary"]
+    assert transport_archive["evaluation"]["ledger_digest"] == mock_archive["evaluation"]["ledger_digest"]
+    assert transport_archive["evaluation"]["rows"] == mock_archive["evaluation"]["rows"]
+    assert transport_archive["strategy"]["spec"] == mock_archive["strategy"]["spec"]
+    assert transport_archive["engine_ref"] == mock_archive["engine_ref"] == ENGINE_REF
+    assert len(transport_env["sent"]) == 5
+    sent_before = list(transport_env["sent"])
+    replayed = replay_frozen_round(transport_archive)
+    assert replayed["digest"] == transport_archive["replay"]["digest"]
+    assert transport_env["sent"] == sent_before
+
+
+def test_v33_t17_only_replaced_reason_changes_decision_or_stop():
+    continued = next_round_policy("STRATEGY_REJECTED")
+    assert continued == {
+        "continue": True,
+        "required_actions": ("REVISE", "CHANGE_METHOD"),
+        "require_material_change": True,
+    }
+    for reason in (
+        "DATA_UNAVAILABLE", "BUDGET_EXHAUSTED", "ROLE_REJECTED", "A09_REJECTED",
+        "RISK_REJECTED", "UNKNOWN_FAULT", "STRATEGY_RUNTIME_ERROR",
+    ):
+        assert next_round_policy(reason) == {
+            "continue": False, "required_actions": (), "require_material_change": False
+        }
+
+    repaired = _env("reason_repaired", variant="invalid_strategy_round1", rounds=2)
+    result = repaired["service"].run(repaired["spec"])
+    assert result["state"] == "COMPLETED"
+    assert len(result["archives"]) == 2
+    round2 = result["archives"][1]["archive"]
+    a00 = next(call for call in round2["role_calls"] if call["role"] == "A00")
+    assert a00["context"]["required_actions"] == ["REVISE", "CHANGE_METHOD"]
+    assert a00["context"]["parent_reason"] == "STRATEGY_REJECTED"
+    assert round2["decision"]["action"] == "CHANGE_METHOD"
+    assert result["archives"][0]["digest"] in round2["decision"]["memory_refs"]
+
+    rejected = _env("reason_stopped", variant="archive_reject", rounds=2)
+    stopped = rejected["service"].run(rejected["spec"])
+    assert stopped["state"] == "FAILED"
+    assert stopped["reason"] == "A09_REJECTED"
+    assert len(stopped["archives"]) == 1
+    assert stopped["archives"][0]["archive"]["terminal_status"] == "FAILED"
+    assert not any(call["round_no"] == 2 for call in stopped["archives"][0]["archive"]["role_calls"])
+
+
+def test_v33_t17_two_artifacts_produce_different_signals():
+    filled_env = _env("artifact_filled", variant="always")
+    empty_env = _env("artifact_empty", variant="zero_fill")
+    filled = filled_env["service"].run(filled_env["spec"])["archives"][0]["archive"]
+    empty = empty_env["service"].run(empty_env["spec"])["archives"][0]["archive"]
+    assert filled["strategy"]["spec"]["entry"] != empty["strategy"]["spec"]["entry"]
+    assert filled["strategy"]["spec_digest"] != empty["strategy"]["spec_digest"]
+    assert filled["evaluation"]["summary"]["fills"] > 0
+    assert empty["evaluation"]["summary"]["fills"] == 0
+    assert filled["evaluation"]["ledger_digest"] != empty["evaluation"]["ledger_digest"]
+    assert "CAND-V33-" in filled["candidate_id"] and "CAND-V33-" in empty["candidate_id"]
+
+
+def test_v33_t17_search_scope_digest_includes_allowed_features():
+    scope = search_scope()
+    assert AUTHORIZED_FEATURES
+    assert "volume_lots" in scope.allowed_features
+    payload = scope_parameters(scope)
+    assert sha256(payload).hexdigest() == scope.digest
+    assert "allowed_features" in json.loads(payload)
+
+
+def _canon(value) -> bytes:
+    return json.dumps(
+        value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
+    ).encode("utf-8")
+
+
+def test_v33_t17_round_two_parent_version_chain():
+    env = _env("parent_chain", variant="normal", rounds=2)
+    result = env["service"].run(env["spec"])
+    assert result["state"] == "COMPLETED"
+    assert len(result["archives"]) == 2
+    first = result["archives"][0]["archive"]
+    second = result["archives"][1]["archive"]
+    assert first["terminal_status"] == second["terminal_status"] == "BACKTESTED"
+    assert second["previous_archive_digest"] == result["archives"][0]["digest"]
+    assert first["strategy"]["strategy_id"] == second["strategy"]["strategy_id"]
+    assert first["strategy"]["version"] == 1
+    assert first["strategy"]["parent_version"] is None
+    assert second["strategy"]["version"] == 2
+    assert second["strategy"]["parent_version"] == 1
+    assert second["strategy"]["artifact_digest"] != first["strategy"]["artifact_digest"]
+    assert "Round 2" in second["strategy"]["message"]
+    assert first["hypothesis_key"] != second["hypothesis_key"]
+    from poc.research.hypothesis_contract import load_lineage
+
+    records = load_lineage(env["work"] / "memory.db", second["hypothesis_key"])
+    assert [record.stage for record in records] == [
+        "TOPIC_SELECTION", "HYPOTHESIS", "PROTOCOL", "STRATEGY_PARAMS", "RESULT"
+    ]
+    params_record = records[3]
+    assert params_record.payload["strategy_id"] == second["strategy"]["strategy_id"]
+    assert params_record.payload["protocol_id"] == second["protocol"]["protocol_id"]
+    assert params_record.payload["parent_version"] == 1
+    assert params_record.payload["parent_artifact_digest"] == first["strategy"]["artifact_digest"]
+    assert params_record.payload["spec"] == second["strategy"]["spec"]
+    assert second["candidate"]["candidate_id"] != first["candidate"]["candidate_id"]
+    # Round 2 consumes a fresh, unconsumed window.
+    first_sessions = set(first["window"]["train"]) | set(first["window"]["oos"])
+    second_sessions = set(second["window"]["train"]) | set(second["window"]["oos"])
+    assert first_sessions.isdisjoint(second_sessions)
+    replayed = replay_frozen_round(second)
+    assert replayed["digest"] == second["replay"]["digest"]
+
+
+def test_v33_t17_archive_evidence_is_recomputable():
+    env = _env("evidence", variant="normal")
+    result = env["service"].run(env["spec"])
+    assert result["state"] == "COMPLETED"
+    archive = result["archives"][0]["archive"]
+    scope_doc = archive["search_scope"]
+    assert scope_doc["digest"] == archive["protocol"]["parameters_ref"]
+    assert scope_doc["digest"] == sha256(
+        _canon({k: v for k, v in scope_doc.items() if k != "digest"})
+    ).hexdigest()
+    assert "volume_lots" in scope_doc["allowed_features"]
+    parameters = archive["parameters"]
+    assert parameters["target_weight_bps"] == 5000
+    assert parameters["hypothesis_parameters"] == archive["hypothesis"]["parameter_space"]
+    assert archive["candidate"]["parameters_digest"] == sha256(_canon(parameters)).hexdigest()
+    assert archive["candidate"]["costs_ref"] == archive["costs"]["ref"] == "V33-COSTS-ZERO"
+    assert archive["candidate"]["benchmark_ref"] == archive["benchmark_ref"] == "V33-BENCH-SYNTH"
+    assert archive["engine_ref"] == ENGINE_REF
+    evaluation = archive["evaluation"]
+    assert all(len(ref) == 64 for ref in evaluation["oos_refs"])
+    assert evaluation["oos_dates"] == archive["window"]["oos"]
+    assert len(evaluation["oos_refs"]) == len(evaluation["oos_dates"]) == len(evaluation["bars"])
+    for bar, date in zip(evaluation["bars"], evaluation["oos_dates"]):
+        assert bar["session_date"] == date
+    assert evaluation["bars_digest"] == sha256(_canon(evaluation["bars"])).hexdigest()
+    assert evaluation["evidence_digest"] == sha256(
+        _canon(evaluation["evidence_document"])
+    ).hexdigest()
+    doc = evaluation["evidence_document"]
+    assert doc["bars_digest"] == evaluation["bars_digest"]
+    assert doc["ledger_digest"] == evaluation["ledger_digest"]
+    assert doc["replay_config_digest"] == evaluation["replay_config_digest"]
+    assert archive["parameters_digest"] == archive["candidate"]["parameters_digest"]
+    assert doc["sealed_at"] == archive["candidate"]["sealed_at"]
+    assert doc["started_at"] == evaluation["started_at"]
+    assert doc["finished_at"] == evaluation["finished_at"]
+    assert doc["artifact_digest"] == archive["strategy"]["artifact_digest"]
+    assert doc["parameters_digest"] == archive["candidate"]["parameters_digest"]
+    times = [
+        archive["protocol"]["frozen_at"],
+        archive["strategy"]["created_at"],
+        archive["candidate"]["sealed_at"],
+        evaluation["started_at"],
+        evaluation["finished_at"],
+    ]
+    parsed = [datetime.fromisoformat(value) for value in times]
+    assert all(left <= right for left, right in zip(parsed, parsed[1:]))
+    # Frozen evidence is independently readable from the experiment register.
+    from poc.research.synthetic_experiment_register import SyntheticExperimentRegister
+
+    register = SyntheticExperimentRegister(env["work"] / "tasks.db")
+    stored = register.evidence(evaluation["evidence_digest"])
+    assert stored == _canon(evaluation["evidence_document"])
+    seen_before = list(env["seen"])
+    replayed = replay_frozen_round(archive)
+    assert replayed["digest"] == archive["replay"]["digest"]
+    assert env["seen"] == seen_before
+
+
+def test_v33_t17_replay_rejects_tampered_frozen_archive():
+    import copy
+
+    env = _env("tamper", variant="normal")
+    archive = env["service"].run(env["spec"])["archives"][0]["archive"]
+    seen_before = list(env["seen"])
+    tampered_cases = []
+    case = copy.deepcopy(archive)
+    case["evaluation"]["ledger_digest"] = "0" * 64
+    tampered_cases.append(case)
+    case = copy.deepcopy(archive)
+    case["strategy"]["spec_digest"] = "0" * 64
+    tampered_cases.append(case)
+    case = copy.deepcopy(archive)
+    case["evaluation"]["evidence_digest"] = "0" * 64
+    tampered_cases.append(case)
+    case = copy.deepcopy(archive)
+    case["evaluation"]["bars"][0]["session_date"] = "1999-01-01T00:00:00+00:00"
+    tampered_cases.append(case)
+    case = copy.deepcopy(archive)
+    case["previous_archive_digest"] = "0" * 64
+    tampered_cases.append(case)
+    case = copy.deepcopy(archive)
+    case["costs"]["ref"] = "OTHER-COSTS"
+    tampered_cases.append(case)
+    case = copy.deepcopy(archive)
+    case["strategy"]["artifact_digest"] = "0" * 64
+    tampered_cases.append(case)
+    for case in tampered_cases:
+        with pytest.raises(ValueError):
+            replay_frozen_round(case)
+    assert env["seen"] == seen_before
+
+
+def test_v33_t17_hypothesis_outside_scope_is_rejected_before_freeze():
+    env = _env("short_scope", variant="short_hypothesis")
+    result = env["service"].run(env["spec"])
+    assert result["state"] == "FAILED"
+    assert result["reason"] == "ROLE_REJECTED"
+    archive = result["archives"][0]["archive"]
+    assert archive["terminal_status"] == "FAILED"
+    assert archive["failure_codes"] == ["HYPOTHESIS_NOT_ALLOWED"]
+    assert archive["protocol"] is None
+    assert archive["strategy"] is None
+    assert archive["candidate"] is None
+    nodes = {node["key"]: node for node in archive["nodes"]}
+    assert nodes["hypothesis"]["state"] == "FAILED"
+    assert nodes["split"]["state"] == "CANCELLED"
+    assert nodes["split"]["terminal_reason"] == "UPSTREAM_NOT_EXECUTED"
+    assert [call["role"] for call in archive["role_calls"]] == ["A01", "A00", "A02"]
+
+
+def test_v33_t17_legacy_pipeline_still_rejects_test_transport():
+    authorizer = ServerAuthorizer(
+        lambda credential: (
+            Principal("fixture", Role.HUMAN_ADMIN, "fixture") if credential == "local-fixture" else None
+        )
+    )
+    legacy = MissionService((_scope(),), authorizer, "local-fixture")
+    blocked = legacy.plan(_spec(mode="TEST_TRANSPORT"))
+    assert blocked["state"] == "BLOCKED"
+    assert blocked["reason"] == "UNSUPPORTED_TRANSPORT_OR_DATA"
+    mock_plan = legacy.plan(_spec(mode="MOCK"))
+    assert mock_plan["state"] == "PLANNED"

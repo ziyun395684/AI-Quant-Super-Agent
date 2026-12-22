@@ -53,6 +53,31 @@ class SyntheticAgentDispatcher:
             raise DispatchRejected("durable task lease does not match routed agent")
         return AgentDispatch(assignment, changed)
 
+    def claim_mission_node(
+        self, task_id: str, *, revision: int, now: int,
+        connection: Connection | None = None,
+    ) -> AgentDispatch:
+        """Claim a V2 mission node only when its immutable request matches role policy."""
+        from poc.scheduler.task_requests import (
+            MISSION_NODE_KIND, TaskRequestRejected, load_task_request, validate_mission_node,
+        )
+
+        try:
+            request = load_task_request(self._journal, task_id)
+            if request.kind != MISSION_NODE_KIND:
+                raise DispatchRejected("task is not a V2 mission node request")
+            owner, work_type = validate_mission_node(task_id, request.payload)
+        except DispatchRejected:
+            raise
+        except (TaskRequestRejected, ValueError) as exc:
+            raise DispatchRejected("mission node request is not dispatchable") from exc
+        dispatch = self.claim(
+            task_id, work_type, revision=revision, now=now, connection=connection,
+        )
+        if dispatch.assignment.agent_id is not owner:
+            raise DispatchRejected("mission node owner differs from durable route")
+        return dispatch
+
     def recover_claim(self, task_id: str, *, revision: int, now: int) -> AgentDispatch:
         """Reclaim a retry using the immutable persisted route; never re-route by caller choice."""
         binding = self._journal.assignment(task_id)

@@ -22,6 +22,7 @@ from sqlalchemy.engine import Connection
 from poc.backtest.lab_stock_evaluation import build_fold_plan, freeze_evaluation_policy
 from poc.data.synthetic_ohlcv import FrozenOHLCVStore
 from poc.model_gateway.lab_roles import MockFixture
+from poc.research.autonomous_mission import AutonomousMission
 from poc.research.lab_mission import LabMission
 from poc.research.mission_spec import MissionSpec, parse_mission_spec
 from poc.scheduler.task_journal import SyntheticTaskJournal
@@ -51,6 +52,10 @@ class LabHostScope:
     memory_database: Path | None = None
     evaluation_config: Path | None = None
     snapshot_path: Path | None = None
+    v2_mock: object | None = None
+    v2_role_configs: object | None = None
+    v2_call_gate: object | None = None
+    v2_permit: object | None = None
 
     @property
     def refs(self) -> tuple[str, ...]:
@@ -126,9 +131,13 @@ class MissionService:
         scopes: tuple[LabHostScope, ...],
         authorizer: ServerAuthorizer | None = None,
         credential: str | None = None,
+        pipeline: str = "LAB_V1",
     ):
+        if pipeline not in ("LAB_V1", "AUTONOMOUS_V2"):
+            raise MissionServiceError("unsupported mission pipeline")
         self._scopes = scopes
         self._authorizer, self._credential = authorizer, credential
+        self._pipeline = pipeline
         if len({scope.refs for scope in scopes}) != len(scopes):
             raise MissionServiceError("ambiguous host registry")
 
@@ -181,13 +190,18 @@ class MissionService:
         # Includes train/OOS, two stress checks, three evaluations per fold,
         # and reserve the same amount for any independent recomputation.
         compute = 2 * (4 + 3 * folds) * limits.rounds
+        autonomous = self._pipeline == "AUTONOMOUS_V2"
+        allowed_sources = ("MOCK", "TEST_TRANSPORT") if autonomous else ("MOCK",)
+        compute_min = limits.rounds if autonomous else compute
+        calls_min = 1 if autonomous else 12
+        tokens_min = 1 if autonomous else 9000
         reason = ""
         if not re.fullmatch(r"[a-zA-Z0-9_-]{1,48}", spec.mission_id):
             reason = "UNSUPPORTED_LAB_IDENTIFIER"
         elif spec.mode != "AUTONOMOUS":
             reason = "MODE_NOT_IMPLEMENTED"
         elif (
-            spec.model_source != "MOCK"
+            spec.model_source not in allowed_sources
             or spec.market != "STOCK"
             or spec.data_kind != "SYNTHETIC"
             or spec.allow_real_transport
@@ -204,9 +218,9 @@ class MissionService:
         elif len(windows) != limits.rounds or (scope.evaluation_config and not folds):
             reason = "INSUFFICIENT_AUTHORIZED_WINDOWS"
         elif (
-            limits.max_compute_runs < compute
-            or limits.model_calls_per_round < 12
-            or limits.tokens_per_round < 9000
+            limits.max_compute_runs < compute_min
+            or limits.model_calls_per_round < calls_min
+            or limits.tokens_per_round < tokens_min
             or limits.repair_per_artifact < 1
             or limits.wall_seconds < 60 * limits.rounds
         ):
@@ -225,13 +239,15 @@ class MissionService:
             "strategy_trials_per_round": 1,
             "folds_per_round": folds,
             "stress_per_round": 2 if scope.evaluation_config else 0,
-            "compute_runs_upper": compute,
-            "model_calls_per_round_upper": 12,
-            "tokens_per_round_upper": 9000,
-            "cost_minor_upper": 0,
+            "compute_runs_upper": limits.max_compute_runs if autonomous else compute,
+            "model_calls_per_round_upper": 5 if autonomous else 12,
+            "tokens_per_round_upper": limits.tokens_per_round if autonomous else 9000,
+            "cost_minor_upper": limits.cost_minor if autonomous else 0,
             "wall_deadline": "dispatch boundary, trusted fixture only",
             "evaluation": "V2" if scope.evaluation_config else "LEGACY_DEV",
         }
+        if autonomous:
+            result["plan"]["pipeline"] = self._pipeline
         return result
 
     def plan(self, spec: MissionSpec) -> dict:
@@ -277,14 +293,14 @@ class MissionService:
                 "mission ID already binds another configuration or host scope"
             )
 
-    @staticmethod
-    def _provision(scope):
+    def _provision(self, scope, spec=None):
+        autonomous = self._pipeline == "AUTONOMOUS_V2"
         if (
             scope.journal is None
             or scope.control is None
             or scope.root is None
             or scope.store is None
-            or not callable(scope.mock)
+            or (not autonomous and not callable(scope.mock))
             or scope.journal.engine is not scope.control.engine
             or scope.journal.engine.dialect.name != "sqlite"
             or not Path(scope.journal.engine.url.database or "").is_file()
@@ -292,11 +308,29 @@ class MissionService:
             or not scope.root.is_dir()
         ):
             raise MissionServiceError("preprovisioned isolated LAB host required")
+        if not autonomous:
+            return
+        source = "MOCK" if spec is None else spec.model_source
+        if source == "MOCK":
+            if not callable(scope.v2_mock):
+                raise MissionServiceError("explicit V2 MOCK fixture required")
+            return
+        from poc.model_gateway.research_roles import FixtureRoleTransport
+
+        if (
+            scope.v2_role_configs is None
+            or scope.v2_call_gate is None
+            or type(getattr(scope.v2_call_gate, "transport", None)) is not FixtureRoleTransport
+            or not callable(scope.v2_permit)
+        ):
+            raise MissionServiceError("controlled V2 TEST_TRANSPORT host required")
 
     def _runner(self, spec, scope, row):
         windows = self._windows(spec, scope, row.offset)
         first = windows[0]
         second = windows[1] if len(windows) == 2 else ((), ())
+        if self._pipeline == "AUTONOMOUS_V2":
+            return self._runner_v2(spec, scope, row, windows)
         return LabMission(
             scope.journal,
             _ModeBoundControl(
@@ -321,10 +355,43 @@ class MissionService:
             evaluation_config=scope.evaluation_config,
         )
 
+    def _runner_v2(self, spec, scope, row, windows):
+        from poc.model_gateway.research_roles_v2 import (
+            ControlledResearchRolesV2,
+            MockResearchRolesV2,
+        )
+
+        mode_control = _ModeBoundControl(
+            scope.control,
+            row.mode_revision,
+            started=row.started,
+            wall_seconds=spec.limits.wall_seconds,
+        )
+        if spec.model_source == "MOCK":
+            roles = MockResearchRolesV2(
+                mode_control, fence=row.fence, mission_id=spec.mission_id,
+                limits=spec.limits, mock=scope.v2_mock,
+            )
+            call_role = roles.invoke
+        else:
+            roles = ControlledResearchRolesV2(
+                scope.v2_role_configs, scope.v2_call_gate, control=mode_control,
+                fence=row.fence, mission_id=spec.mission_id, limits=spec.limits,
+            )
+            call_role = lambda request: roles.invoke(request, permit=scope.v2_permit)  # noqa: E731
+        return AutonomousMission(
+            scope.journal, mode_control, scope.store, fence=row.fence,
+            mission_id=spec.mission_id, root=scope.root, symbols=scope.symbols,
+            windows=tuple(windows), limits=spec.limits, model_source=spec.model_source,
+            call_role=call_role, memory_database=scope.memory_database,
+            pool_ref=scope.pool_ref, execution_ref=scope.execution_ref,
+            evaluation_ref=scope.evaluation_ref,
+        )
+
     def start(self, spec: MissionSpec) -> dict:
         self._require(Action.CREATE_RESEARCH_PROJECT)
         scope = self._resolve(spec)
-        self._provision(scope)
+        self._provision(scope, spec)
         control = scope.control
         snapshot, mode = control.snapshot(), control.operation_mode()
         if mode.mode != "AUTONOMOUS" or mode.scope != "global":
@@ -441,7 +508,11 @@ class MissionService:
             result.update(state="BLOCKED", reason="MISSION_DEADLINE")
         else:
             with scope.journal.engine.connect() as conn:
-                initialized = inspect(conn).has_table("aqs_lab_selection")
+                initialized = inspect(conn).has_table(
+                    "aqs_v33_rounds"
+                    if self._pipeline == "AUTONOMOUS_V2"
+                    else "aqs_lab_selection"
+                )
             if initialized:
                 try:
                     state = self._runner(spec, scope, row).status()
@@ -464,6 +535,21 @@ class MissionService:
                     reserved_units=reserved,
                     input_tokens=inputs,
                     output_tokens=outputs,
+                )
+            if self._pipeline == "AUTONOMOUS_V2" and inspect(conn).has_table("aqs_v33_role_calls"):
+                count, reserved, inputs, outputs, cost = conn.execute(
+                    text("""SELECT COUNT(*), COALESCE(SUM(reserved_units),0),
+                    COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
+                    COALESCE(SUM(cost_minor),0)
+                    FROM aqs_v33_role_calls WHERE mission=:id"""),
+                    {"id": mission_id},
+                ).one()
+                result["usage"].update(
+                    model_calls=count,
+                    reserved_units=reserved,
+                    input_tokens=inputs,
+                    output_tokens=outputs,
+                    cost_minor=cost,
                 )
             if inspect(conn).has_table("aqs_lab_archives"):
                 stored = conn.execute(
@@ -558,8 +644,13 @@ class MissionService:
         self.start(spec)
         for _ in range(8 * spec.limits.rounds):
             result = self.archive(spec.mission_id)
-            if result["state"] in ("BLOCKED", "PAUSED") or self._archives_complete(
-                result, spec.limits.rounds
+            if (
+                result["state"] in ("BLOCKED", "PAUSED")
+                or (
+                    self._pipeline == "AUTONOMOUS_V2"
+                    and result["state"] in ("COMPLETED", "FAILED", "STOPPED", "WAITING")
+                )
+                or self._archives_complete(result, spec.limits.rounds)
             ):
                 return result
             self.tick(spec.mission_id)

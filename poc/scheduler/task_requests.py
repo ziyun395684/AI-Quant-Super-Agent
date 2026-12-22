@@ -34,6 +34,16 @@ _MAX_PATH = 512
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 
 LAB_TASK_PREFIX = "lab-"
+MISSION_NODE_KIND = "v33_mission_node"
+MISSION_NODE_SCHEMA = "MissionNode.v1"
+_MISSION_NODE_FIELDS = frozenset(
+    {
+        "schema", "mission_id", "round_no", "seq", "owner", "work_type",
+        "contract_version", "upstream_task_ids", "upstream_artifacts", "lease_fence",
+        "deadline_at", "resource_limit", "idempotency_key", "input_digest",
+        "attempt", "terminal_reason",
+    }
+)
 
 _REQUEST_TABLE = "aqs_task_requests"
 _RESULT_TABLE = "aqs_task_results"
@@ -349,3 +359,152 @@ def failure_result(reason: str) -> TaskExecutionResult:
     text_value = reason.strip().replace("\n", " ")[:_MAX_SUMMARY] or "local tool failed"
     digest = sha256(f"task-request-failed:{text_value}".encode()).hexdigest()
     return TaskExecutionResult(ok=False, digest=digest, summary=text_value)
+
+
+def mission_node_payload(
+    *,
+    task_id: str,
+    mission_id: str,
+    round_no: int,
+    seq: int,
+    owner: str,
+    work_type: str,
+    upstream_task_ids: tuple[str, ...] = (),
+    upstream_artifacts: tuple[Mapping[str, str], ...] = (),
+    lease_fence: int,
+    deadline_at: int,
+    resource_limit: Mapping[str, int],
+    input_digest: str,
+    attempt: int = 1,
+    contract_version: str = MISSION_NODE_SCHEMA,
+    terminal_reason: str | None = None,
+    idempotency_key: str | None = None,
+) -> dict[str, Any]:
+    """Build and validate one immutable V2 mission-node request payload."""
+    from poc.scheduler.agent_roster import AgentId, WorkType, route_task
+
+    if not isinstance(mission_id, str) or _SOURCE_ID.fullmatch(mission_id) is None:
+        raise TaskRequestRejected("invalid mission id")
+    if not all(isinstance(item, str) and _TASK_ID.fullmatch(item) for item in upstream_task_ids):
+        raise TaskRequestRejected("invalid upstream task ids")
+    artifacts = [dict(item) for item in upstream_artifacts]
+    for item in artifacts:
+        if (
+            set(item) != {"task_id", "digest"}
+            or not isinstance(item["task_id"], str)
+            or _TASK_ID.fullmatch(item["task_id"]) is None
+            or not isinstance(item["digest"], str)
+            or _DIGEST.fullmatch(item["digest"]) is None
+        ):
+            raise TaskRequestRejected("invalid upstream artifact reference")
+    key = (
+        sha256(f"{mission_id}:{round_no}:{seq}:{input_digest}".encode()).hexdigest()
+        if idempotency_key is None
+        else idempotency_key
+    )
+    payload = {
+        "schema": MISSION_NODE_SCHEMA,
+        "mission_id": mission_id,
+        "round_no": round_no,
+        "seq": seq,
+        "owner": str(owner),
+        "work_type": str(work_type),
+        "contract_version": contract_version,
+        "upstream_task_ids": list(upstream_task_ids),
+        "upstream_artifacts": artifacts,
+        "lease_fence": lease_fence,
+        "deadline_at": deadline_at,
+        "resource_limit": dict(resource_limit),
+        "idempotency_key": key,
+        "input_digest": input_digest,
+        "attempt": attempt,
+        "terminal_reason": terminal_reason,
+    }
+    validate_mission_node(task_id, payload)
+    return payload
+
+
+def validate_mission_node(task_id: str, payload: Mapping[str, Any]) -> tuple[Any, Any]:
+    """Validate a MissionNode.v1 payload against the durable route policy."""
+    from poc.scheduler.agent_roster import AgentId, WorkType, route_task
+
+    _validate_task_id(task_id)
+    if not isinstance(payload, Mapping) or set(payload) != _MISSION_NODE_FIELDS:
+        raise TaskRequestRejected("mission node payload must contain exactly the declared fields")
+    if payload["schema"] != MISSION_NODE_SCHEMA or payload["contract_version"] != MISSION_NODE_SCHEMA:
+        raise TaskRequestRejected("unsupported mission node contract")
+    if not isinstance(payload["mission_id"], str) or _SOURCE_ID.fullmatch(payload["mission_id"]) is None:
+        raise TaskRequestRejected("invalid mission id")
+    if type(payload["round_no"]) is not int or not 1 <= payload["round_no"] <= 2:
+        raise TaskRequestRejected("invalid mission round")
+    if type(payload["seq"]) is not int or not 1 <= payload["seq"] <= 16:
+        raise TaskRequestRejected("invalid mission node sequence")
+    try:
+        owner = AgentId(payload["owner"])
+        work_type = WorkType(payload["work_type"])
+        assignment = route_task(task_id, work_type)
+    except (TypeError, ValueError) as exc:
+        raise TaskRequestRejected("mission node role or work type is not routable") from exc
+    if assignment.agent_id is not owner:
+        raise TaskRequestRejected("mission node owner differs from route policy")
+    upstream = payload["upstream_task_ids"]
+    if not isinstance(upstream, list) or len(upstream) > 8 or not all(
+        isinstance(item, str) and _TASK_ID.fullmatch(item) for item in upstream
+    ):
+        raise TaskRequestRejected("invalid upstream task ids")
+    artifacts = payload["upstream_artifacts"]
+    if not isinstance(artifacts, list) or len(artifacts) > 8:
+        raise TaskRequestRejected("invalid upstream artifacts")
+    for item in artifacts:
+        if (
+            not isinstance(item, Mapping)
+            or set(item) != {"task_id", "digest"}
+            or not isinstance(item["task_id"], str)
+            or _TASK_ID.fullmatch(item["task_id"]) is None
+            or not isinstance(item["digest"], str)
+            or _DIGEST.fullmatch(item["digest"]) is None
+        ):
+            raise TaskRequestRejected("invalid upstream artifact reference")
+    if type(payload["lease_fence"]) is not int or payload["lease_fence"] < 0:
+        raise TaskRequestRejected("invalid lease fence")
+    if type(payload["deadline_at"]) is not int or payload["deadline_at"] < 0:
+        raise TaskRequestRejected("invalid deadline")
+    limits = payload["resource_limit"]
+    if (
+        not isinstance(limits, Mapping)
+        or set(limits) != {"model_calls", "tokens", "cost_minor", "compute_runs"}
+        or any(type(value) is not int or value < 0 for value in limits.values())
+    ):
+        raise TaskRequestRejected("invalid resource limit")
+    if not isinstance(payload["idempotency_key"], str) or _DIGEST.fullmatch(payload["idempotency_key"]) is None:
+        raise TaskRequestRejected("invalid idempotency key")
+    if not isinstance(payload["input_digest"], str) or _DIGEST.fullmatch(payload["input_digest"]) is None:
+        raise TaskRequestRejected("invalid input digest")
+    if type(payload["attempt"]) is not int or payload["attempt"] < 1:
+        raise TaskRequestRejected("invalid attempt")
+    reason = payload["terminal_reason"]
+    if reason is not None and (
+        not isinstance(reason, str) or not reason.strip() or len(reason) > 200 or _CONTROL.search(reason)
+    ):
+        raise TaskRequestRejected("invalid terminal reason")
+    return owner, work_type
+
+
+def save_mission_node(
+    journal: SyntheticTaskJournal,
+    task_id: str,
+    *,
+    payload: Mapping[str, Any],
+    now: datetime | int | None = None,
+    connection: Connection | None = None,
+) -> TaskRequest:
+    """Persist one validated MissionNode.v1 request using the typed request journal."""
+    validate_mission_node(task_id, payload)
+    return save_task_request(
+        journal,
+        task_id,
+        kind=MISSION_NODE_KIND,
+        payload=payload,
+        now=now,
+        connection=connection,
+    )
