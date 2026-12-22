@@ -10,6 +10,7 @@ research safeguard, not a sandbox or a formal review.
 from __future__ import annotations
 
 import ast
+import json
 import re
 import sqlite3
 from contextlib import closing, nullcontext
@@ -55,6 +56,10 @@ _VERSION_COLUMNS = "strategy_id, version, code, code_digest, parent_version, mes
 _COMPONENT_COLUMNS = "component_id, name, version, code, code_digest, description, created_at"
 _ITERATION_COLUMNS = (
     "iteration_id, strategy_id, from_version, to_version, hypothesis_id, note, created_at"
+)
+_ARTIFACT_V2_COLUMNS = (
+    "strategy_id, version, spec_json, spec_digest, compiler_version, tests_digest, "
+    "model_call_ref, message, parent_version, created_at"
 )
 STRATEGY_TEMPLATE = """PARAMETERS = {"threshold_ticks": 20, "fee_per_change": 100}
 
@@ -112,6 +117,51 @@ class StrategyIteration:
     hypothesis_id: str | None
     note: str
     created_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class StrategyArtifactV2:
+    """Immutable compiled StrategySpec.v2 artifact with repair/parent lineage."""
+
+    strategy_id: str
+    version: int
+    spec_json: str
+    spec_digest: str
+    compiler_version: str
+    tests_digest: str
+    model_call_ref: str
+    message: str
+    parent_version: int | None
+    created_at: datetime
+
+    @property
+    def spec(self) -> dict:
+        return json.loads(self.spec_json)
+
+    @property
+    def artifact_digest(self) -> str:
+        return _artifact_digest(
+            self.strategy_id,
+            self.version,
+            self.spec_digest,
+            self.compiler_version,
+            self.tests_digest,
+        )
+
+
+def _artifact_digest(
+    strategy_id: str,
+    version: int,
+    spec_digest: str,
+    compiler_version: str,
+    tests_digest: str,
+) -> str:
+    payload = json.dumps(
+        [strategy_id, version, spec_digest, compiler_version, tests_digest],
+        separators=(",", ":"),
+        ensure_ascii=True,
+    )
+    return sha256(payload.encode("ascii")).hexdigest()
 
 
 def _clean_text(value: object, label: str, *, max_length: int, allow_empty: bool = False) -> str:
@@ -243,6 +293,21 @@ def _iteration_record(row: tuple[object, ...]) -> StrategyIteration:
     )
 
 
+def _artifact_v2_record(row: tuple[object, ...]) -> StrategyArtifactV2:
+    return StrategyArtifactV2(
+        strategy_id=str(row[0]),
+        version=int(row[1]),
+        spec_json=str(row[2]),
+        spec_digest=str(row[3]),
+        compiler_version=str(row[4]),
+        tests_digest=str(row[5]),
+        model_call_ref=str(row[6]),
+        message=str(row[7]),
+        parent_version=None if row[8] is None else int(row[8]),
+        created_at=datetime.fromisoformat(str(row[9])),
+    )
+
+
 class LocalStrategyRegistry:
     """Local SQLite ledger for strategy versions, components and iterations."""
 
@@ -292,6 +357,23 @@ class LocalStrategyRegistry:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS local_strategy_artifacts_v2 (
+                    strategy_id TEXT NOT NULL,
+                    version INTEGER NOT NULL,
+                    spec_json TEXT NOT NULL,
+                    spec_digest TEXT NOT NULL,
+                    compiler_version TEXT NOT NULL,
+                    tests_digest TEXT NOT NULL,
+                    model_call_ref TEXT NOT NULL,
+                    message TEXT NOT NULL,
+                    parent_version INTEGER,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (strategy_id, version)
+                )
+                """
+            )
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self._path)
@@ -335,6 +417,37 @@ class LocalStrategyRegistry:
                 (strategy,),
             ).fetchall()
         return tuple(_version_record(row) for row in rows)
+
+    def get_artifact_v2(self, strategy_id: str, version: int) -> StrategyArtifactV2:
+        strategy = _code_label(strategy_id, "strategy id")
+        if type(version) is not int or version <= 0:
+            raise StrategyRegistryRejected("version must be a positive integer")
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                f"SELECT {_ARTIFACT_V2_COLUMNS} FROM local_strategy_artifacts_v2 "
+                "WHERE strategy_id = ? AND version = ?",
+                (strategy, version),
+            ).fetchone()
+        if row is None:
+            raise KeyError((strategy, version))
+        record = _artifact_v2_record(row)
+        canonical = json.dumps(record.spec, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        if sha256(canonical.encode("utf-8")).hexdigest() != record.spec_digest:
+            raise StrategyRegistryRejected("stored V2 strategy spec digest does not match")
+        return record
+
+    def list_artifacts_v2(self, strategy_id: str) -> tuple[StrategyArtifactV2, ...]:
+        strategy = _code_label(strategy_id, "strategy id")
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                f"SELECT {_ARTIFACT_V2_COLUMNS} FROM local_strategy_artifacts_v2 "
+                "WHERE strategy_id = ? ORDER BY version",
+                (strategy,),
+            ).fetchall()
+        return tuple(_artifact_v2_record(row) for row in rows)
+
+    def _list_artifacts_v2(self, strategy_id: str) -> tuple[StrategyArtifactV2, ...]:
+        return self.list_artifacts_v2(strategy_id)
 
     def get_component(self, component_id: str) -> StrategyComponent:
         if not isinstance(component_id, str) or not component_id:
@@ -386,6 +499,27 @@ class LocalStrategyRegistry:
                     record.code_digest,
                     record.parent_version,
                     record.message,
+                    record.created_at.isoformat(timespec="microseconds"),
+                ),
+            )
+
+    def _insert_artifact_v2(self, record: StrategyArtifactV2) -> None:
+        with closing(self._connect()) as conn, conn:
+            conn.execute(
+                "INSERT INTO local_strategy_artifacts_v2 "
+                "(strategy_id, version, spec_json, spec_digest, compiler_version, tests_digest, "
+                "model_call_ref, message, parent_version, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    record.strategy_id,
+                    record.version,
+                    record.spec_json,
+                    record.spec_digest,
+                    record.compiler_version,
+                    record.tests_digest,
+                    record.model_call_ref,
+                    record.message,
+                    record.parent_version,
                     record.created_at.isoformat(timespec="microseconds"),
                 ),
             )
@@ -478,6 +612,75 @@ def register_strategy_version(
         created_at=moment,
     )
     registry._insert_version(record, connection)
+    return record, True
+
+
+def register_artifact_v2(
+    registry: LocalStrategyRegistry,
+    strategy_id: str,
+    spec: object,
+    *,
+    compiler_version: str,
+    tests_digest: str,
+    model_call_ref: str,
+    parent_version: int | None = None,
+    message: str = "",
+    created_at: datetime | None = None,
+) -> tuple[StrategyArtifactV2, bool]:
+    """Register the next immutable compiled StrategySpec.v2 artifact (linear lineage)."""
+    from poc.research.strategy_spec_v2 import (
+        InvalidStrategySpec,
+        canonical_json,
+        validate_strategy_spec,
+    )
+
+    strategy = _code_label(strategy_id, "strategy id")
+    compiler = _clean_text(compiler_version, "compiler version", max_length=128)
+    if not isinstance(tests_digest, str) or re.fullmatch(r"[a-f0-9]{64}", tests_digest) is None:
+        raise StrategyRegistryRejected("tests digest must be lowercase SHA-256 hex")
+    call_ref = _clean_text(model_call_ref, "model call ref", max_length=256)
+    cleaned_message = _clean_text(message, "message", max_length=500, allow_empty=True)
+    try:
+        validated = validate_strategy_spec(spec)
+        canonical = canonical_json(validated)
+    except InvalidStrategySpec as exc:
+        raise StrategyRegistryRejected(f"invalid V2 strategy spec: {exc.code}") from exc
+    digest = sha256(canonical.encode("utf-8")).hexdigest()
+    moment = _timestamp(created_at)
+    artifacts = registry.list_artifacts_v2(strategy)
+    latest = artifacts[-1] if artifacts else None
+    fingerprint = (digest, compiler, tests_digest, call_ref)
+    if latest is not None and (
+        latest.spec_digest,
+        latest.compiler_version,
+        latest.tests_digest,
+        latest.model_call_ref,
+    ) == fingerprint:
+        if latest.message == cleaned_message:
+            return latest, False
+        raise StrategyRegistryRejected(
+            f"identical V2 strategy artifact already registered at version {latest.version}"
+        )
+    expected_parent = latest.version if latest is not None else None
+    if parent_version is not None:
+        if type(parent_version) is not int:
+            raise StrategyRegistryRejected("parent version must be an integer")
+        if parent_version != expected_parent:
+            raise StrategyRegistryRejected(f"parent version must be {expected_parent}")
+    version = 1 if latest is None else latest.version + 1
+    record = StrategyArtifactV2(
+        strategy_id=strategy,
+        version=version,
+        spec_json=canonical,
+        spec_digest=digest,
+        compiler_version=compiler,
+        tests_digest=tests_digest,
+        model_call_ref=call_ref,
+        message=cleaned_message,
+        parent_version=expected_parent,
+        created_at=moment,
+    )
+    registry._insert_artifact_v2(record)
     return record, True
 
 

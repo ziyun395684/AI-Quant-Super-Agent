@@ -1,0 +1,851 @@
+"""T15 host-side strategy runtime: sealed artifacts, candidate OOS and position limits.
+
+Compilation and OOS evaluation are refused unless the hypothesis and search scope were
+frozen in the experiment register first. A candidate must be sealed with every binding
+digest before an outer OOS attempt may start. Position sizing and fills are computed on
+the host from integer tick prices; model text is never used as an order or fill.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from fractions import Fraction
+from hashlib import sha256
+
+from poc.research import strategy_spec_v2 as ss
+from poc.research.hypothesis_contract import Hypothesis, hypothesis_key
+from poc.research.local_strategy_registry import (
+    LocalStrategyRegistry,
+    StrategyArtifactV2,
+    StrategyRegistryRejected,
+    register_artifact_v2,
+)
+from poc.research.synthetic_experiment_register import (
+    AttemptOutcome,
+    CandidateManifest,
+    OutcomeKind,
+    RegistrationConflict,
+    SyntheticExperimentRegister,
+)
+
+ENGINE_REF = "aqs-strategy-runtime-v1/next-close-v2"
+APPROVED_ENGINES = frozenset({ENGINE_REF, "lab-stock-next-close-v1"})
+APPROVED_EXECUTION_REFS = frozenset({"next-close-v2"})
+APPROVED_RISK_REFS = frozenset({"host-policy-fixture-v2"})
+_WINDOW_OPERATORS = frozenset({"lag", "mean", "max", "min", "std", "return_n"})
+_PRICE_FIELDS = ("open", "high", "low", "close", "settle")
+_NUMERIC_FIELDS = ("open", "high", "low", "close", "volume_lots", "settle")
+
+
+class StrategyRuntimeRejected(ValueError):
+    """A runtime binding, limit or market-data rule was violated; ``code`` is stable."""
+
+    def __init__(self, code: str, message: str = "") -> None:
+        self.code = code
+        self.message = message
+        super().__init__(f"{code}: {message}" if message else code)
+
+
+def _reject(code: str, message: str = "") -> StrategyRuntimeRejected:
+    return StrategyRuntimeRejected(code, message)
+
+
+def _is_int(value: object) -> bool:
+    return type(value) is int
+
+
+def _canonical(value: object) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+
+
+def _text_digest(text: str) -> str:
+    return sha256(text.encode("utf-8")).hexdigest()
+
+
+def _object_digest(value: object) -> str:
+    return _text_digest(_canonical(value))
+
+
+def _timestamp(value: object, code: str) -> datetime:
+    if not isinstance(value, datetime) or value.utcoffset() is None:
+        raise _reject(code, "timezone-aware datetime required")
+    return value.astimezone(UTC)
+
+
+def _ref(value: object, label: str, code: str) -> str:
+    if not isinstance(value, str) or not value.strip() or len(value) > 256:
+        raise _reject(code, f"{label} required")
+    return value
+
+
+@dataclass(frozen=True, slots=True)
+class SearchScope:
+    allowed_operators: tuple[str, ...]
+    max_depth: int
+    max_nodes: int
+    max_window: int
+    max_warmup: int
+    max_holding_sessions: int
+    markets: tuple[str, ...]
+    periods: tuple[str, ...]
+    sizing_min_bps: int
+    sizing_max_bps: int
+
+    def __post_init__(self) -> None:
+        for name in ("allowed_operators", "markets", "periods"):
+            value = getattr(self, name)
+            if not isinstance(value, (tuple, list, set, frozenset)):
+                raise _reject("INVALID_SCOPE", f"{name} must be a sequence")
+            items = tuple(sorted(value))
+            if not items or any(not isinstance(item, str) or not item for item in items):
+                raise _reject("INVALID_SCOPE", f"{name} must contain nonempty strings")
+            object.__setattr__(self, name, items)
+        for name in ("max_window", "max_warmup"):
+            if not _is_int(getattr(self, name)) or getattr(self, name) < 0:
+                raise _reject("INVALID_SCOPE", f"{name} must be a nonnegative integer")
+        for name in (
+            "max_depth",
+            "max_nodes",
+            "max_holding_sessions",
+            "sizing_min_bps",
+            "sizing_max_bps",
+        ):
+            if not _is_int(getattr(self, name)) or getattr(self, name) <= 0:
+                raise _reject("INVALID_SCOPE", f"{name} must be a positive integer")
+        if self.sizing_min_bps > self.sizing_max_bps:
+            raise _reject("INVALID_SCOPE", "sizing range is inverted")
+
+    @property
+    def digest(self) -> str:
+        return _object_digest(
+            {
+                "allowed_operators": list(self.allowed_operators),
+                "max_depth": self.max_depth,
+                "max_nodes": self.max_nodes,
+                "max_window": self.max_window,
+                "max_warmup": self.max_warmup,
+                "max_holding_sessions": self.max_holding_sessions,
+                "markets": list(self.markets),
+                "periods": list(self.periods),
+                "sizing_min_bps": self.sizing_min_bps,
+                "sizing_max_bps": self.sizing_max_bps,
+            }
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class CostModel:
+    buy_fee_ticks_per_unit: int = 0
+    sell_fee_ticks_per_unit: int = 0
+
+    def __post_init__(self) -> None:
+        for name in ("buy_fee_ticks_per_unit", "sell_fee_ticks_per_unit"):
+            if not _is_int(getattr(self, name)) or getattr(self, name) < 0:
+                raise _reject("INVALID_COSTS", f"{name} must be a nonnegative integer")
+
+    @property
+    def digest(self) -> str:
+        return _object_digest(
+            {
+                "buy_fee_ticks_per_unit": self.buy_fee_ticks_per_unit,
+                "sell_fee_ticks_per_unit": self.sell_fee_ticks_per_unit,
+            }
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class PositionLimits:
+    cash: int
+    sellable_units: int
+    lot_size: int
+    max_portfolio_units: int
+    max_single_units: int
+    price_ticks: int
+    buy_fee_ticks_per_unit: int = 0
+    sell_fee_ticks_per_unit: int = 0
+
+    def __post_init__(self) -> None:
+        for name in ("cash", "sellable_units", "buy_fee_ticks_per_unit", "sell_fee_ticks_per_unit"):
+            value = getattr(self, name)
+            if not _is_int(value) or value < 0:
+                raise _reject("INVALID_LIMIT", f"{name} must be a nonnegative integer")
+        for name in ("lot_size", "max_portfolio_units", "max_single_units", "price_ticks"):
+            value = getattr(self, name)
+            if not _is_int(value) or value <= 0:
+                raise _reject("INVALID_LIMIT", f"{name} must be a positive integer")
+
+
+@dataclass(frozen=True, slots=True)
+class PositionStep:
+    target_units: int
+    bounded_target_units: int
+    order_intent: str
+    order_units: int
+    fill_units: int
+    difference_reason: tuple[str, ...]
+    units_before: int
+    units_after: int
+    cash_before: int
+    cash_after: int
+    fees: int
+
+
+def apply_position_limits(
+    limits: PositionLimits,
+    *,
+    target_units: int,
+    current_units: int,
+    risk_exit: bool,
+    exit_signal: bool,
+) -> PositionStep:
+    """Apply host limits; stricter cap wins. Shorts and invalid limits are rejected."""
+    if not isinstance(limits, PositionLimits):
+        raise _reject("INVALID_LIMIT", "PositionLimits required")
+    if type(risk_exit) is not bool or type(exit_signal) is not bool:
+        raise _reject("INVALID_CONTROL", "risk_exit and exit_signal must be booleans")
+    if not _is_int(target_units):
+        raise _reject("INVALID_TARGET", "target_units must be an integer")
+    if target_units < 0:
+        raise _reject("SHORT_NOT_ALLOWED", "target exposure below zero")
+    if not _is_int(current_units) or current_units < 0:
+        raise _reject("INVALID_POSITION", "current_units must be a nonnegative integer")
+
+    reasons: list[str] = []
+    if risk_exit:
+        desired = 0
+        reasons.append("RISK_EXIT")
+    elif exit_signal:
+        desired = 0
+        reasons.append("EXIT_SIGNAL")
+    else:
+        desired = target_units
+
+    cash = limits.cash
+    units = current_units
+    fees = 0
+    intent = "NONE"
+    fill = 0
+
+    if desired > current_units:
+        bound = min(desired, limits.max_single_units, limits.max_portfolio_units)
+        if limits.max_single_units < desired:
+            reasons.append("SINGLE_NAME_CAP")
+        if limits.max_portfolio_units < desired:
+            reasons.append("PORTFOLIO_CAP")
+        if bound > current_units:
+            delta = bound - current_units
+            unit_cost = limits.price_ticks + limits.buy_fee_ticks_per_unit
+            affordable = cash // unit_cost if unit_cost > 0 else 0
+            if affordable < delta:
+                delta = affordable
+                reasons.append("CASH_LIMIT")
+            fill = (delta // limits.lot_size) * limits.lot_size
+            if fill < delta:
+                reasons.append("LOT_SIZE")
+            if fill > 0:
+                intent = "BUY"
+                units = current_units + fill
+                fees = fill * limits.buy_fee_ticks_per_unit
+                cash = cash - fill * unit_cost
+    elif desired < current_units:
+        delta = current_units - desired
+        sellable = min(limits.sellable_units, current_units)
+        if delta > sellable:
+            delta = sellable
+            reasons.append("SELLABLE_LIMIT")
+        if delta > 0:
+            fill = delta
+            intent = "SELL"
+            units = current_units - fill
+            fees = fill * limits.sell_fee_ticks_per_unit
+            cash = cash + fill * (limits.price_ticks - limits.sell_fee_ticks_per_unit)
+
+    bounded = current_units + fill if intent == "BUY" else current_units - fill if intent == "SELL" else current_units
+    return PositionStep(
+        target_units=target_units,
+        bounded_target_units=bounded,
+        order_intent=intent,
+        order_units=abs(fill),
+        fill_units=fill if intent == "BUY" else -fill if intent == "SELL" else 0,
+        difference_reason=tuple(dict.fromkeys(reasons)),
+        units_before=current_units,
+        units_after=units,
+        cash_before=limits.cash,
+        cash_after=cash,
+        fees=fees,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class ReplayConfig:
+    initial_cash: int = 100_000
+    initial_units: int = 0
+    lot_size: int = 100
+    max_portfolio_units: int = 1_000_000
+    max_single_units: int = 1_000_000
+    sellable_overrides: tuple[tuple[int, int], ...] = ()
+    price_field: str = "close"
+    max_holding_sessions: int | None = None
+
+    def __post_init__(self) -> None:
+        for name in ("initial_cash", "initial_units"):
+            value = getattr(self, name)
+            if not _is_int(value) or value < 0:
+                raise _reject("INVALID_CONFIG", f"{name} must be a nonnegative integer")
+        for name in ("lot_size", "max_portfolio_units", "max_single_units"):
+            value = getattr(self, name)
+            if not _is_int(value) or value <= 0:
+                raise _reject("INVALID_LIMIT", f"{name} must be a positive integer")
+        if self.max_holding_sessions is not None and (
+            not _is_int(self.max_holding_sessions) or self.max_holding_sessions <= 0
+        ):
+            raise _reject("INVALID_CONFIG", "max_holding_sessions must be a positive integer")
+        if not isinstance(self.price_field, str) or not self.price_field.strip():
+            raise _reject("INVALID_CONFIG", "price_field required")
+        pairs = tuple(self.sellable_overrides)
+        normalized: list[tuple[int, int]] = []
+        for pair in pairs:
+            if (
+                not isinstance(pair, (tuple, list))
+                or len(pair) != 2
+                or not _is_int(pair[0])
+                or pair[0] < 0
+                or not _is_int(pair[1])
+                or pair[1] < 0
+            ):
+                raise _reject("INVALID_CONFIG", "sellable_overrides must be (session, units) pairs")
+            normalized.append((pair[0], pair[1]))
+        object.__setattr__(self, "sellable_overrides", tuple(normalized))
+
+
+@dataclass(frozen=True, slots=True)
+class ReplayResult:
+    rows: tuple[dict, ...]
+    summary: dict
+    ledger_digest: str
+
+
+def _self_test_digest(compiled: ss.CompiledStrategy) -> str:
+    return _object_digest(list(ss.self_test_vectors(compiled)))
+
+
+def _verify_stored_artifact(
+    registry: LocalStrategyRegistry, artifact: StrategyArtifactV2
+) -> ss.CompiledStrategy:
+    if not isinstance(artifact, StrategyArtifactV2):
+        raise _reject("ARTIFACT_CHANGED", "V2 artifact required")
+    try:
+        stored = registry.get_artifact_v2(artifact.strategy_id, artifact.version)
+    except (KeyError, StrategyRegistryRejected) as exc:
+        raise _reject("ARTIFACT_CHANGED", "artifact is not registered") from exc
+    if stored != artifact:
+        raise _reject("ARTIFACT_CHANGED", "supplied artifact differs from the registered one")
+    try:
+        compiled = ss.compile_strategy_spec(json.loads(artifact.spec_json))
+    except (ss.InvalidStrategySpec, ValueError, TypeError) as exc:
+        raise _reject("ARTIFACT_CHANGED", f"artifact spec does not compile: {exc}") from exc
+    if compiled.compiler != artifact.compiler_version:
+        raise _reject("COMPILER_CHANGED", "compiler version differs from the artifact")
+    if compiled.digest != artifact.spec_digest:
+        raise _reject("ARTIFACT_CHANGED", "spec digest changed")
+    if _self_test_digest(compiled) != artifact.tests_digest:
+        raise _reject("SELF_TEST_MISMATCH", "self-test summary differs from the artifact")
+    return compiled
+
+
+def _walk_nodes(node: object, depth: int = 1) -> tuple[list[tuple[int, list]], int]:
+    if isinstance(node, (list, tuple)) and node and isinstance(node[0], str):
+        nodes = [(depth, list(node))]
+        max_depth = depth
+        for child in node[1:]:
+            if isinstance(child, (list, tuple)) and child and isinstance(child[0], str):
+                nested, nested_depth = _walk_nodes(child, depth + 1)
+                nodes.extend(nested)
+                max_depth = max(max_depth, nested_depth)
+        return nodes, max_depth
+    return [], 0
+
+
+def _compile_checked_spec(
+    hypothesis: Hypothesis,
+    scope: SearchScope,
+    spec: object,
+) -> ss.CompiledStrategy:
+    if not isinstance(scope, SearchScope):
+        raise _reject("INVALID_SCOPE", "SearchScope required")
+    if not isinstance(hypothesis, Hypothesis):
+        raise _reject("HYPOTHESIS_NOT_FROZEN", "Hypothesis required")
+    if hypothesis.direction == "SHORT":
+        raise _reject("SHORT_NOT_ALLOWED", "hypothesis proposes a short")
+    if hypothesis.holding > scope.max_holding_sessions:
+        raise _reject("HOLDING_EXCEEDS_SCOPE", "hypothesis holding exceeds scope")
+    try:
+        compiled = ss.compile_strategy_spec(spec)
+    except ss.InvalidStrategySpec as exc:
+        raise _reject("INVALID_SPEC", f"{exc.code}: {exc.message}") from exc
+    validated = compiled.spec
+    if validated["execution_ref"] not in APPROVED_EXECUTION_REFS:
+        raise _reject("EXECUTION_REF_NOT_APPROVED", validated["execution_ref"])
+    if validated["risk_ref"] not in APPROVED_RISK_REFS:
+        raise _reject("RISK_REF_NOT_APPROVED", validated["risk_ref"])
+    if validated["market"] not in scope.markets:
+        raise _reject("MARKET_NOT_IN_SCOPE", validated["market"])
+    if validated["period"] not in scope.periods:
+        raise _reject("PERIOD_NOT_IN_SCOPE", validated["period"])
+    sizing = validated["sizing"]["value"]
+    if not scope.sizing_min_bps <= sizing <= scope.sizing_max_bps:
+        raise _reject("SIZING_OUT_OF_SCOPE", str(sizing))
+    declared_holding = validated.get("max_holding_sessions")
+    if declared_holding is not None and declared_holding > scope.max_holding_sessions:
+        raise _reject("HOLDING_EXCEEDS_SCOPE", str(declared_holding))
+    if compiled.warmup > scope.max_warmup:
+        raise _reject("WARMUP_EXCEEDS_SCOPE", str(compiled.warmup))
+
+    permitted = set(hypothesis.permitted_features)
+    allowed = set(scope.allowed_operators)
+    node_count = 0
+    max_depth = 0
+    for key in ("entry", "exit"):
+        nodes, depth = _walk_nodes(validated[key])
+        max_depth = max(max_depth, depth)
+        for _level, node in nodes:
+            node_count += 1
+            head = node[0]
+            if head not in allowed:
+                raise _reject("OPERATOR_NOT_IN_SCOPE", head)
+            if head == "field" and node[1] not in permitted:
+                raise _reject("FEATURE_NOT_PERMITTED", node[1])
+            if head in _WINDOW_OPERATORS and len(node) >= 3 and _is_int(node[2]):
+                if node[2] > scope.max_window:
+                    raise _reject("WINDOW_EXCEEDS_SCOPE", str(node[2]))
+    if max_depth > scope.max_depth:
+        raise _reject("DEPTH_EXCEEDS_SCOPE", str(max_depth))
+    if node_count > scope.max_nodes:
+        raise _reject("NODES_EXCEED_SCOPE", str(node_count))
+    return compiled
+
+
+def compile_strategy_artifact(
+    *,
+    register: SyntheticExperimentRegister,
+    registry: LocalStrategyRegistry,
+    protocol_id: str,
+    hypothesis: Hypothesis,
+    scope: SearchScope,
+    spec: object,
+    strategy_id: str,
+    model_call_ref: str,
+    parent_version: int | None = None,
+    message: str = "",
+    created_at: datetime | None = None,
+) -> StrategyArtifactV2:
+    """Compile only after the protocol (hypothesis + search scope) is frozen."""
+    try:
+        protocol = register.protocol(protocol_id)
+    except (KeyError, ValueError) as exc:
+        raise _reject("PROTOCOL_NOT_FROZEN", protocol_id) from exc
+    if not isinstance(hypothesis, Hypothesis):
+        raise _reject("HYPOTHESIS_NOT_FROZEN", "Hypothesis required")
+    if not isinstance(scope, SearchScope):
+        raise _reject("SEARCH_SCOPE_NOT_FROZEN", "SearchScope required")
+    moment = datetime.now(UTC) if created_at is None else _timestamp(created_at, "ARTIFACT_PRECEDES_PROTOCOL")
+    if moment < protocol.frozen_at:
+        raise _reject("ARTIFACT_PRECEDES_PROTOCOL", "artifact time precedes frozen protocol")
+    if hypothesis_key(hypothesis) != protocol.hypothesis_ref:
+        raise _reject("HYPOTHESIS_NOT_FROZEN", "hypothesis digest does not match the frozen protocol")
+    if scope.digest != protocol.parameters_ref:
+        raise _reject("SEARCH_SCOPE_NOT_FROZEN", "search scope digest does not match the frozen protocol")
+
+    compiled = _compile_checked_spec(hypothesis, scope, spec)
+    tests_digest = _self_test_digest(compiled)
+    try:
+        artifact, _inserted = register_artifact_v2(
+            registry,
+            strategy_id,
+            compiled.spec,
+            compiler_version=compiled.compiler,
+            tests_digest=tests_digest,
+            model_call_ref=model_call_ref,
+            parent_version=parent_version,
+            message=message,
+            created_at=moment,
+        )
+    except StrategyRegistryRejected as exc:
+        raise _reject("ARTIFACT_CONFLICT", str(exc)) from exc
+    return artifact
+
+
+def seal_candidate(
+    *,
+    register: SyntheticExperimentRegister,
+    registry: LocalStrategyRegistry,
+    candidate_id: str,
+    protocol_id: str,
+    artifact: StrategyArtifactV2,
+    hypothesis: Hypothesis,
+    scope: SearchScope,
+    parameters: object,
+    costs_ref: str,
+    costs: CostModel,
+    train_data: object,
+    benchmark_ref: str,
+    engine_ref: str,
+    sealed_at: datetime,
+) -> CandidateManifest:
+    """Bind the final artifact, parameters, costs, train data, benchmark and engine."""
+    try:
+        protocol = register.protocol(protocol_id)
+    except (KeyError, ValueError) as exc:
+        raise _reject("PROTOCOL_NOT_FROZEN", protocol_id) from exc
+    if not isinstance(hypothesis, Hypothesis):
+        raise _reject("HYPOTHESIS_NOT_FROZEN", "Hypothesis required")
+    if not isinstance(scope, SearchScope):
+        raise _reject("SEARCH_SCOPE_NOT_FROZEN", "SearchScope required")
+    if hypothesis_key(hypothesis) != protocol.hypothesis_ref:
+        raise _reject("HYPOTHESIS_NOT_FROZEN", "hypothesis digest does not match the frozen protocol")
+    if scope.digest != protocol.parameters_ref:
+        raise _reject("SEARCH_SCOPE_NOT_FROZEN", "search scope digest does not match the frozen protocol")
+    if not isinstance(artifact, StrategyArtifactV2):
+        raise _reject("ARTIFACT_CHANGED", "V2 artifact required")
+    if artifact.created_at < protocol.frozen_at:
+        raise _reject("ARTIFACT_PRECEDES_PROTOCOL", "artifact time precedes frozen protocol")
+    _verify_stored_artifact(registry, artifact)
+    try:
+        parameters_digest = _object_digest(parameters)
+    except (TypeError, ValueError) as exc:
+        raise _reject("INVALID_PARAMETERS", "parameters must be canonical JSON") from exc
+    try:
+        train_data_digest = _object_digest(train_data)
+    except (TypeError, ValueError) as exc:
+        raise _reject("INVALID_DATA", "train data must be canonical JSON") from exc
+    if not isinstance(costs, CostModel):
+        raise _reject("INVALID_COSTS", "CostModel required")
+    ref = _ref(engine_ref, "engine ref", "ENGINE_NOT_APPROVED")
+    if ref not in APPROVED_ENGINES:
+        raise _reject("ENGINE_NOT_APPROVED", ref)
+    try:
+        manifest = CandidateManifest(
+            candidate_id=candidate_id,
+            protocol_id=protocol_id,
+            strategy_id=artifact.strategy_id,
+            artifact_version=artifact.version,
+            hypothesis_ref=protocol.hypothesis_ref,
+            search_scope_digest=scope.digest,
+            artifact_digest=artifact.artifact_digest,
+            parameters_digest=parameters_digest,
+            costs_ref=_ref(costs_ref, "costs ref", "INVALID_CANDIDATE"),
+            costs_digest=costs.digest,
+            train_data_digest=train_data_digest,
+            benchmark_ref=_ref(benchmark_ref, "benchmark ref", "INVALID_CANDIDATE"),
+            engine_ref=ref,
+            compiler_version=artifact.compiler_version,
+            tests_digest=artifact.tests_digest,
+            sealed_at=_timestamp(sealed_at, "INVALID_TIME"),
+        )
+        register.seal_candidate(manifest)
+    except StrategyRuntimeRejected:
+        raise
+    except (ValueError, RegistrationConflict) as exc:
+        raise _reject("CANDIDATE_CONFLICT", str(exc)) from exc
+    return manifest
+
+
+def evaluate_candidate_oos(
+    *,
+    register: SyntheticExperimentRegister,
+    registry: LocalStrategyRegistry,
+    candidate_id: str,
+    hypothesis: Hypothesis,
+    scope: SearchScope,
+    artifact: StrategyArtifactV2,
+    parameters: object,
+    costs_ref: str,
+    costs: CostModel,
+    train_data: object,
+    benchmark_ref: str,
+    engine_ref: str,
+    bars: object,
+    replay_config: ReplayConfig,
+    attempt_id: str,
+    started_at: datetime,
+    finished_at: datetime,
+) -> dict:
+    """Run outer OOS only for a sealed candidate whose every binding still matches."""
+    try:
+        candidate = register.load_candidate(candidate_id)
+    except (KeyError, ValueError) as exc:
+        raise _reject("CANDIDATE_NOT_SEALED", candidate_id) from exc
+    try:
+        protocol = register.protocol(candidate.protocol_id)
+    except (KeyError, ValueError) as exc:
+        raise _reject("PROTOCOL_NOT_FROZEN", candidate.protocol_id) from exc
+    if not isinstance(hypothesis, Hypothesis) or hypothesis_key(hypothesis) != candidate.hypothesis_ref:
+        raise _reject("HYPOTHESIS_NOT_FROZEN", "hypothesis does not match the sealed candidate")
+    if protocol.hypothesis_ref != candidate.hypothesis_ref:
+        raise _reject("HYPOTHESIS_NOT_FROZEN", "protocol hypothesis differs from the candidate")
+    if not isinstance(scope, SearchScope) or scope.digest != candidate.search_scope_digest:
+        raise _reject("SEARCH_SCOPE_NOT_FROZEN", "search scope does not match the sealed candidate")
+    if protocol.parameters_ref != candidate.search_scope_digest:
+        raise _reject("SEARCH_SCOPE_NOT_FROZEN", "protocol scope differs from the candidate")
+
+    started = _timestamp(started_at, "INVALID_TIME")
+    finished = _timestamp(finished_at, "INVALID_TIME")
+    if finished < started:
+        raise _reject("INVALID_TIME", "finished_at precedes started_at")
+    if started < candidate.sealed_at:
+        raise _reject("OOS_BEFORE_SEAL", "OOS attempt starts before candidate sealing")
+
+    try:
+        parameters_digest = _object_digest(parameters)
+    except (TypeError, ValueError) as exc:
+        raise _reject("PARAMETERS_CHANGED", "parameters are not canonical JSON") from exc
+    if parameters_digest != candidate.parameters_digest:
+        raise _reject("PARAMETERS_CHANGED", "parameters differ from the sealed candidate")
+    try:
+        train_data_digest = _object_digest(train_data)
+    except (TypeError, ValueError) as exc:
+        raise _reject("DATA_CHANGED", "train data is not canonical JSON") from exc
+    if train_data_digest != candidate.train_data_digest:
+        raise _reject("DATA_CHANGED", "train data differs from the sealed candidate")
+    if not isinstance(costs, CostModel) or costs.digest != candidate.costs_digest or costs_ref != candidate.costs_ref:
+        raise _reject("COSTS_CHANGED", "costs differ from the sealed candidate")
+    if benchmark_ref != candidate.benchmark_ref:
+        raise _reject("BENCHMARK_CHANGED", "benchmark differs from the sealed candidate")
+    if engine_ref != candidate.engine_ref:
+        raise _reject("ENGINE_CHANGED", "engine differs from the sealed candidate")
+    if engine_ref not in APPROVED_ENGINES:
+        raise _reject("ENGINE_NOT_APPROVED", engine_ref)
+    if not isinstance(artifact, StrategyArtifactV2):
+        raise _reject("ARTIFACT_CHANGED", "V2 artifact required")
+    if (
+        artifact.strategy_id != candidate.strategy_id
+        or artifact.version != candidate.artifact_version
+        or artifact.artifact_digest != candidate.artifact_digest
+        or artifact.compiler_version != candidate.compiler_version
+        or artifact.tests_digest != candidate.tests_digest
+    ):
+        raise _reject("ARTIFACT_CHANGED", "artifact differs from the sealed candidate")
+    compiled = _verify_stored_artifact(registry, artifact)
+
+    result = replay_strategy(compiled, bars, replay_config, costs=costs)
+    evidence_document = {
+        "candidate_id": candidate.candidate_id,
+        "protocol_id": candidate.protocol_id,
+        "strategy_id": candidate.strategy_id,
+        "artifact_version": candidate.artifact_version,
+        "hypothesis_ref": candidate.hypothesis_ref,
+        "search_scope_digest": candidate.search_scope_digest,
+        "artifact_digest": candidate.artifact_digest,
+        "parameters_digest": candidate.parameters_digest,
+        "costs_ref": candidate.costs_ref,
+        "costs_digest": candidate.costs_digest,
+        "train_data_digest": candidate.train_data_digest,
+        "benchmark_ref": candidate.benchmark_ref,
+        "engine_ref": candidate.engine_ref,
+        "compiler_version": candidate.compiler_version,
+        "tests_digest": candidate.tests_digest,
+        "sealed_at": candidate.sealed_at.isoformat(timespec="microseconds"),
+        "attempt_id": attempt_id,
+        "started_at": started.isoformat(timespec="microseconds"),
+        "finished_at": finished.isoformat(timespec="microseconds"),
+        "ledger_digest": result.ledger_digest,
+        "summary": result.summary,
+    }
+    evidence = _canonical(evidence_document).encode("utf-8")
+    evidence_digest = sha256(evidence).hexdigest()
+    try:
+        register.claim_start(attempt_id, candidate.protocol_id, started_at=started)
+        register.finish(
+            attempt_id,
+            AttemptOutcome(finished, OutcomeKind.COMPLETED, evidence_digest),
+            evidence=evidence,
+        )
+    except (ValueError, RegistrationConflict) as exc:
+        raise _reject("ATTEMPT_CONFLICT", str(exc)) from exc
+    return {
+        "evidence_digest": evidence_digest,
+        "ledger_digest": result.ledger_digest,
+        "summary": result.summary,
+        "rows": result.rows,
+    }
+
+
+def _validate_bars(bars: object, price_field: str) -> list[dict]:
+    if isinstance(bars, (str, bytes, bytearray)) or not isinstance(bars, Sequence):
+        raise _reject("NO_DATA", "bars must be a sequence")
+    items = list(bars)
+    if not items:
+        raise _reject("NO_DATA", "no bars")
+    previous: int | None = None
+    validated: list[dict] = []
+    for index, bar in enumerate(items):
+        if not isinstance(bar, Mapping):
+            raise _reject("INVALID_BAR", f"bar {index} is not a mapping")
+        session = bar.get("session")
+        if not _is_int(session) or session < 0:
+            raise _reject("INVALID_BAR", f"bar {index} session must be a nonnegative integer")
+        if previous is not None and session != previous + 1:
+            raise _reject("SESSION_GAP", f"session {session} follows {previous}")
+        previous = session
+        for field in _NUMERIC_FIELDS:
+            if field not in bar:
+                continue
+            value = bar[field]
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise _reject("NON_FINITE_DATA", f"bar {index} {field} is not numeric")
+            if isinstance(value, float):
+                if value != value or value in (float("inf"), float("-inf")):
+                    raise _reject("NON_FINITE_DATA", f"bar {index} {field} is not finite")
+        price = bar.get(price_field)
+        if not _is_int(price) or price <= 0:
+            raise _reject("INVALID_BAR", f"bar {index} {price_field} must be a positive integer tick price")
+        validated.append(dict(bar))
+    return validated
+
+
+def replay_strategy(
+    compiled: object,
+    bars: object,
+    config: ReplayConfig,
+    *,
+    costs: CostModel | None = None,
+) -> ReplayResult:
+    """Next-close replay with host-side sizing; returns daily ledger and digest."""
+    if not isinstance(config, ReplayConfig):
+        raise _reject("INVALID_CONFIG", "ReplayConfig required")
+    charge = CostModel() if costs is None else costs
+    if not isinstance(charge, CostModel):
+        raise _reject("INVALID_COSTS", "CostModel required")
+    if isinstance(compiled, ss.CompiledStrategy):
+        strategy = compiled
+    else:
+        try:
+            strategy = ss.compile_strategy_spec(compiled)
+        except ss.InvalidStrategySpec as exc:
+            raise _reject("INVALID_SPEC", f"{exc.code}: {exc.message}") from exc
+    validated = _validate_bars(bars, config.price_field)
+    spec = strategy.spec
+    host_holding = (
+        config.max_holding_sessions
+        if config.max_holding_sessions is not None
+        else spec.get("max_holding_sessions", ss.MAX_HELD_SESSIONS)
+    )
+    overrides = dict(config.sellable_overrides)
+    price_field = config.price_field
+
+    cash = config.initial_cash
+    units = config.initial_units
+    entry_session: int | None = validated[0]["session"] if units > 0 else None
+    pending: tuple[int, str | None] | None = None
+    rows: list[dict] = []
+    total_fees = 0
+    fills = 0
+
+    for index, bar in enumerate(validated):
+        session = bar["session"]
+        price = bar[price_field]
+        fill: dict | None = None
+        if index > 0 and pending is not None:
+            target, control = pending
+            sellable = min(units, overrides.get(session, units))
+            step = apply_position_limits(
+                PositionLimits(
+                    cash=cash,
+                    sellable_units=sellable,
+                    lot_size=config.lot_size,
+                    max_portfolio_units=config.max_portfolio_units,
+                    max_single_units=config.max_single_units,
+                    price_ticks=price,
+                    buy_fee_ticks_per_unit=charge.buy_fee_ticks_per_unit,
+                    sell_fee_ticks_per_unit=charge.sell_fee_ticks_per_unit,
+                ),
+                target_units=target,
+                current_units=units,
+                risk_exit=control == "RISK_EXIT",
+                exit_signal=control == "EXIT_SIGNAL",
+            )
+            cash = step.cash_after
+            units = step.units_after
+            total_fees += step.fees
+            if step.fill_units != 0:
+                fills += 1
+                fill = {
+                    "target_units": step.target_units,
+                    "bounded_target_units": step.bounded_target_units,
+                    "order_intent": step.order_intent,
+                    "order_units": step.order_units,
+                    "fill_units": step.fill_units,
+                    "difference_reason": list(step.difference_reason),
+                }
+        if units == 0:
+            entry_session = None
+        elif entry_session is None:
+            entry_session = session
+        held = 0 if units == 0 or entry_session is None else session - entry_session
+        evaluation = ss.evaluate_strategy(strategy, validated[: index + 1], held_sessions=held)
+        if not evaluation.available:
+            if "INSUFFICIENT_HISTORY" in evaluation.reason_codes:
+                pending = None
+            else:
+                raise _reject(
+                    "EVALUATION_UNAVAILABLE",
+                    ",".join(evaluation.reason_codes) or "UNAVAILABLE",
+                )
+        else:
+            risk_exit = units > 0 and held >= host_holding
+            if risk_exit:
+                pending = (0, "RISK_EXIT")
+            elif evaluation.exit_hit:
+                pending = (0, "EXIT_SIGNAL")
+            elif evaluation.entry_hit:
+                equity_now = cash + units * price
+                target_units = (equity_now * evaluation.target_weight_bps) // (10_000 * price)
+                pending = (target_units, "ENTRY_SIGNAL")
+            else:
+                pending = (units, None)
+        market_value = units * price
+        rows.append(
+            {
+                "session": session,
+                "price": price,
+                "held_sessions": held,
+                "evaluation": {
+                    "available": evaluation.available,
+                    "entry_hit": evaluation.entry_hit,
+                    "exit_hit": evaluation.exit_hit,
+                    "held_sessions": evaluation.held_sessions,
+                    "target_weight_bps": evaluation.target_weight_bps,
+                    "reason_codes": list(evaluation.reason_codes),
+                    "digest": evaluation.digest,
+                },
+                "fill": fill,
+                "pending_target_units": pending[0] if pending is not None else None,
+                "cash": cash,
+                "units": units,
+                "market_value": market_value,
+                "equity": cash + market_value,
+            }
+        )
+
+    ledger_digest = _object_digest(rows)
+    last_price = validated[-1][price_field]
+    final_equity = cash + units * last_price
+    initial_equity = config.initial_cash + config.initial_units * validated[0][price_field]
+    if initial_equity == 0:
+        net_return = "0"
+    else:
+        net_return = str(Fraction(final_equity - initial_equity, initial_equity))
+    summary = {
+        "final_cash": cash,
+        "final_units": units,
+        "final_market_value": units * last_price,
+        "final_equity": final_equity,
+        "fees": total_fees,
+        "fills": fills,
+        "net_return": net_return,
+        "ledger_digest": ledger_digest,
+    }
+    return ReplayResult(rows=tuple(rows), summary=summary, ledger_digest=ledger_digest)
