@@ -106,6 +106,7 @@ def _scope(**overrides) -> SearchScope:
         "periods": ("1d",),
         "sizing_min_bps": ss.MIN_WEIGHT_BPS,
         "sizing_max_bps": ss.MAX_WEIGHT_BPS,
+        "allowed_features": ("close", "volume_lots"),
     }
     raw.update(overrides)
     return SearchScope(**raw)
@@ -914,3 +915,371 @@ def test_v33_t15_lab_backtest_adapter_uses_runtime(workdir) -> None:
     assert payload["protocol_id"] == protocol.protocol_id
     assert payload["ledger_digest"] == expected.ledger_digest
     assert register.attempts(protocol.protocol_id)[0].outcome is not None
+
+
+def test_v33_t15_scope_allowed_features_validated_and_digested() -> None:
+    first = _scope(allowed_features=("volume_lots", "close"))
+    assert first.allowed_features == ("close", "volume_lots")
+    assert first.digest != _scope(allowed_features=("close",)).digest
+    with pytest.raises(StrategyRuntimeRejected) as exc:
+        _scope(allowed_features=())
+    assert exc.value.code == "INVALID_SCOPE"
+    with pytest.raises(StrategyRuntimeRejected) as exc:
+        _scope(allowed_features=("close", "FAKE_FEATURE"))
+    assert exc.value.code == "INVALID_SCOPE"
+
+
+def test_v33_t15_fake_hypothesis_feature_rejected_everywhere(workdir) -> None:
+    fake = _hypothesis(permitted_features=("FAKE_FEATURE",))
+    scope = _scope()
+    compile_db = workdir / "compile.sqlite"
+    register, protocol = _freeze_protocol(compile_db, hypothesis=fake, scope=scope)
+    registry = LocalStrategyRegistry(compile_db)
+    with pytest.raises(StrategyRuntimeRejected) as exc:
+        compile_strategy_artifact(
+            register=register,
+            registry=registry,
+            protocol_id=protocol.protocol_id,
+            hypothesis=fake,
+            scope=scope,
+            spec=_spec(),
+            strategy_id="T15-FAKE",
+            model_call_ref="call-fake",
+            message="fake feature",
+            created_at=SEALED_AT,
+        )
+    assert exc.value.code == "HYPOTHESIS_NOT_ALLOWED"
+
+    # A specification field cannot evade the same allowed feature set.
+    narrow_hypothesis = _hypothesis(permitted_features=("volume_lots",))
+    narrow_scope = _scope(allowed_features=("volume_lots",))
+    narrow_register, narrow_protocol = _freeze_protocol(
+        compile_db, hypothesis=narrow_hypothesis, scope=narrow_scope, protocol_id="SYNTH-T15-FEATURE"
+    )
+    with pytest.raises(StrategyRuntimeRejected) as exc:
+        compile_strategy_artifact(
+            register=narrow_register,
+            registry=registry,
+            protocol_id=narrow_protocol.protocol_id,
+            hypothesis=narrow_hypothesis,
+            scope=narrow_scope,
+            spec=_spec(),
+            strategy_id="T15-FEATURE",
+            model_call_ref="call-feature",
+            message="close is not in scope",
+            created_at=SEALED_AT,
+        )
+    assert exc.value.code == "FEATURE_NOT_PERMITTED"
+
+    compiled = ss.compile_strategy_spec(_spec())
+    tests_digest = sha256(
+        json.dumps(
+            list(ss.self_test_vectors(compiled)),
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+        ).encode("utf-8")
+    ).hexdigest()
+    artifact, _inserted = register_artifact_v2(
+        registry,
+        "T15-FAKE",
+        compiled.spec,
+        compiler_version=compiled.compiler,
+        tests_digest=tests_digest,
+        model_call_ref="call-fake",
+        message="fake feature",
+        created_at=SEALED_AT,
+    )
+    with pytest.raises(StrategyRuntimeRejected) as exc:
+        seal_candidate(
+            register=register,
+            registry=registry,
+            candidate_id="CAND-T15-FAKE",
+            protocol_id=protocol.protocol_id,
+            artifact=artifact,
+            hypothesis=fake,
+            scope=scope,
+            parameters={"threshold": 1000},
+            costs_ref="COSTS-T15",
+            costs=CostModel(0, 0),
+            train_data={"symbol": "SYNTH-T15", "bars": _hand_bars()[:4]},
+            benchmark_ref="BENCH-T15",
+            engine_ref=ENGINE_REF,
+            sealed_at=SEALED_AT,
+        )
+    assert exc.value.code == "HYPOTHESIS_NOT_ALLOWED"
+
+    oos_db = workdir / "oos.sqlite"
+    register, registry, hypothesis, scope, protocol, artifact, _candidate = _seal(oos_db)
+    with pytest.raises(StrategyRuntimeRejected) as exc:
+        evaluate_candidate_oos(
+            register=register,
+            registry=registry,
+            candidate_id=CANDIDATE,
+            hypothesis=fake,
+            scope=scope,
+            artifact=artifact,
+            parameters={"threshold": 1000},
+            costs_ref="COSTS-T15",
+            costs=CostModel(0, 0),
+            train_data={"symbol": "SYNTH-T15", "bars": _hand_bars()[:4]},
+            benchmark_ref="BENCH-T15",
+            engine_ref=ENGINE_REF,
+            bars=_hand_bars(),
+            replay_config=_config(),
+            attempt_id="SYNTH-T15-FAKE",
+            started_at=START,
+            finished_at=END,
+        )
+    assert exc.value.code == "HYPOTHESIS_NOT_ALLOWED"
+
+
+def test_v33_t15_seal_and_oos_temporal_binding(workdir) -> None:
+    db = workdir / "seal.sqlite"
+    register, registry, hypothesis, scope, protocol, _artifact = _setup_artifact(db)
+    late = compile_strategy_artifact(
+        register=register,
+        registry=registry,
+        protocol_id=protocol.protocol_id,
+        hypothesis=hypothesis,
+        scope=scope,
+        spec=_spec(),
+        strategy_id="T15-LATE",
+        model_call_ref="call-late",
+        message="late artifact",
+        created_at=SEALED_AT + timedelta(seconds=1),
+    )
+    with pytest.raises(StrategyRuntimeRejected) as exc:
+        seal_candidate(
+            register=register,
+            registry=registry,
+            candidate_id="CAND-T15-LATE",
+            protocol_id=protocol.protocol_id,
+            artifact=late,
+            hypothesis=hypothesis,
+            scope=scope,
+            parameters={"threshold": 1000},
+            costs_ref="COSTS-T15",
+            costs=CostModel(0, 0),
+            train_data={"symbol": "SYNTH-T15", "bars": _hand_bars()[:4]},
+            benchmark_ref="BENCH-T15",
+            engine_ref=ENGINE_REF,
+            sealed_at=SEALED_AT,
+        )
+    assert exc.value.code == "ARTIFACT_AFTER_SEAL"
+
+    oos_db = workdir / "oos.sqlite"
+    register, registry, hypothesis, scope, protocol, artifact, candidate = _seal(oos_db)
+    early = replace(candidate, candidate_id="CAND-T15-EARLY", sealed_at=FROZEN_AT)
+    assert register.seal_candidate(early) is True
+    with pytest.raises(StrategyRuntimeRejected) as exc:
+        evaluate_candidate_oos(
+            register=register,
+            registry=registry,
+            candidate_id="CAND-T15-EARLY",
+            hypothesis=hypothesis,
+            scope=scope,
+            artifact=artifact,
+            parameters={"threshold": 1000},
+            costs_ref="COSTS-T15",
+            costs=CostModel(0, 0),
+            train_data={"symbol": "SYNTH-T15", "bars": _hand_bars()[:4]},
+            benchmark_ref="BENCH-T15",
+            engine_ref=ENGINE_REF,
+            bars=_hand_bars(),
+            replay_config=_config(),
+            attempt_id="SYNTH-T15-EARLY",
+            started_at=FROZEN_AT + timedelta(seconds=1),
+            finished_at=END,
+        )
+    assert exc.value.code == "OOS_BEFORE_ARTIFACT"
+
+
+def test_v33_t15_legacy_engine_rejected_and_runtime_engine_sealed(workdir) -> None:
+    db = workdir / "research.sqlite"
+    register, registry, hypothesis, scope, protocol, artifact, candidate = _seal(db)
+    with pytest.raises(StrategyRuntimeRejected) as exc:
+        seal_candidate(
+            register=register,
+            registry=registry,
+            candidate_id="CAND-T15-LEGACY",
+            protocol_id=protocol.protocol_id,
+            artifact=artifact,
+            hypothesis=hypothesis,
+            scope=scope,
+            parameters={"threshold": 1000},
+            costs_ref="COSTS-T15",
+            costs=CostModel(0, 0),
+            train_data={"symbol": "SYNTH-T15", "bars": _hand_bars()[:4]},
+            benchmark_ref="BENCH-T15",
+            engine_ref="lab-stock-next-close-v1",
+            sealed_at=SEALED_AT,
+        )
+    assert exc.value.code == "ENGINE_NOT_APPROVED"
+
+    bars = _hand_bars()
+    result = evaluate_candidate_oos(
+        register=register,
+        registry=registry,
+        candidate_id=CANDIDATE,
+        hypothesis=hypothesis,
+        scope=scope,
+        artifact=artifact,
+        parameters={"threshold": 1000},
+        costs_ref="COSTS-T15",
+        costs=CostModel(0, 0),
+        train_data={"symbol": "SYNTH-T15", "bars": bars[:4]},
+        benchmark_ref="BENCH-T15",
+        engine_ref=ENGINE_REF,
+        bars=bars,
+        replay_config=_config(),
+        attempt_id="SYNTH-T15-ENGINE",
+        started_at=START,
+        finished_at=END,
+    )
+    payload = json.loads(register.evidence(result["evidence_digest"]))
+    assert payload["engine_ref"] == ENGINE_REF
+    assert payload["engine_ref"] != "lab-stock-next-close-v1"
+
+
+def test_v33_t15_oos_evidence_binds_replay_config_and_bars(workdir) -> None:
+    bars = _hand_bars()
+    base_config = _config(sellable_overrides=((6, 100),))
+    costs = CostModel(0, 0)
+    train_data = {"symbol": "SYNTH-T15", "bars": bars[:4]}
+
+    def canonical_digest(value: object) -> str:
+        return sha256(
+            json.dumps(
+                value, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+            ).encode("utf-8")
+        ).hexdigest()
+
+    def run(name: str, *, config: ReplayConfig | None = None, bars_value=None):
+        db = workdir / f"{name}.sqlite"
+        register, registry, hypothesis, scope, protocol, artifact, _candidate = _seal(db)
+        result = evaluate_candidate_oos(
+            register=register,
+            registry=registry,
+            candidate_id=CANDIDATE,
+            hypothesis=hypothesis,
+            scope=scope,
+            artifact=artifact,
+            parameters={"threshold": 1000},
+            costs_ref="COSTS-T15",
+            costs=costs,
+            train_data=train_data,
+            benchmark_ref="BENCH-T15",
+            engine_ref=ENGINE_REF,
+            bars=bars if bars_value is None else bars_value,
+            replay_config=base_config if config is None else config,
+            attempt_id="SYNTH-T15-ATTEMPT",
+            started_at=START,
+            finished_at=END,
+        )
+        payload = json.loads(register.evidence(result["evidence_digest"]))
+        return result, payload
+
+    base_result, base_payload = run("base")
+    assert base_payload["replay_config"] == {
+        "initial_cash": 100_000,
+        "initial_units": 0,
+        "lot_size": 100,
+        "max_portfolio_units": 1000,
+        "max_single_units": 1000,
+        "sellable_overrides": [[6, 100]],
+        "price_field": "close",
+        "max_holding_sessions": None,
+    }
+    assert base_payload["replay_config_digest"] == canonical_digest(base_payload["replay_config"])
+    assert base_payload["bars_digest"] == canonical_digest(bars)
+
+    changed_bars = _hand_bars()
+    changed_bars[2]["close"] = 300
+    changed_bars[2]["high"] = 300
+
+    variations = {
+        "cash": (
+            {"config": _config(initial_cash=1_000_000, sellable_overrides=((6, 100),))},
+            "replay_config",
+            "initial_cash",
+            1_000_000,
+        ),
+        "single": (
+            {"config": _config(max_single_units=400, sellable_overrides=((6, 100),))},
+            "replay_config",
+            "max_single_units",
+            400,
+        ),
+        "portfolio": (
+            {"config": _config(max_portfolio_units=400, sellable_overrides=((6, 100),))},
+            "replay_config",
+            "max_portfolio_units",
+            400,
+        ),
+        "lot": (
+            {"config": _config(lot_size=200, sellable_overrides=((6, 100),))},
+            "replay_config",
+            "lot_size",
+            200,
+        ),
+        "sellable": (
+            {"config": _config(sellable_overrides=((6, 50),))},
+            "replay_config",
+            "sellable_overrides",
+            [[6, 50]],
+        ),
+        "bars": ({"bars_value": changed_bars}, "bars", None, changed_bars),
+    }
+    for name, (kwargs, section, field, expected) in variations.items():
+        result, payload = run(name, **kwargs)
+        assert result["evidence_digest"] != base_result["evidence_digest"]
+        assert result["ledger_digest"] != base_result["ledger_digest"]
+        if section == "replay_config":
+            assert payload["replay_config"][field] == expected
+            assert payload["replay_config_digest"] != base_payload["replay_config_digest"]
+        else:
+            assert payload["bars_digest"] != base_payload["bars_digest"]
+            assert payload["bars_digest"] == canonical_digest(expected)
+
+
+def test_v33_t15_negative_sell_proceeds_rejected(workdir) -> None:
+    limits = PositionLimits(
+        cash=0,
+        sellable_units=100,
+        lot_size=100,
+        max_portfolio_units=1000,
+        max_single_units=1000,
+        price_ticks=100,
+        sell_fee_ticks_per_unit=101,
+    )
+    with pytest.raises(StrategyRuntimeRejected) as exc:
+        apply_position_limits(
+            limits,
+            target_units=0,
+            current_units=100,
+            risk_exit=False,
+            exit_signal=True,
+        )
+    assert exc.value.code == "NEGATIVE_SELL_PROCEEDS"
+
+    zero_net = apply_position_limits(
+        replace(limits, sell_fee_ticks_per_unit=100),
+        target_units=0,
+        current_units=100,
+        risk_exit=False,
+        exit_signal=True,
+    )
+    assert zero_net.cash_after == 0
+
+    db = workdir / "research.sqlite"
+    register, registry, hypothesis, scope, protocol, artifact = _setup_artifact(db)
+    compiled = ss.compile_strategy_spec(json.loads(artifact.spec_json))
+    with pytest.raises(StrategyRuntimeRejected) as exc:
+        replay_strategy(
+            compiled,
+            _hand_bars(),
+            _config(sellable_overrides=((6, 100),)),
+            costs=CostModel(sell_fee_ticks_per_unit=300),
+        )
+    assert exc.value.code == "NEGATIVE_SELL_PROCEEDS"
