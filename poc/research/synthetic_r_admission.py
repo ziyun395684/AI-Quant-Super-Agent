@@ -204,6 +204,23 @@ class SyntheticRAdmissionAuthority:
             return self._append_locked(conn, record)
 
     @classmethod
+    def provision_futures(
+        cls, database, protocol_id, panel, isolated, *, now, expires_at, thresholds
+    ):
+        """Create an isolated futures test authority without granting R."""
+        from poc.assets.futures_publication import provision
+
+        return provision(
+            database,
+            protocol_id,
+            panel,
+            isolated,
+            now=now,
+            expires_at=expires_at,
+            thresholds=thresholds,
+        )
+
+    @classmethod
     def provision_stock(cls, database, bundle):
         """Create a fresh, nontransferable TEST fixture, never a formal authority."""
         from poc.assets.stock_publication import provision

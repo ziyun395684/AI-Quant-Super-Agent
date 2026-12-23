@@ -28,6 +28,13 @@ class SyntheticAdmissionPipeline:
         self._assets = assets
 
     @classmethod
+    def open_futures(cls, database, protocol_id, panel):
+        """Reopen the local synthetic delivery evidence store."""
+        from poc.assets.futures_publication import FuturesLab
+
+        return FuturesLab(database, protocol_id, panel)
+
+    @classmethod
     def open_stock(cls, database):
         return cls(*stock_publication.open_stock(database))
 

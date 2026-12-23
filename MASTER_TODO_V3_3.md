@@ -117,7 +117,7 @@ if (Test-Path .\tools\aqs_v33\check_plan.py) { python .\tools\aqs_v33\check_plan
 | T35 | REAL | T18 T26 T29 T30 T32 T34 | PENDING | - | [股票真实增强闭环与长期观察](#v33-t35) |
 | T36 | DEV | T10 T14 T15 T21 | PASS | fix1-261223-2325 | [期货独立策略、合约与逐日结算](#v33-t36) |
 | T37 | HOST | T36 | PENDING | - | [核实期货 B12 的真实证据](#v33-t37) |
-| T38 | DEV | T24 T25 T30 T36 | PENDING | - | [期货独立审计、回放与准入结构](#v33-t38) |
+| T38 | DEV | T24 T25 T30 T36 | PASS | dev-261223-2344 | [期货独立审计、回放与准入结构](#v33-t38) |
 | T39 | DEV | T23 T36 T38 | PENDING | - | [期货增强自主研究闭环](#v33-t39) |
 | T40 | REAL | T12 T29 T32 T37 T39 | PENDING | - | [期货真实增强闭环 X-04F](#v33-t40) |
 | T41 | DEV | T02 T26 T27 T30 T31 T33 T34 | PENDING | - | [交付可重跑的验收工具和分范围结论](#v33-t41) |

@@ -111,3 +111,32 @@ def review_futures_fixture(
     )
     reviews.append(record)
     return record
+
+
+def review_deliveries(study, *, now: datetime):
+    """Return the independently reconstructed payload for the isolated review journal."""
+    from poc.audit.futures_account import encode
+
+    try:
+        summary = study.verify()
+    except (ValueError, KeyError, IndexError, ArithmeticError, TypeError):
+        failures = ("FUTURES_ACCOUNT_MISMATCH",)
+        decision = ReviewDecision.REJECT
+        summary = {"identity": study.identity, "market": "FUTURES", "decision": "REJECT"}
+    else:
+        failures = ()
+        decision = ReviewDecision.INCONCLUSIVE
+    body = encode(summary)
+    evidence = sha256(body).hexdigest()
+    record = ReviewRecord(
+        "SYNTH-DELIVERY-" + evidence[:32].upper(),
+        study.candidate,
+        "SYNTH-DELIVERY-REVIEWER",
+        study.identity,
+        evidence,
+        decision,
+        failures,
+        "DELIVERY_NONBLIND",
+        now,
+    )
+    return record, body

@@ -1,5 +1,11 @@
 # AI Quant Super Agent — 开发接管检查点
 
+## 最新接管检查点（2026-12-24 T38，离线 DEV 通过，待主审）
+
+基于 [T36 主审通过版本](../artifacts/v33/REVIEW-ecd5ff8/REVIEW.md) 扩展独立期货复核、回放及准入测试库。使用 `SyntheticRAdmissionAuthority.provision_futures` 配置本机临时库和分角色权限，`SyntheticAdmissionPipeline.open_futures` 重开同一冻结研究。先独立复核，再回放、校验门槛和单次曝光。重新核验逐关依据与审计否决。非盲项目只得到 INCONCLUSIVE 或 REJECT，完整合成链也无正式 R。
+
+[本轮交接与复验命令](../artifacts/v33/AUTO-T41/T38/BATCH.md) · [本地收据](../artifacts/v33/T38/dev-261223-2344/result.json) · [独立内审](../artifacts/v33/T38/dev-261223-2344/independent/REVIEW.md)。定向 21 项、受影响回归 446 项全部通过，未复用历史用例。B12 和历史诊断限额保持。未验证生产隔离、正式盲窗或真实市场。停等主审，T39 需另行派发。
+
 ## 最新接管检查点（2026-12-23 T36-FIX1，离线 DEV 通过，待主审）
 
 已处理 [d8a4ba1 主审](../artifacts/v33/REVIEW-d8a4ba1/REVIEW.md) 的 F01、F02。共享账本在写入事务内调用校验，期货分支核对冻结候选、完整阶段、排名、阶段窗口和序列化结果。新协议冻结各折报价摘要，原无该依据的期货记录仍可读取，不回填、不续写。股票回放未改。

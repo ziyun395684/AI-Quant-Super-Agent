@@ -326,3 +326,428 @@ def test_interruption_preserves_claim_and_blocks_reexecution(tmp_path, monkeypat
     with pytest.raises(ValueError, match="no OOS rerun"):
         run(db)
     assert SyntheticExperimentRegister(db).attempts("SYNTH-FUTURES-TEST") == records
+
+
+def _panels38():
+    from decimal import Decimal
+
+    from poc.data.futures_panel import ContractBar, Delivery, FuturesPanel, TradingDay
+    from poc.data.tdx_futures_daily import TdxFuturesBar
+
+    days = tuple(d for i in range(70) if (d := date(2026, 1, 5) + timedelta(days=i)).weekday() < 5)
+    a = Delivery(
+        ContractSpec("SYN_T2601", 10, 5, 1200, 800, 200, 200, 1), days[0], date(2026, 1, 30)
+    )
+    b = Delivery(
+        ContractSpec("SYN_T2603", 5, 10, 1500, 1100, 100, 100, 1), days[0], date(2026, 3, 31)
+    )
+
+    def fixture(days, contracts, rolls):
+        bars = []
+        for i, day in enumerate(days):
+            for delivery in contracts:
+                if day > delivery.expiry:
+                    continue
+                j = i % 7
+                close = Decimal((99, 100, 105, 108, 104, 102, 101)[j] + 100 * (delivery == b))
+                gap = 1 if j == 0 else -1 if j == 2 else 0
+                settle = close + Decimal(1 if j == 1 else -1 if j == 2 else 0)
+                daily = TdxFuturesBar(day, close - gap, close + 3, close - 3, close, 10, 13, settle)
+                bars.append(ContractBar(delivery.spec.contract, daily, True, True))
+        calendar = tuple(TradingDay(d, days[i - 1] if i else None) for i, d in enumerate(days))
+        return FuturesPanel("FUTURES", "SYNTHETIC", calendar, contracts, tuple(bars), rolls)
+
+    return fixture(days[:40], (a, b), (days[15],)), fixture(days[40:45], (b,), ())
+
+
+def _registered38(tmp_path):
+    from poc.backtest.futures_experiment import FuturesPlan, evaluate_futures, register_futures
+
+    panel, isolated = _panels38()
+    db = tmp_path / "research.db"
+    plan = FuturesPlan(5, 5, 5, 2, 0, (10, 500), 4, 10, 100000)
+    pid = register_futures(db, "t38-lab", panel, plan)
+    report = evaluate_futures(db, pid, panel)
+    return db, pid, panel, isolated, report
+
+
+def _time38():
+    from datetime import UTC, datetime
+
+    return datetime(2026, 4, 1, tzinfo=UTC)
+
+
+def _lab38(value):
+    from poc.assets.synthetic_admission_pipeline import SyntheticAdmissionPipeline
+    from poc.research.synthetic_r_admission import SyntheticRAdmissionAuthority
+
+    db, pid, panel, isolated, _ = value
+    now = _time38()
+    grants = SyntheticRAdmissionAuthority.provision_futures(
+        db,
+        pid,
+        panel,
+        isolated,
+        now=now,
+        expires_at=now + timedelta(hours=2),
+        thresholds=(1, 1, 1000),
+    )
+
+    def reopen():
+        return SyntheticAdmissionPipeline.open_futures(db, pid, panel)
+
+    return grants, reopen
+
+
+@pytest.fixture
+def delivery38(tmp_path):
+    return _registered38(tmp_path)
+
+
+def test_v33_t38_independent_prices_and_recovery(delivery38, monkeypatch):
+    from poc.audit.synthetic_review import ReviewDecision
+    from poc.backtest import futures_experiment as producer
+    from poc.research.trial_ledger import TrialLedger
+
+    db, pid, _, _, report = delivery38
+    grants, reopen = _lab38(delivery38)
+    now = _time38()
+    lab = reopen()
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("producer called from independent verification")
+
+    for obj, names in (
+        (producer, ("_run", "decide", "evaluate_futures")),
+        (producer.accounting, ("run_event_accounting", "run_batch_accounting")),
+        (TrialLedger, ("begin", "finish")),
+    ):
+        for name in names:
+            monkeypatch.setattr(obj, name, forbidden)
+    review = lab.audit(grants.audit, now=now)
+    assert review.decision == ReviewDecision.INCONCLUSIVE
+    assert lab.audit(grants.audit, now=now) == review
+    partial = lab.replay(grants.replay, lease=0, now=now, limit=2)
+    assert not partial.complete and len(partial.events) == 2
+    assert partial.events[-1]["settlement"]["position"] == ["SYN_T2601", 1]
+    assert partial.events[-1]["session"]["target"] == ["SYN_T2603", 1]
+    lab.stop(grants.control, now=now)
+    with pytest.raises(ValueError):
+        reopen().replay(grants.replay, lease=0, now=now)
+    lease = reopen().resume(grants.control, now=now)
+    with pytest.raises(ValueError):
+        lab.replay(grants.replay, lease=0, now=now)
+    result = reopen().replay(grants.replay, lease=lease, now=now)
+    assert result.complete and result == reopen().replay(grants.replay, lease=lease, now=now)
+    assert result.events[:2] == partial.events and len(result.events) == 10
+    assert [ev["settlement"]["equity"] for ev in result.events[:5]] == [
+        100000,
+        100750,
+        103850,
+        105550,
+        107400,
+    ]
+    assert result.events[-1]["settlement"]["equity"] == 105400
+    assert producer.FuturesTrialLedger(db).export(pid) == report
+
+
+@pytest.mark.parametrize("fault", ["signal", "fee", "roll", "fill", "margin"])
+def test_v33_t38_reject_common_producer_error(tmp_path, monkeypatch, fault):
+    from poc.audit.synthetic_review import ReviewDecision
+    from poc.backtest import futures_experiment as producer
+
+    def broken(engine):
+        def calculate(*args, **kwargs):
+            rows = list(engine(*args, **kwargs))
+            if not rows[1].position or rows[1].position[0] == rows[2].position[0]:
+                return tuple(rows)
+            row = rows[2]
+            if fault == "fee":
+                legs = (replace(row.legs[0], fee=row.legs[0].fee - 1), row.legs[1])
+                rows[2] = replace(row, fees=row.fees - 1, legs=legs)
+                for i in range(2, len(rows)):
+                    rows[i] = replace(
+                        rows[i], equity=rows[i].equity + 1, available=rows[i].available + 1
+                    )
+            elif fault == "fill":
+                rows[2] = replace(
+                    row, legs=(replace(row.legs[0], close=row.legs[0].close + 5), row.legs[1])
+                )
+            elif fault == "margin":
+                rows[2] = replace(row, margin=row.margin - 1, available=row.available + 1)
+            else:
+                rows[2] = replace(row, legs=row.legs[:1])
+            return tuple(rows)
+
+        return calculate
+
+    with monkeypatch.context() as patch:
+        if fault == "signal":
+            patch.setattr(producer, "decide", lambda *args: 0)
+        else:
+            for name in ("run_event_accounting", "run_batch_accounting"):
+                patch.setattr(producer.accounting, name, broken(getattr(producer.accounting, name)))
+        value = _registered38(tmp_path)
+    outer = value[-1]["attempts"][5]["evidence"]
+    assert outer["event_digest"] == outer["batch_digest"]
+    grants, reopen = _lab38(value)
+    lab = reopen()
+    rejected = lab.audit(grants.audit, now=_time38())
+    assert rejected.decision == ReviewDecision.REJECT
+    with pytest.raises(ValueError):
+        reopen().replay(grants.replay, lease=0, now=_time38())
+    assert not reopen().status(now=_time38())["complete"]
+
+
+@pytest.mark.parametrize(
+    "bad", ["market", "contract", "multiplier", "continuous", "settlement", "rules", "overlap"]
+)
+def test_v33_t38_frozen_contract(delivery38, bad):
+    db, pid, panel, isolated, report = delivery38
+    first, second = panel.deliveries
+    if bad == "market":
+        panel = replace(panel, market="STOCK")
+    elif bad in ("contract", "multiplier", "rules"):
+        override = {
+            "contract": {"contract": "SYN_T2602"},
+            "multiplier": {"multiplier": 11},
+            "rules": {"open_fee_cents": 201},
+        }[bad]
+        panel = replace(
+            panel, deliveries=(replace(first, spec=replace(first.spec, **override)), second)
+        )
+    elif bad == "continuous":
+        panel = replace(panel, bars=(replace(panel.bars[0], contract="TL9"), *panel.bars[1:]))
+    elif bad == "overlap":
+        isolated = panel
+    else:
+        bar = panel.bars[0]
+        panel = replace(
+            panel, bars=(replace(bar, daily=replace(bar.daily, settlement=None)), *panel.bars[1:])
+        )
+    with pytest.raises(ValueError):
+        _lab38((db, pid, panel, isolated, report))
+
+
+def test_v33_t38_worker_and_test_authority(delivery38):
+    from poc.research.synthetic_admission import Gate
+    from poc.security.blind_execution import BlindExecutionRejected
+
+    grants, reopen = _lab38(delivery38)
+    now = _time38()
+    isolated = delivery38[3]
+    lab = reopen()
+    with pytest.raises(ValueError):
+        lab.audit(grants.worker, now=now)
+    with pytest.raises(ValueError):
+        lab.replay(grants.replay, lease=0, now=now)
+    lab.audit(grants.audit, now=now)
+    with pytest.raises(ValueError):
+        lab.replay(grants.audit, lease=0, now=now)
+    lab.replay(grants.replay, lease=0, now=now)
+    with pytest.raises(ValueError):
+        lab.bundle(grants.issuer, now=now)
+    artifact = lab.artifact(grants.worker, now=now)
+    for grant, submitted, fixture in (
+        (grants.replay, artifact, isolated),
+        (grants.worker, replace(artifact, market="STOCK"), isolated),
+        (grants.worker, replace(artifact, version="0" * 64), isolated),
+        (grants.worker, replace(artifact, rules="1" * 64), isolated),
+        (grants.worker, artifact, delivery38[2]),
+    ):
+        with pytest.raises(ValueError):
+            lab.worker(grant, submitted, fixture, now=now)
+    outcome = lab.worker(grants.worker, artifact, isolated, now=now)
+    assert outcome.outcome == "SUPPORTED_ON_FIXTURE" and outcome.status == "COMPLETED"
+    assert not hasattr(outcome, "equity") and not hasattr(outcome, "signals")
+    with pytest.raises(BlindExecutionRejected):
+        reopen().worker(grants.worker, artifact, isolated, now=now)
+    bundle = reopen().bundle(grants.issuer, now=now)
+    assert {r.gate for r in bundle.receipts} == set(Gate)
+    for gate in Gate:
+        partial = replace(bundle, receipts=tuple(r for r in bundle.receipts if r.gate != gate))
+        with pytest.raises(ValueError):
+            lab.publish(partial, now=now)
+    with pytest.raises(ValueError):
+        lab.publish(replace(bundle, review_id="SYNTH-FORGED"), now=now)
+    with pytest.raises(ValueError):
+        lab.publish(bundle, now=now, target="FORMAL")
+    assert not lab.status(now=now)["complete"]
+    result = lab.publish(bundle, now=now)
+    assert result == reopen().publish(bundle, now=now) == lab.status(now=now)
+    assert result["complete"] and not result["formal_qualification"] and result["active_r"] is None
+    reopen().invalidate(grants.control, now=now)
+    assert not lab.status(now=now)["complete"]
+    with pytest.raises(ValueError):
+        lab.publish(bundle, now=now)
+    with pytest.raises(ValueError):
+        reopen().replay(grants.replay, lease=0, now=now)
+
+
+def test_v33_t38_expiry_and_backup(delivery38):
+    grants, reopen = _lab38(delivery38)
+    now = _time38()
+    lab = reopen()
+    lab.audit(grants.audit, now=now)
+    lab.replay(grants.replay, lease=0, now=now, limit=3)
+    with pytest.raises(ValueError):
+        reopen().replay(grants.replay, lease=0, now=now + timedelta(hours=2))
+    with pytest.raises(ValueError):
+        reopen().replay(grants.replay, lease=0, now=now)
+
+
+def _checked38(value):
+    grants, reopen = _lab38(value)
+    lab = reopen()
+    now = _time38()
+    review = lab.audit(grants.audit, now=now)
+    lab.replay(grants.replay, lease=0, now=now)
+    return grants, reopen, review, lab.artifact(grants.worker, now=now)
+
+
+def test_v33_t38_boundary_independent_veto(delivery38):
+    from poc.audit.synthetic_review import ReviewDecision, SyntheticReviewLedger
+
+    grants, reopen, review, artifact = _checked38(delivery38)
+    lab = reopen()
+    now = _time38()
+    lab.worker(grants.worker, artifact, delivery38[3], now=now)
+    bundle = lab.bundle(grants.issuer, now=now)
+    assert lab.publish(bundle, now=now)["complete"]
+    ledger = SyntheticReviewLedger(lab.files[1])
+    ledger.append(
+        replace(
+            review,
+            review_id="SYNTH-DELIVERY-CONTRA",
+            candidate_id="SYNTH-ALIAS",
+            decision=ReviewDecision.REJECT,
+            hard_failures=("RULE_WITHDRAWN",),
+            reason_code="RULE_WITHDRAWN",
+        )
+    )
+    assert not reopen().status(now=now)["complete"]
+    with pytest.raises(ValueError):
+        lab.publish(bundle, now=now)
+    with pytest.raises(ValueError):
+        lab.replay(grants.replay, lease=0, now=now)
+
+
+def test_v33_t38_boundary_corrupt_prefix(delivery38):
+    import sqlite3
+    from contextlib import closing
+
+    grants, reopen = _lab38(delivery38)
+    lab = reopen()
+    now = _time38()
+    lab.audit(grants.audit, now=now)
+    lab.replay(grants.replay, lease=0, now=now, limit=2)
+    with closing(sqlite3.connect(lab.files[2])) as conn, conn:
+        conn.execute("UPDATE delivery_ticks SET body=? WHERE seq=1", (b"{}",))
+    with pytest.raises(ValueError):
+        reopen().replay(grants.replay, lease=0, now=now)
+    with closing(sqlite3.connect(lab.files[2])) as conn:
+        assert conn.execute("SELECT count(*) FROM delivery_ticks").fetchone() == (2,)
+
+
+def test_v33_t38_boundary_failure_consumed(delivery38, monkeypatch):
+    import sqlite3
+    from contextlib import closing
+
+    from poc.security import futures_worker
+    from poc.security.blind_execution import BlindExecutionRejected
+
+    grants, reopen, _, artifact = _checked38(delivery38)
+    now = _time38()
+
+    def fail(*args):
+        raise ValueError("no execution")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(futures_worker, "_execute_fixture", fail)
+        with pytest.raises(ValueError):
+            reopen().worker(grants.worker, artifact, delivery38[3], now=now)
+    with pytest.raises(BlindExecutionRejected):
+        reopen().worker(grants.worker, artifact, delivery38[3], now=now)
+    with closing(sqlite3.connect(reopen().files[3])) as conn:
+        assert conn.execute("SELECT status,failure_category FROM blind_attempt").fetchall() == [
+            ("FAILED", "EVAL_REJECTED")
+        ]
+    with pytest.raises(ValueError):
+        reopen().bundle(grants.issuer, now=now)
+
+
+def test_v33_t38_boundary_other_mission(delivery38):
+    from poc.backtest.futures_experiment import FuturesPlan, evaluate_futures, register_futures
+    from poc.security.blind_execution import BlindExecutionRejected
+
+    db, _, panel, fixture, _ = delivery38
+    now = _time38()
+    grants, reopen, _, artifact = _checked38(delivery38)
+    reopen().worker(grants.worker, artifact, fixture, now=now)
+    other = db.with_name("alternative.db")
+    pid = register_futures(
+        other, "t38-alt", panel, FuturesPlan(5, 5, 5, 2, 0, (10, 700), 4, 10, 100000)
+    )
+    report = evaluate_futures(other, pid, panel)
+    other_grants, again, _, other_artifact = _checked38((other, pid, panel, fixture, report))
+    with pytest.raises(ValueError):
+        again().worker(grants.worker, artifact, fixture, now=now)
+    with pytest.raises(BlindExecutionRejected):
+        again().worker(other_grants.worker, other_artifact, fixture, now=now)
+    with pytest.raises(ValueError):
+        again().publish(reopen().bundle(grants.issuer, now=now), now=now)
+
+
+def test_v33_t38_boundary_gate_provenance(delivery38):
+    import sqlite3
+    from contextlib import closing
+
+    grants, reopen, _, artifact = _checked38(delivery38)
+    now = _time38()
+    lab = reopen()
+    lab.worker(grants.worker, artifact, delivery38[3], now=now)
+    bundle = lab.bundle(grants.issuer, now=now)
+    first, *rest = bundle.receipts
+    for change in (
+        {"issuer": "SYNTH-STOCK"},
+        {"scope": "STOCK"},
+        {"expires_at": now},
+        {"candidate": "0" * 64},
+        {"partition": "0" * 64},
+        {"revoke_id": "0" * 64},
+    ):
+        with pytest.raises(ValueError):
+            lab.publish(replace(bundle, receipts=(replace(first, **change), *rest)), now=now)
+    assert lab.publish(bundle, now=now)["complete"]
+    with closing(sqlite3.connect(lab.files[3])) as conn, conn:
+        conn.execute("DELETE FROM synthetic_blind_exposure")
+    assert not reopen().status(now=now)["complete"]
+    with pytest.raises(ValueError):
+        reopen().publish(bundle, now=now)
+
+
+def test_v33_t38_boundary_threshold_before_exposure(delivery38):
+    import sqlite3
+    from contextlib import closing
+
+    from poc.assets.synthetic_admission_pipeline import SyntheticAdmissionPipeline
+    from poc.research.synthetic_r_admission import SyntheticRAdmissionAuthority
+
+    db, pid, panel, fixture, _ = delivery38
+    now = _time38()
+    grants = SyntheticRAdmissionAuthority.provision_futures(
+        db,
+        pid,
+        panel,
+        fixture,
+        now=now,
+        expires_at=now + timedelta(hours=1),
+        thresholds=(1, 9000, 1000),
+    )
+    lab = SyntheticAdmissionPipeline.open_futures(db, pid, panel)
+    lab.audit(grants.audit, now=now)
+    lab.replay(grants.replay, lease=0, now=now)
+    with pytest.raises(ValueError):
+        lab.artifact(grants.worker, now=now)
+    with closing(sqlite3.connect(lab.files[3])) as conn:
+        assert conn.execute("SELECT count(*) FROM blind_attempt").fetchone() == (0,)
