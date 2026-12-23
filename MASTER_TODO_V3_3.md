@@ -110,7 +110,7 @@ if (Test-Path .\tools\aqs_v33\check_plan.py) { python .\tools\aqs_v33\check_plan
 | T28 | REAL | T18 T26 T27 | PENDING | - | [实测 AI 与记忆的增量价值](#v33-t28) |
 | T29 | HOST | T24 T26 | PENDING | - | [让实际研究进程与独立盲域真正隔离](#v33-t29) |
 | T30 | DEV | T24 T25 T26 | PASS | fix1-261223-1657 | [股票研究级准入结构与证据失效](#v33-t30) |
-| T31 | DEV | T17 T20 | PENDING | - | [持久运行、恢复与防止空转](#v33-t31) |
+| T31 | DEV | T17 T20 | PASS | dev-261223-1715 | [持久运行、恢复与防止空转](#v33-t31) |
 | T32 | HOST | T08 T26 T31 | PENDING | - | [对真实进程做故障注入和资源验证](#v33-t32) |
 | T33 | DEV | T20 T24 T27 T31 | PENDING | - | [用独立验证控制知识和能力升级](#v33-t33) |
 | T34 | DEV | T26 T31 | PENDING | - | [实现看得见且能停止的最小控制台](#v33-t34) |

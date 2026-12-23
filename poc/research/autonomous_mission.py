@@ -50,8 +50,10 @@ from poc.research.frozen_round_checks import (
     legacy_a04_failure,
     lineage_stop_summary,
     needs_revision_probe,
+    preceding_strategy,
     rejected_call_reason,
     snapshot_bar,
+    waiting_for_window,
 )
 from poc.research.hypothesis_contract import (
     HypothesisContractRejected,
@@ -108,6 +110,7 @@ from poc.scheduler.agent_dispatcher import SyntheticAgentDispatcher
 from poc.scheduler.agent_roster import AgentId, WorkType
 from poc.scheduler.task_journal import Action, Command, SyntheticTaskJournal
 from poc.scheduler.task_requests import (
+    MAX_WORKER_ROUNDS,
     TaskExecutionResult,
     failure_result,
     mission_node_payload,
@@ -158,6 +161,10 @@ _ROUNDS_DDL = """CREATE TABLE IF NOT EXISTS aqs_v33_rounds (
 _ARCHIVES_DDL = """CREATE TABLE IF NOT EXISTS aqs_lab_archives (
  mission TEXT PRIMARY KEY, digest TEXT NOT NULL, payload BLOB NOT NULL)"""
 ARCHIVE_SCHEMA = "AutonomousRoundArchive.v4"
+
+
+def round_archive_key(mission_id: str, round_no: int) -> str:
+    return mission_id if round_no == 1 else f"r{round_no}:{mission_id}"
 
 
 def _canon(value: object) -> str:
@@ -471,7 +478,7 @@ def replay_frozen_round(
     """Recompute a frozen LAB round without calling any role or live service.
 
     With a parent, also verify its contents, lineage and unconsumed window.
-    A single second round attests only to internal references. Old archives
+    A single later round attests only to internal references. Old archives
     cannot prove the original snapshot bytes or any missing feedback.
     """
     try:
@@ -502,14 +509,15 @@ def _replay_frozen_round(archive, parent):
         raise ValueError("frozen round archive must be a mapping")  # noqa: TRY004
     round_no = archive.get("round_no")
     mission_id = archive.get("mission_id")
-    if type(mission_id) is not str or type(round_no) is not int or round_no not in (1, 2):
+    ceiling = MAX_WORKER_ROUNDS if archive.get("worker_bound") is True else 2
+    if type(mission_id) is not str or type(round_no) is not int or not 1 <= round_no <= ceiling:
         raise ValueError("invalid frozen archive identity")
     previous = archive.get("previous_archive_digest")
     if round_no == 1:
         if previous is not None:
             raise ValueError("round 1 archive cannot carry a parent digest")
     elif type(previous) is not str or len(previous) != 64:
-        raise ValueError("round 2 archive lacks a parent digest")
+        raise ValueError("subsequent round archive lacks a parent digest")
     digest = _frozen_replay_digest(archive)
     stored = archive.get("replay")
     if not isinstance(stored, Mapping) or stored.get("digest") != digest:
@@ -537,10 +545,10 @@ def _replay_frozen_round(archive, parent):
         if "feedback" not in archive:
             limitations.append("FEEDBACK_NOT_ATTESTED")
     if parent is not None:
-        if round_no != 2 or parent.get("round_no") != 1:
+        if round_no <= 1 or parent.get("round_no") != round_no - 1:
             raise ValueError("invalid frozen parent round")
         replay_frozen_round(parent)
-    elif round_no == 2:
+    elif round_no > 1:
         limitations.append("PARENT_NOT_SUPPLIED")
     if not legacy:
         if archive.get("schema") not in (ARCHIVE_SCHEMA, *discovery.SCHEMAS, "AutonomousRoundArchive.v3", "AutonomousRoundArchive.v2"):
@@ -891,6 +899,7 @@ class AutonomousMission:
         evaluation_ref: str,
         explore: bool = False,
         reviewed_memory: Path | None = None,
+        worker_bound: bool = False,
     ) -> None:
         if model_source not in ("MOCK", "TEST_TRANSPORT") or not callable(call_role):
             raise ValueError("V2 requires an explicit controlled role adapter")
@@ -898,7 +907,10 @@ class AutonomousMission:
         self._fence, self._mission_id, self._root = fence, mission_id, root
         self._symbols, self._windows, self._limits = symbols, windows, limits
         self._model_source, self._call_role = model_source, call_role
-        self._dispatch_guard: Callable[[], None] | None = None
+        self._worker_bound = worker_bound
+        self._dispatch_guard: Callable[[], None] | None = (
+            self._worker_dispatch if worker_bound else None
+        )
         self._memory_database = memory_database
         self._explore = explore
         self._reviewed = reviewed_memory
@@ -945,7 +957,7 @@ class AutonomousMission:
         return [dict(row) for row in rows]
 
     def _archive(self, round_no: int, receipt: str) -> dict[str, object]:
-        key = self._mission_id if round_no == 1 else f"r2:{self._mission_id}"
+        key = round_archive_key(self._mission_id, round_no)
         with self._journal.engine.connect() as conn:
             row = conn.execute(
                 text("SELECT digest, payload FROM aqs_lab_archives WHERE mission=:id"),
@@ -984,7 +996,9 @@ class AutonomousMission:
         keys = adopted_memories(archive)
         try:
             memory = ReviewedMemory(self._reviewed)
-            self._check_prior(memory, _hex(_canon(archive)), self._windows[1][0][-1])
+            self._check_prior(
+                memory, _hex(_canon(archive)), self._windows[archive["round_no"]][0][-1]
+            )
             with closing(sqlite3.connect(self._reviewed)) as conn:
                 conn.execute("BEGIN")
                 for key in keys:
@@ -1064,14 +1078,34 @@ class AutonomousMission:
             last = rows[-1]
             if int(last["round_no"]) >= self._limits.rounds:
                 return self.status()
-            if last["status"] != "BACKTESTED" and not (
+            waiting = self._worker_bound and last["status"] == "NO_OP"
+            if not waiting and last["status"] != "BACKTESTED" and not (
                 last["status"] == "FAILED" and last["reason"] == "STRATEGY_REJECTED"
             ):
                 return self.status()
             archive = self._continuation_archive(last)
             if archive is None:
                 return self.status()
-            if last["status"] == "BACKTESTED":
+            if self._worker_bound:
+                previous = None
+                for index, row in enumerate(rows, 1):
+                    current = self._continuation_archive(row)
+                    if not current or not current.get("worker_bound") or row["round_no"] != index:
+                        raise ValueError("worker round chain mismatch")
+                    replay_frozen_round(current, parent=previous)
+                    previous = current
+            if waiting:
+                if not waiting_for_window(archive):
+                    return self.status()
+                round_no = int(last["round_no"]) + 1
+                parent = {
+                    "archive_digest": last["archive_digest"],
+                    "reason": last["reason"],
+                    "required_actions": (),
+                    "require_change_from_parent": False,
+                    "parent_strategy": preceding_strategy(archive),
+                }
+            elif last["status"] == "BACKTESTED":
                 summary = archive["evaluation"]["summary"]
                 feedback = round_feedback(
                     summary,
@@ -1113,6 +1147,10 @@ class AutonomousMission:
                     "parent_decision": archive.get("decision"),
                     "parent_strategy": archive.get("strategy"),
                 }
+        if parent and self._worker_bound and not self._explore:
+            parent["probe_runs"] = archive["prior_probe_runs"] + 2 * int(
+                needs_revision_probe(archive)
+            )
         if parent and self._reviewed is not None:
             inherited = self._memory_dependencies(archive)
             if inherited is None:
@@ -1126,6 +1164,41 @@ class AutonomousMission:
         self._run_round(round_no, parent)
         return self.status()
 
+    def _worker_dispatch(self) -> None:
+        with self._control.engine.begin() as conn:
+            self._control.assert_allowed(conn, self._fence)
+
+    @contextmanager
+    def _node_transaction(self):
+        if not self._worker_bound:
+            yield None
+            return
+        with self._control.engine.begin() as conn:
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
+            self._control.assert_allowed(conn, self._fence)
+            yield conn
+            self._control.assert_allowed(conn, self._fence)
+
+    def _finish_node(self, dispatch, result):
+        task_id = dispatch.task.task_id
+        if not self._worker_bound:
+            record_task_result(self._journal, task_id, result)
+            if result.ok:
+                self._dispatcher.succeed(dispatch, result.digest, now=int(time()))
+            else:
+                self._dispatcher.fail(dispatch, now=int(time()))
+            return
+        with self._node_transaction() as conn:
+            record_task_result(self._journal, task_id, result, connection=conn)
+            self._journal.transition(
+                task_id,
+                Command(
+                    Action.SUCCEED if result.ok else Action.FAIL, dispatch.task.revision,
+                    int(time()), lease=dispatch.lease, digest=result.digest if result.ok else None,
+                ),
+                connection=conn,
+            )
+
     def _run_round(
         self, round_no: int, parent: dict[str, object] | None
     ) -> None:
@@ -1136,20 +1209,23 @@ class AutonomousMission:
         self._insert_running(round_no, now)
         tasks: list[tuple[str, int, str, AgentId, WorkType]] = []
         previous = None
-        for seq, (key, owner, work_type) in enumerate(_NODES, 1):
-            task_id = self._task_id(round_no, seq, key)
-            self._journal.create(
-                task_id, max_attempts=1, lease_duration=600, retry_delay=1, now=now,
-                depends_on=(previous,) if previous else (),
-            )
-            tasks.append((task_id, seq, key, owner, work_type))
-            previous = task_id
+        with self._node_transaction() as conn:
+            for seq, (key, owner, work_type) in enumerate(_NODES, 1):
+                task_id = self._task_id(round_no, seq, key)
+                self._journal.create(
+                    task_id, max_attempts=1, lease_duration=600, retry_delay=1, now=now,
+                    depends_on=(previous,) if previous else (), connection=conn,
+                )
+                tasks.append((task_id, seq, key, owner, work_type))
+                previous = task_id
         parent_ref = str(parent["archive_digest"]) if parent else None
         prev_id: str | None = None
         prev_digest = parent_ref or _hex(f"v33:{self._mission_id}:r{round_no}:seed")
         nodes: list[dict[str, object]] = []
         calls: list[dict[str, object]] = []
         stage: dict[str, object] = {"adopted": (parent or {}).get("inherited", ())}
+        if self._worker_bound and not self._explore:
+            stage["prior_probe_runs"] = parent["probe_runs"] if parent else 0
         if self._explore:
             stage["exploration"] = {
                 "pool": sorted(self._symbols), "screening": None, "history": {},
@@ -1179,13 +1255,14 @@ class AutonomousMission:
                     resource_limit=self._resource_limit(),
                     input_digest=input_digest, terminal_reason="UPSTREAM_NOT_EXECUTED",
                 )
-                save_mission_node(self._journal, task_id, payload=payload)
-                task = self._journal.load(task_id)
-                self._journal.transition(
-                    task_id, Command(Action.CANCEL, task.revision, int(time()))
-                )
                 result = failure_result(f"UPSTREAM_NOT_EXECUTED:{reason}")
-                record_task_result(self._journal, task_id, result)
+                with self._node_transaction() as conn:
+                    save_mission_node(self._journal, task_id, payload=payload, connection=conn)
+                    task = self._journal.load(task_id, connection=conn)
+                    self._journal.transition(
+                        task_id, Command(Action.CANCEL, task.revision, int(time())), connection=conn
+                    )
+                    record_task_result(self._journal, task_id, result, connection=conn)
                 node_record.update(
                     state="CANCELLED", terminal_reason="UPSTREAM_NOT_EXECUTED",
                     result_digest=result.digest, summary=result.summary,
@@ -1205,11 +1282,14 @@ class AutonomousMission:
                 resource_limit=self._resource_limit(),
                 input_digest=input_digest,
             )
-            save_mission_node(self._journal, task_id, payload=payload)
-            task = self._journal.load(task_id)
-            dispatch = self._dispatcher.claim_mission_node(
-                task_id, revision=task.revision, now=int(time())
-            )
+            with self._node_transaction() as conn:
+                save_mission_node(self._journal, task_id, payload=payload, connection=conn)
+            with self._node_transaction() as conn:
+                task = self._journal.load(task_id, connection=conn)
+                dispatch = self._dispatcher.claim_mission_node(
+                    task_id, revision=task.revision, now=int(time()), connection=conn
+                )
+            self._check_dispatch()
             node_record["refs"] = None
             try:
                 execute = partial(
@@ -1225,8 +1305,7 @@ class AutonomousMission:
                     ok=True, digest=digest, summary=summary[:2000],
                     evidence_digest=_hex(f"{digest}:{key}"),
                 )
-                record_task_result(self._journal, task_id, result)
-                self._dispatcher.succeed(dispatch, digest, now=int(time()))
+                self._finish_node(dispatch, result)
                 node_record.update(
                     state="SUCCEEDED", terminal_reason="", result_digest=digest,
                     summary=summary[:2000], role_output=role_output,
@@ -1261,16 +1340,14 @@ class AutonomousMission:
                         ok=True, digest=digest, summary=summary[:2000],
                         evidence_digest=_hex(f"{digest}:{key}"),
                     )
-                    record_task_result(self._journal, task_id, result)
-                    self._dispatcher.succeed(dispatch, digest, now=int(time()))
+                    self._finish_node(dispatch, result)
                     node_state = "SUCCEEDED"
                 else:
                     result = TaskExecutionResult(
                         ok=False, digest=digest, summary=summary[:2000],
                         evidence_digest=_hex(f"{digest}:{key}"),
                     )
-                    record_task_result(self._journal, task_id, result)
-                    self._dispatcher.fail(dispatch, now=int(time()))
+                    self._finish_node(dispatch, result)
                     node_state = "FAILED"
                 top_task = exc.top_task if exc.top_task is not None else (
                     task_id if node_state == "FAILED" else None
@@ -1288,14 +1365,13 @@ class AutonomousMission:
                 prev_id, prev_digest = task_id, digest
             except RoleBudgetExhausted as exc:
                 digest = failure_result("BUDGET_EXHAUSTED").digest
-                record_task_result(
-                    self._journal, task_id,
+                self._finish_node(
+                    dispatch,
                     TaskExecutionResult(
                         ok=False, digest=digest, summary=f"BUDGET_EXHAUSTED:{exc}",
                         evidence_digest=_hex(f"{digest}:{key}"),
                     ),
                 )
-                self._dispatcher.fail(dispatch, now=int(time()))
                 node_record.update(
                     state="FAILED", terminal_reason="BUDGET_EXHAUSTED",
                     result_digest=digest, summary=f"BUDGET_EXHAUSTED:{exc}",
@@ -1307,14 +1383,13 @@ class AutonomousMission:
                 reason = rejected_call_reason(calls[-1]) if key == "strategy" else "ROLE_REJECTED"
                 digest = failure_result(f"{reason}:{exc.code}").digest
                 summary = f"{reason}:{exc.code}"
-                record_task_result(
-                    self._journal, task_id,
+                self._finish_node(
+                    dispatch,
                     TaskExecutionResult(
                         ok=False, digest=digest, summary=summary,
                         evidence_digest=_hex(f"{digest}:{key}"),
                     ),
                 )
-                self._dispatcher.fail(dispatch, now=int(time()))
                 node_record.update(
                     state="FAILED", terminal_reason=reason, result_digest=digest,
                     summary=summary,
@@ -1330,14 +1405,13 @@ class AutonomousMission:
                 )
                 digest = failure_result(f"{reason}:{exc.code}").digest
                 summary = f"{reason}:{exc.code}"
-                record_task_result(
-                    self._journal, task_id,
+                self._finish_node(
+                    dispatch,
                     TaskExecutionResult(
                         ok=False, digest=digest, summary=summary,
                         evidence_digest=_hex(f"{digest}:{key}"),
                     ),
                 )
-                self._dispatcher.fail(dispatch, now=int(time()))
                 node_record.update(
                     state="FAILED", terminal_reason=reason, result_digest=digest,
                     summary=summary,
@@ -1348,14 +1422,13 @@ class AutonomousMission:
             except HypothesisContractRejected as exc:
                 digest = failure_result(f"UNKNOWN_FAULT:{exc.code}").digest
                 summary = f"UNKNOWN_FAULT:{exc.code}"
-                record_task_result(
-                    self._journal, task_id,
+                self._finish_node(
+                    dispatch,
                     TaskExecutionResult(
                         ok=False, digest=digest, summary=summary,
                         evidence_digest=_hex(f"{digest}:{key}"),
                     ),
                 )
-                self._dispatcher.fail(dispatch, now=int(time()))
                 node_record.update(
                     state="FAILED", terminal_reason="UNKNOWN_FAULT",
                     result_digest=digest, summary=summary,
@@ -1366,14 +1439,13 @@ class AutonomousMission:
             except Exception as exc:  # noqa: BLE001 - unknown faults are terminal
                 digest = failure_result(f"UNKNOWN_FAULT:{type(exc).__name__}").digest
                 summary = f"UNKNOWN_FAULT:{type(exc).__name__}"
-                record_task_result(
-                    self._journal, task_id,
+                self._finish_node(
+                    dispatch,
                     TaskExecutionResult(
                         ok=False, digest=digest, summary=summary,
                         evidence_digest=_hex(f"{digest}:{key}"),
                     ),
                 )
-                self._dispatcher.fail(dispatch, now=int(time()))
                 node_record.update(
                     state="FAILED", terminal_reason="UNKNOWN_FAULT",
                     result_digest=digest, summary=summary,
@@ -1405,6 +1477,7 @@ class AutonomousMission:
             from poc.memory.local_research_memory import record_round_memory
             from poc.memory.synthetic_store import ReviewedMemory
 
+            self._check_dispatch()
             previous = self._archive(round_no - 1, parent["archive_digest"]) if parent else None
             record_round_memory(
                 ReviewedMemory(self._reviewed), archive, archive_digest,
@@ -1958,13 +2031,13 @@ class AutonomousMission:
             parent_artifact_digest = str(parent_strategy["artifact_digest"])
         if parent_version is not None:
             if parent and parent.get("reason") == "BACKTEST_LOSS":
-                message = "Round 2 revision after diagnosed backtest loss"
+                message = f"Round {round_no} revision after diagnosed backtest loss"
             elif parent and parent.get("reason") == "STRATEGY_REJECTED":
-                message = "Round 2 repair of diagnosed strategy rejection"
+                message = f"Round {round_no} repair of diagnosed strategy rejection"
             else:
-                message = "Round 2 fixed-version rerun on unconsumed window"
+                message = f"Round {round_no} fixed-version rerun on unconsumed window"
         else:
-            message = "Fixed-version V2 round 1"
+            message = f"Fixed-version V2 round {round_no}"
         refs = (hkey,)
         context: dict[str, object] = {
             "market": "STOCK", "period": "1d", "execution_ref": "next-close-v2",
@@ -1988,7 +2061,11 @@ class AutonomousMission:
                 parent_spec=parent_strategy["spec"],
                 parent_hypothesis=parent["parent_hypothesis"],
             )
-            if self._limits.max_compute_runs < round_no + 2:
+            needed = round_no + 2
+            if self._worker_bound and not self._explore:
+                # Reserve the originally planned OOS runs as well as every comparison pair.
+                needed = self._limits.rounds + stage["prior_probe_runs"] + 2
+            if self._limits.max_compute_runs < needed:
                 raise RoleBudgetExhausted("insufficient training probe allowance")
         try:
             reply = self._model(
@@ -2435,6 +2512,12 @@ class AutonomousMission:
                 "research_grade": "INELIGIBLE",
             },
         }
+        if self._worker_bound:
+            archive["worker_bound"] = True
+            if not self._explore:
+                archive["prior_probe_runs"] = stage["prior_probe_runs"]
+            if parent and waiting_for_window(archive):
+                archive["carried_strategy"] = parent.get("parent_strategy")
         if self._explore:
             search = stage["exploration"]
             archive.update(schema=discovery.SCHEMA, exploration=search)
@@ -2444,7 +2527,7 @@ class AutonomousMission:
         archive["replay"] = {"digest": digest}
         payload = _canon(archive).encode("utf-8")
         archive_digest = sha256(payload).hexdigest()
-        key = self._mission_id if round_no == 1 else f"r2:{self._mission_id}"
+        key = round_archive_key(self._mission_id, round_no)
         with self._control.engine.begin() as conn:
             conn.exec_driver_sql("BEGIN IMMEDIATE")
             self._control.assert_allowed(conn, self._fence)

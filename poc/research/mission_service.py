@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from itertools import pairwise
@@ -25,10 +26,12 @@ from poc.backtest.outer_study import OuterStudy, study_workload
 from poc.data.synthetic_ohlcv import FrozenOHLCVStore
 from poc.model_gateway.lab_roles import MockFixture
 from poc.research import opportunity_search, opportunity_usage
-from poc.research.autonomous_mission import AutonomousMission
+from poc.research.autonomous_mission import AutonomousMission, round_archive_key
 from poc.research.lab_mission import LabMission
 from poc.research.mission_spec import MissionLimits, MissionSpec, parse_mission_spec
+from poc.scheduler.mission_worker import DispatchLease
 from poc.scheduler.task_journal import SyntheticTaskJournal
+from poc.scheduler.task_requests import MAX_WORKER_ROUNDS
 from poc.security.application import SafetyControlApplication
 from poc.security.authz import Action, ServerAuthorizer
 from poc.security.control import OperationBlocked, SafetyControl, operation_mode
@@ -156,6 +159,9 @@ class LabHostScope:
         return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
+WorkerGuard = Callable[[Connection, str], None]
+
+
 class _ModeBoundControl(SafetyControl):
     """Narrow LAB's existing transaction gate, never replace independent control."""
 
@@ -166,12 +172,15 @@ class _ModeBoundControl(SafetyControl):
         *,
         started: float | None = None,
         wall_seconds: int = 0,
+        worker_guard: WorkerGuard | None = None,
+        mission_id: str = "",
     ):
         self.engine = control.engine
         self._delegate = control
         self._revision = revision
         self._started = started
         self._wall_seconds = wall_seconds
+        self._worker_guard, self._mission_id = worker_guard, mission_id
 
     def assert_allowed(self, conn: Connection, fencing_token: int) -> None:
         self._delegate.assert_allowed(conn, fencing_token)
@@ -185,6 +194,8 @@ class _ModeBoundControl(SafetyControl):
         ).one()
         if row.mode != "AUTONOMOUS" or row.revision != self._revision or row.scope != "global":
             raise OperationBlocked("mission operation mode changed")
+        if self._worker_guard is not None:
+            self._worker_guard(conn, self._mission_id)
 
 
 _TABLE = "aqs_v33_mission_binding"
@@ -193,7 +204,7 @@ _DDL = """CREATE TABLE IF NOT EXISTS aqs_v33_mission_binding (
  pool TEXT NOT NULL, end_session TEXT NOT NULL, offset INTEGER NOT NULL, fence INTEGER NOT NULL,
  mode_revision INTEGER NOT NULL, started REAL NOT NULL, ticks INTEGER NOT NULL DEFAULT 0,
  busy INTEGER NOT NULL DEFAULT 0, paused INTEGER NOT NULL DEFAULT 0, reason TEXT NOT NULL DEFAULT '',
- pipeline TEXT NOT NULL DEFAULT 'LAB_V1'
+ pipeline TEXT NOT NULL DEFAULT 'LAB_V1', worker_bound INTEGER NOT NULL DEFAULT 0
 )"""
 _TERMINAL = ("BACKTESTED", "FAILED", "NO_OP", "CANCELLED")
 
@@ -205,14 +216,35 @@ class MissionService:
         authorizer: ServerAuthorizer | None = None,
         credential: str | None = None,
         pipeline: str = "LAB_V1",
+        worker_guard: WorkerGuard | None = None,
     ):
         if pipeline not in ("LAB_V1", "AUTONOMOUS_V2"):
             raise MissionServiceError("unsupported mission pipeline")
         self._scopes = scopes
         self._authorizer, self._credential = authorizer, credential
         self._pipeline = pipeline
+        if worker_guard is not None and (
+            pipeline != "AUTONOMOUS_V2" or not callable(worker_guard)
+        ):
+            raise MissionServiceError("worker requires a guarded autonomous V2 service")
+        self._worker_guard = worker_guard
         if len({scope.refs for scope in scopes}) != len(scopes):
             raise MissionServiceError("ambiguous host registry")
+
+    def for_worker(self, guard: WorkerGuard) -> MissionService:
+        """Bind a host-side lease check. No caller-controlled spec grants this authority."""
+        if not callable(guard):
+            raise MissionServiceError("worker lease guard required")
+        return MissionService(
+            self._scopes, self._authorizer, self._credential, self._pipeline, worker_guard=guard
+        )
+
+    def _assert_dispatch_owner(self, row):
+        # A registered scheduler Mission is reserved before the first signal.
+        # An ordinary host callback can only own an unregistered native run.
+        owner = 2 if isinstance(self._worker_guard, DispatchLease) else int(self._worker_guard is not None)
+        if row._mapping.get("worker_bound", 0) != owner:
+            raise MissionServiceError("mission dispatch owner mismatch")
 
     def _require(self, action: Action):
         if self._authorizer is None:
@@ -244,7 +276,7 @@ class MissionService:
     def _windows(spec, scope, offset):
         train, oos = (12, 10) if scope.evaluation_config else (3, 3)
         result = []
-        for _ in range(min(spec.limits.rounds, 2)):
+        for _ in range(min(spec.limits.rounds, MAX_WORKER_ROUNDS)):
             a = scope.calendar[offset : offset + train]
             b = scope.calendar[offset + train + 1 : offset + train + 1 + oos]
             if len(a) != train or len(b) != oos:
@@ -256,6 +288,8 @@ class MissionService:
     def _plan(self, spec, scope, offset=0):
         limits = spec.limits
         windows = self._windows(spec, scope, offset)
+        if self._worker_guard is None:
+            windows = windows[:2]
         folds = 0
         if scope.evaluation_config:
             policy = freeze_evaluation_policy(scope.evaluation_config)
@@ -275,6 +309,9 @@ class MissionService:
             reason = "MODE_NOT_IMPLEMENTED"
         elif (
             spec.model_source not in allowed_sources
+            or (self._worker_guard is not None and (
+                spec.model_source != "MOCK" or limits.cost_minor != 0 or scope.graph is not None
+            ))
             or spec.market != "STOCK"
             or spec.data_kind != "SYNTHETIC"
             or spec.allow_real_transport
@@ -283,7 +320,7 @@ class MissionService:
         ):
             reason = "UNSUPPORTED_TRANSPORT_OR_DATA"
         elif (
-            limits.rounds > 2
+            limits.rounds > (MAX_WORKER_ROUNDS if self._worker_guard is not None else 2)
             or len(scope.symbols) > (16 if autonomous else min(3, limits.candidate_count))
             or (scope.explore and not autonomous)
             or limits.concurrency != 1
@@ -404,6 +441,10 @@ class MissionService:
             conn.exec_driver_sql(
                 f"ALTER TABLE {_TABLE} ADD COLUMN pipeline TEXT NOT NULL DEFAULT 'LAB_V1'"
             )
+        if "worker_bound" not in columns:
+            conn.exec_driver_sql(
+                f"ALTER TABLE {_TABLE} ADD COLUMN worker_bound INTEGER NOT NULL DEFAULT 0"
+            )
 
     def _match(self, row, spec, scope):
         if row.digest != spec.digest or row.scope != scope.identity:
@@ -486,12 +527,16 @@ class MissionService:
             row.mode_revision,
             started=row.started,
             wall_seconds=spec.limits.wall_seconds,
+            worker_guard=self._worker_guard,
+            mission_id=spec.mission_id,
         )
         if spec.model_source == "MOCK":
             roles = MockResearchRolesV2(
                 mode_control, fence=row.fence, mission_id=spec.mission_id,
                 limits=spec.limits, mock=scope.v2_mock, explore=scope.search_enabled(spec.limits),
-                guard=(lambda: runner._check_dispatch()) if scope.graph is not None else None,
+                guard=(lambda: runner._check_dispatch())
+                if scope.graph is not None or self._worker_guard is not None else None,
+                worker_bound=self._worker_guard is not None,
             )
             call_role = roles.invoke
         else:
@@ -509,6 +554,7 @@ class MissionService:
             pool_ref=scope.pool_ref, execution_ref=scope.execution_ref,
             evaluation_ref=scope.evaluation_ref, explore=scope.search_enabled(spec.limits),
             reviewed_memory=scope.reviewed_memory,
+            worker_bound=bool(row._mapping.get("worker_bound", 0)),
         )
         return runner
 
@@ -525,7 +571,14 @@ class MissionService:
         scope, row, _ = self._bind(spec)
         return StockGraph(self, spec, scope, row, self._runner(spec, scope, row))
 
-    def _bind(self, spec: MissionSpec):
+    def reserve_worker(self, spec: MissionSpec, record):
+        """Atomically freeze the window allocation and scheduler approval, without starting work."""
+        self._require(Action.APPROVE_AUTHORIZATION)
+        if self._pipeline != "AUTONOMOUS_V2" or self._worker_guard is None:
+            raise MissionServiceError("native worker required")
+        self._bind(spec, reserve=record)
+
+    def _bind(self, spec: MissionSpec, *, reserve=None):
         self._require(Action.CREATE_RESEARCH_PROJECT)
         scope = self._resolve(spec)
         self._provision(scope, spec)
@@ -535,13 +588,18 @@ class MissionService:
             raise MissionServiceError("global autonomous mode is not authorized")
         with scope.journal.engine.begin() as conn:
             conn.exec_driver_sql("BEGIN IMMEDIATE")
-            _ModeBoundControl(control, mode.revision).assert_allowed(conn, snapshot.fencing_token)
+            _ModeBoundControl(
+                control, mode.revision, worker_guard=self._worker_guard, mission_id=spec.mission_id
+            ).assert_allowed(conn, snapshot.fencing_token)
             conn.exec_driver_sql(_DDL)
             self._ensure_pipeline_column(conn)
             row = self._row(conn, spec.mission_id)
             already_bound = row is not None
             if row is not None:
+                if reserve is not None:
+                    raise MissionServiceError("mission already bound")
                 self._match(row, spec, scope)
+                self._assert_dispatch_owner(row)
             else:
                 if (
                     inspect(conn).has_table("aqs_lab_selection")
@@ -557,8 +615,8 @@ class MissionService:
                     raise MissionServiceError(plan["reason"])
                 end = self._windows(spec, scope, offset)[-1][1][-1].astimezone(UTC).isoformat()
                 conn.execute(
-                    text(f"""INSERT INTO {_TABLE}(mission,spec,digest,scope,pool,end_session,offset,fence,mode_revision,started,pipeline)
-                    VALUES(:id,:spec,:digest,:scope,:pool,:end,:offset,:fence,:revision,:started,:pipeline)"""),
+                    text(f"""INSERT INTO {_TABLE}(mission,spec,digest,scope,pool,end_session,offset,fence,mode_revision,started,pipeline,worker_bound)
+                    VALUES(:id,:spec,:digest,:scope,:pool,:end,:offset,:fence,:revision,:started,:pipeline,:worker)"""),
                     {
                         "id": spec.mission_id,
                         "spec": json.dumps(spec.to_dict()),
@@ -571,9 +629,14 @@ class MissionService:
                         "revision": mode.revision,
                         "started": time(),
                         "pipeline": self._pipeline,
+                        "worker": 2 if reserve is not None else int(self._worker_guard is not None),
                     },
                 )
                 row = self._row(conn, spec.mission_id)
+                if reserve is not None:
+                    if row is None or row.worker_bound != 2:
+                        raise MissionServiceError("worker reservation missing")
+                    reserve(conn, plan, row)
         return scope,row,already_bound
 
     def start(self, spec: MissionSpec) -> dict:
@@ -706,16 +769,19 @@ class MissionService:
                     cost_minor=cost,
                 )
             if inspect(conn).has_table("aqs_lab_archives"):
-                stored = conn.execute(
-                    text(
-                        "SELECT mission, digest, payload FROM aqs_lab_archives "
-                        "WHERE mission IN (:id,:second) ORDER BY CASE WHEN mission=:id THEN 0 ELSE 1 END"
-                    ),
-                    {"id": mission_id, "second": f"r2:{mission_id}"},
+                keys = [
+                    round_archive_key(mission_id, n)
+                    for n in range(1, MAX_WORKER_ROUNDS + 1)
+                ]
+                stored = conn.exec_driver_sql(
+                    "SELECT mission, digest, payload FROM aqs_lab_archives WHERE mission IN ("
+                    + ",".join("?" for _ in keys) + ")",
+                    tuple(keys),
                 ).all()
+                stored.sort(key=lambda entry: keys.index(entry.mission))
                 for index, entry in enumerate(stored):
                     try:
-                        expected = mission_id if index == 0 else f"r2:{mission_id}"
+                        expected = keys[index]
                         if (
                             entry.mission != expected
                             or index >= spec.limits.rounds
@@ -735,6 +801,9 @@ class MissionService:
                             archive["mission_id"] != mission_id
                             or archive["round_no"] != index + 1
                             or archive["scope"] != "LAB_OFFLINE"
+                            or archive.get("worker_bound", False) is not bool(
+                                row._mapping.get("worker_bound", 0)
+                            )
                             or archive["terminal_status"] not in _TERMINAL
                             or (archive.get("pipeline") or "LAB_V1") != self._pipeline
                             or "task_id" not in archive
@@ -772,6 +841,7 @@ class MissionService:
         with scope.journal.engine.begin() as conn:
             conn.exec_driver_sql("BEGIN IMMEDIATE")
             row = self._row(conn, mission_id)
+            self._assert_dispatch_owner(row)
             if (
                 not stock
                 and inspect(conn).has_table("aqs_stock_runs")
@@ -782,7 +852,10 @@ class MissionService:
                 raise MissionServiceError("stock closure owns further dispatch")
             if row.paused or row.busy or row.reason:
                 raise MissionServiceError("mission paused or interrupted")
-            _ModeBoundControl(scope.control, row.mode_revision).assert_allowed(conn, row.fence)
+            _ModeBoundControl(
+                scope.control, row.mode_revision, worker_guard=self._worker_guard,
+                mission_id=mission_id,
+            ).assert_allowed(conn, row.fence)
             if (
                 time() >= row.started + spec.limits.wall_seconds
                 or row.ticks >= 8 * spec.limits.rounds
@@ -795,6 +868,17 @@ class MissionService:
         # A crash leaves busy=1; do not automatically replay a possibly consumed tick.
         try:
             self._runner(spec, scope, row).tick()
+            with scope.journal.engine.begin() as conn:
+                if self._worker_guard is not None:
+                    conn.exec_driver_sql("BEGIN IMMEDIATE")
+                    _ModeBoundControl(
+                        scope.control, row.mode_revision, worker_guard=self._worker_guard,
+                        mission_id=mission_id, started=row.started,
+                        wall_seconds=spec.limits.wall_seconds,
+                    ).assert_allowed(conn, row.fence)
+                conn.execute(
+                    text(f"UPDATE {_TABLE} SET busy=0 WHERE mission=:id"), {"id": mission_id}
+                )
         except Exception:
             with scope.journal.engine.begin() as conn:
                 conn.execute(
@@ -802,8 +886,6 @@ class MissionService:
                     {"id": mission_id},
                 )
             raise
-        with scope.journal.engine.begin() as conn:
-            conn.execute(text(f"UPDATE {_TABLE} SET busy=0 WHERE mission=:id"), {"id": mission_id})
         return self.status(mission_id)
 
     def archive(self, mission_id: str) -> dict:
@@ -838,6 +920,8 @@ class MissionService:
         return stock_report(self, mission_id)
 
     def run(self, spec: MissionSpec) -> dict:
+        if self._worker_guard is not None:
+            raise MissionServiceError("worker requires one leased tick per wakeup")
         self.start(spec)
         for _ in range(8 * spec.limits.rounds):
             result = self.archive(spec.mission_id)
@@ -859,6 +943,7 @@ class MissionService:
         with scope.journal.engine.begin() as conn:
             conn.exec_driver_sql("BEGIN IMMEDIATE")
             row = self._row(conn, mission_id)
+            self._assert_dispatch_owner(row)
             if row.busy or row.reason:
                 raise MissionServiceError("cannot change an active or interrupted tick")
             _ModeBoundControl(scope.control, row.mode_revision).assert_allowed(conn, row.fence)

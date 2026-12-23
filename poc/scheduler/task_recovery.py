@@ -66,6 +66,27 @@ class SyntheticTaskRecovery:
         self._dispatcher = SyntheticAgentDispatcher(journal)
         self._ensure_tables()
 
+    def isolate_mission(self, conn, task_id, node_prefix, *, now, terminal):
+        """Fence an interrupted research dispatch without automatic reassignment."""
+        _validate_now(now)
+        for task in self._journal.list_tasks(connection=conn):
+            if task.state in _TERMINAL:
+                continue
+            if task.task_id == task_id:
+                action = Action.CANCEL if terminal else Action.PAUSE
+            elif task.task_id.startswith(node_prefix):
+                # An incomplete native round has no safe automatic replay.
+                action = Action.CANCEL
+            else:
+                continue
+            if action == Action.PAUSE and task.state == TaskState.PAUSED:
+                continue
+            self._journal.transition(
+                task.task_id,
+                Command(action, task.revision, max(task.updated_at, now)),
+                connection=conn,
+            )
+
     def _ensure_tables(self) -> None:
         with self._journal.engine.begin() as conn:
             conn.exec_driver_sql(

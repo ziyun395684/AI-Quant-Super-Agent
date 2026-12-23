@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import math
 import subprocess
@@ -295,3 +296,384 @@ def test_cli_rejects_invalid_ticks(tmp_path: Path) -> None:
     )
     assert result.returncode == 2
     assert "non-negative" in result.stderr
+
+
+# Persistent research runs use the same task journal, but require explicit
+# data events and authority. The pre-existing periodic chat loop stays separate.
+def _mission_fixture(tmp_path, *, projects=1, rounds=4, **settings):
+    from poc.scheduler.worker_loop import MissionWorker, WorkerPolicy
+    from scripts.mission_worker_host import prepare
+
+    service, hosts = prepare(tmp_path, initialize=True, projects=projects, rounds=rounds)
+    clock = [BASE]
+    worker = MissionWorker(service, hosts, clock=lambda: clock[0], lease_seconds=7200)
+    for i, (spec, _) in enumerate(hosts):
+        policy = {"approved_until": BASE + 850000, "priority": 4 if not i else 6, **settings}
+        worker.register(spec.mission_id, WorkerPolicy(**policy))
+    return worker, service, hosts, clock
+
+
+def _counts(hosts):
+    from sqlalchemy import inspect
+
+    journal = hosts[0][1].journal
+    with journal.engine.connect() as conn:
+        return tuple(
+            conn.exec_driver_sql(f"SELECT COUNT(*) FROM {name}").scalar_one()
+            if inspect(conn).has_table(name)
+            else 0
+            for name in ("aqs_synthetic_task_journal", "aqs_v33_role_calls", "aqs_lab_archives")
+        )
+
+
+def test_v33_t31_seven_days_then_ordered_single_rounds(tmp_path):
+    worker, service, hosts, clock = _mission_fixture(tmp_path)
+    before = _counts(hosts)
+    assert before == (0, 0, 0)
+    assert worker.signal("alpha", 2)
+    for hour in range(169):
+        clock[0] = BASE + 3600 * hour
+        assert not worker.tick()["executed"]
+    assert _counts(hosts) == before
+    assert worker.status("alpha")["state"] == "WAITING"
+    print("idle", clock[0] - BASE, "seconds", before, _counts(hosts))
+    assert worker.signal("alpha", 1, due=clock[0] + 1)
+    assert not worker.tick()["executed"]
+    clock[0] += 1
+    for version in range(1, 5):
+        if version > 2:
+            assert worker.signal("alpha", version)
+        assert not worker.signal("alpha", version)
+        assert worker.tick()["mission"] == "alpha"
+        state = worker.status("alpha")
+        assert state["rounds"] == version
+        assert state["requests"] == _counts(hosts)[1] > 0
+        assert _counts(hosts)[2] == version
+        if version >= 2:
+            counts = _counts(hosts)
+            assert not worker.tick()["executed"]
+            assert _counts(hosts) == counts
+        print(version, state, _counts(hosts))
+    assert state["state"] == "COMPLETED"
+    archives = service.archive("alpha")["archives"]
+    assert [r["archive"]["round_no"] for r in archives] == [1, 2, 3, 4]
+    assert all(r["archive"]["mission_id"] == "alpha" for r in archives)
+    assert all(
+        r["archive"]["previous_archive_digest"] == p["digest"]
+        for p, r in itertools.pairwise(archives)
+    )
+    assert all(
+        t.state.value in {"succeeded", "failed", "cancelled"}
+        for t in hosts[0][1].journal.list_tasks()
+    )
+
+
+@pytest.mark.parametrize(
+    ("settings", "elapsed", "state", "reason"),
+    [
+        ({"approved_until": BASE + 1}, 1, "PAUSED", "APPROVAL_EXPIRED"),
+        ({}, 864000, "COMPLETED", "TIME_LIMIT"),
+        ({"request_limit": 1}, 0, "COMPLETED", "REQUEST_LIMIT"),
+        ({"compute_limit": 0}, 0, "COMPLETED", "COMPUTE_LIMIT"),
+    ],
+)
+def test_v33_t31_admission_limits_block_new_work(tmp_path, settings, elapsed, state, reason):
+    worker, _, hosts, clock = _mission_fixture(tmp_path, **settings)
+    worker.signal("alpha", 1)
+    clock[0] += elapsed
+    assert not worker.tick()["executed"]
+    assert (worker.status("alpha")["state"], worker.status("alpha")["reason"]) == (state, reason)
+    assert _counts(hosts) == (0, 0, 0)
+
+
+def test_v33_t31_two_projects_are_isolated_and_fair(tmp_path):
+    worker, _, hosts, _ = _mission_fixture(tmp_path, projects=2)
+    for mid in ("beta", "alpha"):
+        for version in range(1, 4):
+            worker.signal(mid, version)
+    order = [worker.tick()["mission"] for _ in range(4)]
+    assert order[0] == "alpha" and "beta" in order[:3]
+    for name in ("beta", "alpha"):
+        assert worker.status(name)["rounds"] == order.count(name)
+    print("project order", order, _counts(hosts))
+
+
+def test_v33_t31_lease_takeover_needs_resume_and_rejects_stale_ticket(tmp_path):
+    from poc.scheduler.worker_loop import MissionWorker, WorkerRejected
+
+    worker, service, hosts, clock = _mission_fixture(tmp_path)
+    worker.signal("alpha", 1)
+    ticket = worker.claim()
+    other = MissionWorker(service, hosts, clock=lambda: clock[0])
+    with pytest.raises(WorkerRejected):
+        other.tick()
+    clock[0] += 7200
+    assert not other.tick()["executed"]
+    assert other.status("alpha")["state"] == "PAUSED"
+    with pytest.raises(WorkerRejected):
+        worker.dispatch(ticket)
+    assert _counts(hosts) == (1, 0, 0)
+    other.resume("alpha")
+    assert other.tick()["executed"]
+    assert other.status("alpha")["rounds"] == 1
+    with pytest.raises(WorkerRejected):
+        worker.tick()
+
+
+def test_v33_t31_crash_after_archive_does_not_repeat_work(tmp_path):
+    from poc.scheduler.worker_loop import MissionWorker, WorkerRejected
+
+    worker, service, hosts, clock = _mission_fixture(tmp_path)
+    worker.signal("alpha", 1)
+    ticket = worker.claim()
+    worker.dispatch(ticket)
+    counts = _counts(hosts)
+    assert counts[2] == 1
+    clock[0] += 7200
+    other = MissionWorker(service, hosts, clock=lambda: clock[0])
+    assert not other.tick()["executed"]
+    assert other.status("alpha")["state"] == "PAUSED"
+    with pytest.raises(WorkerRejected):
+        worker.commit(ticket)
+    other.resume("alpha")
+    assert other.status("alpha")["rounds"] == 1
+    assert not other.tick()["executed"]
+    assert _counts(hosts) == counts
+
+
+@pytest.mark.parametrize("stop", ["global", "project"])
+def test_v33_t31_stop_wins_after_claim_before_dispatch(tmp_path, stop):
+    from poc.scheduler.worker_loop import WorkerRejected
+
+    worker, _, hosts, _ = _mission_fixture(tmp_path)
+    worker.signal("alpha", 1)
+    ticket = worker.claim()
+    if stop == "global":
+        hosts[0][1].control.stop(actor="OPERATOR", reason="fixture stop")
+    else:
+        worker.stop("alpha")
+    with pytest.raises(WorkerRejected):
+        worker.dispatch(ticket)
+    assert not worker.tick()["executed"]
+    assert worker.status("alpha")["state"] == "STOPPED"
+    assert _counts(hosts) == (1, 0, 0)
+
+
+def test_v33_t31_data_binding_and_signal_identity(tmp_path):
+    from poc.scheduler.worker_loop import WorkerRejected
+
+    worker, _, hosts, _ = _mission_fixture(tmp_path)
+    for bad in (0, True, 5, -1):
+        with pytest.raises(WorkerRejected):
+            worker.signal("alpha", bad)
+    worker.signal("alpha", 1)
+    root = hosts[0][1].root
+    csv = next(root.glob("*.csv"))
+    csv.write_bytes(csv.read_bytes() + b"\n")
+    assert not worker.tick()["executed"]
+    assert worker.status("alpha")["state"] == "PAUSED"
+    assert _counts(hosts) == (0, 0, 0)
+
+
+def test_v33_t31_reserve_revision_before_new_model_work(tmp_path):
+    from poc.scheduler.worker_loop import MissionWorker, WorkerPolicy
+    from scripts.mission_worker_host import prepare
+
+    service, hosts = prepare(tmp_path, initialize=True)
+    csv = next(hosts[0][1].root.glob("*.csv"))
+    lines = csv.read_text(encoding="utf-8").splitlines()
+    for pos, price in enumerate((20, 10, 5), 5):
+        day, symbol, *_ = lines[pos].split(",")
+        lines[pos] = f"{day},{symbol},{price},{price},{price},{price},100"
+    csv.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    worker = MissionWorker(service, hosts, clock=lambda: BASE)
+    worker.register("alpha", WorkerPolicy(BASE + 100, compute_limit=3))
+    for version in (1, 2):
+        worker.signal("alpha", version)
+    assert worker.tick()["executed"]
+    assert service.archive("alpha")["archives"][0]["archive"]["reason"] == "BACKTEST_LOSS"
+    counts = _counts(hosts)
+    assert worker.status("alpha")["reason"] == "COMPUTE_LIMIT"
+    assert not worker.tick()["executed"]
+    assert _counts(hosts) == counts
+
+
+def test_v33_t31_inbox_conflict_blocks_before_dispatch(tmp_path):
+    from poc.events.store import OutboxStore
+    from poc.scheduler.task_wakeup import MissionWakeups
+
+    worker, _, hosts, _ = _mission_fixture(tmp_path)
+    worker.signal("alpha", 1)
+    window = worker.status("alpha")["windows"][0]
+    with hosts[0][1].journal.engine.begin() as conn:
+        event = MissionWakeups.read(conn, "alpha", 1, window)
+        assert OutboxStore.consume_once(conn, MissionWakeups.consumer, event, lambda *_: None)
+    assert not worker.tick()["executed"]
+    assert worker.status("alpha")["state"] == "PAUSED"
+    assert _counts(hosts) == (0, 0, 0)
+
+
+def test_v33_t31_pending_unknown_cannot_replay(tmp_path, monkeypatch):
+    from poc.research.mission_service import MissionService
+    from poc.scheduler.worker_loop import WorkerRejected
+
+    worker, _, hosts, _ = _mission_fixture(tmp_path)
+    worker.signal("alpha", 1)
+
+    def interrupted(self, mid):
+        raise RuntimeError("unknown disposition")
+
+    monkeypatch.setattr(MissionService, "tick", interrupted)
+    with pytest.raises(RuntimeError, match="unknown disposition"):
+        worker.tick()
+    assert worker.status("alpha")["state"] == "PAUSED"
+    with pytest.raises(WorkerRejected):
+        worker.resume("alpha")
+    assert not worker.tick()["executed"]
+    assert _counts(hosts) == (1, 0, 0)
+
+
+@pytest.mark.parametrize(
+    ("limits", "reason"),
+    [
+        ({"no_information_limit": 2}, "NO_INFORMATION_LIMIT"),
+        ({"repeat_limit": 1, "no_information_limit": 4}, "REPEAT_LIMIT"),
+    ],
+)
+def test_v33_t31_bounded_no_information(tmp_path, monkeypatch, limits, reason):
+    from dataclasses import replace
+
+    from scripts import mission_worker_host
+
+    mock = mission_worker_host._v2_mock
+
+    def wait(request, messages):
+        response = mock(request, messages)
+        if request.role.value != "A00":
+            return response
+        doc = json.loads(response.summary)
+        doc.update(
+            action="WAIT_NEW_DATA",
+            selected_ref=None,
+            expected_information=0.0,
+            rejected_reasons={
+                key: {"code": "LOWER_NOVELTY", "detail": "No new information"}
+                for key in doc["alternatives"]
+            },
+        )
+        return replace(response, summary=json.dumps(doc, separators=(",", ":")))
+
+    monkeypatch.setattr(mission_worker_host, "_v2_mock", wait)
+    worker, _, hosts, _ = _mission_fixture(tmp_path, **limits)
+    for version in (1, 2, 3):
+        worker.signal("alpha", version)
+    assert worker.tick()["executed"]
+    assert worker.tick()["executed"]
+    status = worker.status("alpha")
+    assert (status["state"], status["reason"], status["successful"]) == ("PAUSED", reason, 0)
+    counts = _counts(hosts)
+    assert not worker.tick()["executed"]
+    assert _counts(hosts) == counts and counts[1:] == (4, 2)
+
+
+def test_v33_t31_registration_reserves_mission_before_first_signal(tmp_path):
+    from poc.research.mission_service import MissionServiceError
+
+    worker, service, hosts, _ = _mission_fixture(tmp_path, rounds=2)
+    spec = hosts[0][0]
+    with pytest.raises(MissionServiceError):
+        service.start(spec)
+    worker.stop("alpha")
+    with pytest.raises(MissionServiceError):
+        service.for_worker(lambda *_: None).start(spec)
+    assert _counts(hosts) == (0, 0, 0)
+
+
+def test_v33_t31_lost_worker_cannot_resume_current_session(tmp_path):
+    from poc.scheduler.worker_loop import MissionWorker, WorkerRejected
+
+    worker, service, hosts, clock = _mission_fixture(tmp_path)
+    assert not worker.tick()["executed"]
+    clock[0] += 7200
+    other = MissionWorker(service, hosts, clock=lambda: clock[0])
+    assert not other.tick()["executed"]
+    with pytest.raises(WorkerRejected):
+        worker.resume("alpha")
+    assert other.status("alpha")["state"] == "PAUSED"
+    assert _counts(hosts) == (0, 0, 0)
+
+
+def test_v33_t31_rejection_limit_is_distinct_from_unsettled_work(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from scripts import mission_worker_host
+
+    original = mission_worker_host._v2_mock
+
+    def decline(request, messages):
+        answer = original(request, messages)
+        if request.role.value == "A04":
+            doc = json.loads(answer.summary)
+            doc["entry"][0] = "unknown"
+            return replace(answer, summary=json.dumps(doc, separators=(",", ":")))
+        return answer
+
+    monkeypatch.setattr(mission_worker_host, "_v2_mock", decline)
+    worker, service, hosts, _ = _mission_fixture(tmp_path, rejection_limit=1)
+    for version in (1, 2):
+        worker.signal("alpha", version)
+    assert worker.tick()["executed"]
+    state = worker.status("alpha")
+    assert service.archive("alpha")["archives"][0]["archive"]["reason"] == "STRATEGY_REJECTED"
+    assert (state["state"], state["reason"], state["rejections"], state["successful"]) == (
+        "FAILED",
+        "REJECTION_LIMIT",
+        1,
+        0,
+    )
+    before = _counts(hosts)
+    assert not worker.tick()["executed"] and _counts(hosts) == before == (10, 4, 1)
+
+
+def test_v33_t31_budget_refusal_precedes_request_reservation(tmp_path):
+    from dataclasses import replace
+
+    from poc.scheduler.worker_loop import MissionWorker, WorkerPolicy
+    from scripts.mission_worker_host import prepare
+
+    service, hosts = prepare(tmp_path, initialize=True)
+    spec, scope = hosts[0]
+    spec = replace(spec, limits=replace(spec.limits, model_calls_per_round=1))
+    worker = MissionWorker(service, ((spec, scope),), clock=lambda: BASE)
+    worker.register("alpha", WorkerPolicy(BASE + 100))
+    worker.signal("alpha", 1)
+    assert worker.tick()["executed"]
+    status = worker.status("alpha")
+    assert (status["state"], status["reason"], status["requests"]) == (
+        "FAILED",
+        "BUDGET_EXHAUSTED",
+        1,
+    )
+    assert _counts(hosts) == (10, 1, 1)
+
+
+@pytest.mark.parametrize("column", ["status", "prompt_digest", "reserved_units"])
+def test_v33_t31_reconciliation_requires_original_settlement(tmp_path, column):
+    from poc.scheduler.worker_loop import WorkerRejected
+
+    worker, _, hosts, _ = _mission_fixture(tmp_path)
+    worker.signal("alpha", 1)
+    ticket = worker.claim()
+    worker.dispatch(ticket)
+    worker.release()
+    value = {"status": "RESERVED", "prompt_digest": "a" * 64, "reserved_units": 1}[column]
+    with worker.engine.begin() as conn:
+        conn.exec_driver_sql(f"UPDATE aqs_v33_role_calls SET {column}=? WHERE role='A01'", (value,))
+    from poc.scheduler.worker_loop import MissionWorker
+
+    fresh = MissionWorker(worker.service, hosts, clock=lambda: BASE)
+    with pytest.raises(WorkerRejected):
+        fresh.resume("alpha")
+    state = fresh.status("alpha")
+    assert (state["state"], state["rounds"]) == ("PAUSED", 0)
+    assert _counts(hosts) == (10, 5, 1)

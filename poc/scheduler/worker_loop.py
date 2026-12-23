@@ -18,6 +18,16 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 
 from poc.chat.task_execution import LocalTaskRunner, TaskExecutionTick
+from poc.scheduler.mission_worker import MissionWorker, WorkerPolicy, WorkerRejected
+
+__all__ = [
+    "LocalTaskLoop",
+    "LocalTaskLoopRejected",
+    "LoopStatus",
+    "MissionWorker",
+    "WorkerPolicy",
+    "WorkerRejected",
+]
 
 
 class LocalTaskLoopRejected(ValueError):

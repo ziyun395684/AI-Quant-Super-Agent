@@ -159,3 +159,21 @@ LAB 的冻结、策略与回测阶段 SHALL 校验当前任务对应的成功上
 #### Scenario: 非法输出或失败角色被拒绝且不写入
 - **WHEN** 模型返回非 JSON、多余字段、空/超长/含换行 `claim`，或角色未配置、停用、调用失败、会话已关闭
 - **THEN** 拒绝生成且讨论中不新增任何发言
+
+### Requirement: Offline stock Missions wait for authorized windows
+The LAB_OFFLINE worker SHALL persist a Mission approval and its window allocation together. It SHALL accept only bounded synthetic stock MOCK work. An event identifies one immutable window and due time. A tick SHALL dispatch at most one new round, and the scheduler SHALL age waiting research projects within their priority class. Ordinary two-round entry points retain their previous limit.
+
+#### Scenario: Idle and out-of-order notifications
+- **WHEN** no new window is due for seven virtual days, or a later version arrives before its predecessor
+- **THEN** the worker makes no research tasks or model requests until the missing authorized version is due
+- **AND** duplicate deliveries have no extra effect, and ordered deliveries can produce more than two linked rounds without changing the approved scope.
+
+#### Scenario: Stop, expiry or unavailable resources
+- **WHEN** a stop, changed authority, exhausted budget, deadline or repeated lack of information prevents further work
+- **THEN** the worker records a reason, blocks new work and distinguishes idle or paused Missions from completed, failed or stopped Missions
+- **AND** a NO_OP does not count as a successful evaluation.
+
+#### Scenario: Explicit recovery
+- **WHEN** another worker takes over a previously active session
+- **THEN** it pauses outstanding work, rejects the previous lease generation, and requires explicit authorization to resume
+- **AND** it reconciles a completed round against the ordered archives and settled request records before confirming the delivery. An uncertain action is never automatically resubmitted.

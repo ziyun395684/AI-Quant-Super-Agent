@@ -31,7 +31,21 @@ from poc.research import opportunity_search, opportunity_usage, strategy_spec_v2
 from poc.research.hypothesis_contract import nominated_opportunities
 from poc.research.mission_spec import MissionLimits
 from poc.scheduler.agent_roster import AgentId
-from poc.scheduler.task_requests import failure_result
+from poc.scheduler.task_requests import MAX_WORKER_ROUNDS, failure_result
+
+WORKER_WAITS = frozenset({"A00_NO_OP", "A00_WAIT_NEW_DATA", "NO_OPPORTUNITY"})
+
+
+def waiting_for_window(archive):
+    return (
+        archive.get("worker_bound") is True
+        and archive["terminal_status"] == "NO_OP"
+        and archive["reason"] in WORKER_WAITS
+    )
+
+
+def preceding_strategy(archive):
+    return archive.get("carried_strategy") if waiting_for_window(archive) else archive["strategy"]
 
 
 def _digest(value):
@@ -63,7 +77,8 @@ def check_window(archive, parent):
     oos = _dates(window["oos"])
     _require(window["cutoff"] == window["train"][-1] and train[-1] < oos[0], "train/OOS split")
     if parent is not None:
-        _require(archive["round_no"] == 2 and parent["round_no"] == 1, "parent round")
+        _require(archive["round_no"] == parent["round_no"] + 1, "parent round")
+        _require(archive.get("worker_bound") == parent.get("worker_bound"), "dispatch owner")
         _require(archive["previous_archive_digest"] == _digest(parent), "parent digest")
         for key in (
             "mission_id",
@@ -271,11 +286,12 @@ def _check_stage_evidence(archive, nodes, calls):
 
     # A rejected first proposal has no version to compare. A completed parent
     # does, including on a fresh topic where no revision probe is needed.
-    second = archive["round_no"] == 2
-    reason = context["parent_reason"] if second else None
-    if second:
-        _require(reason in ("", "BACKTEST_LOSS", "STRATEGY_REJECTED"), "parent decision")
-        _require(bool(reason) == revising, "revision action")
+    followup = archive["round_no"] > 1
+    reason = context["parent_reason"] if followup else None
+    resumed = archive.get("worker_bound") is True and reason in WORKER_WAITS
+    if followup:
+        _require(resumed or reason in ("", "BACKTEST_LOSS", "STRATEGY_REJECTED"), "parent decision")
+        _require((bool(reason) and not resumed) == revising, "revision action")
         _require(
             (context.get("parent_feedback") or {}).get("reason")
             == ("BACKTEST_LOSS" if reason == "BACKTEST_LOSS" else None),
@@ -283,7 +299,9 @@ def _check_stage_evidence(archive, nodes, calls):
         )
     else:
         _require(not revising and context["parent_topic"] is None, "first proposal")
-    prior = second and reason != "STRATEGY_REJECTED"
+    prior = followup and reason != "STRATEGY_REJECTED"
+    if resumed:
+        prior = calls.get("A04", {}).get("context", {}).get("parent_version") is not None
     fields(prior and ("strategy" in done or probe), "parent_artifact_digest")
     if "A04" in calls:
         request = calls["A04"]
@@ -293,7 +311,11 @@ def _check_stage_evidence(archive, nodes, calls):
             request["refs"] == [archive["hypothesis_key"]]
             and proposal["hypothesis"] == archive["hypothesis"]
             and proposal["symbol"] == offer["symbol"]
-            and (type(version) is int and version == 1 if prior else version is None),
+            and (
+                type(version) is int and 1 <= version < archive["round_no"]
+                if prior
+                else version is None
+            ),
             "A04 proposal",
         )
         if prior and revising:
@@ -311,9 +333,26 @@ def _check_stage_evidence(archive, nodes, calls):
 
 def _check_limits(archive):
     limits = MissionLimits(**archive["limits"])
+    worker = archive.get("worker_bound") is True
+    if worker:
+        _require(
+            archive["model_source"] == "MOCK"
+            and archive["scope"] == "LAB_OFFLINE"
+            and limits.cost_minor == 0,
+            "worker scope",
+        )
     required_runs = limits.rounds + (2 if needs_revision_probe(archive) else 0)
+    if worker and "exploration" not in archive:
+        spent = archive["prior_probe_runs"]
+        _require(
+            type(spent) is int
+            and spent % 2 == 0
+            and 0 <= spent <= 2 * max(0, archive["round_no"] - 2),
+            "prior probe allowance",
+        )
+        required_runs += spent
     _require(
-        archive["round_no"] <= limits.rounds <= 2
+        archive["round_no"] <= limits.rounds <= (MAX_WORKER_ROUNDS if worker else 2)
         and limits.concurrency == 1
         and limits.wall_seconds >= 60 * limits.rounds
         and limits.max_compute_runs >= required_runs,
@@ -679,6 +718,8 @@ def _check_failed_call(archive, node, calls):
         and calls["A00"]["context"]["parent_reason"] == "BACKTEST_LOSS"
     ):
         required = archive["round_no"] + 2
+        if archive.get("worker_bound") is True:
+            required = archive["limits"]["rounds"] + archive["prior_probe_runs"] + 2
     else:
         required = 0
     if required > archive["limits"]["max_compute_runs"]:
@@ -1042,6 +1083,10 @@ def check_parent(archive, parent):
     calls = {call["role"]: call for call in archive["role_calls"]}
     previous = archive["previous_archive_digest"]
     decision = calls.get("A00", {}).get("context", {})
+    if "carried_strategy" in archive:
+        _require(waiting_for_window(archive) and number > 1, "carried version")
+    if parent is not None and waiting_for_window(archive):
+        _require(archive.get("carried_strategy") == preceding_strategy(parent), "carried strategy")
     if number == 1:
         _require(
             "parent_ref" not in decision and "parent_feedback" not in decision, "first decision"
@@ -1058,10 +1103,18 @@ def check_parent(archive, parent):
         _require(previous in calls["A02"]["refs"], "A02 parent")
     if parent is None:
         return
+    if archive.get("worker_bound") is True and "exploration" not in archive:
+        _require(
+            archive["prior_probe_runs"]
+            == parent["prior_probe_runs"] + 2 * int(needs_revision_probe(parent)),
+            "prior probes",
+        )
     reason = parent["reason"]
     eligible = (
-        parent["terminal_status"] == "BACKTESTED" and reason in ("", "BACKTEST_LOSS")
-    ) or can_repair_strategy(parent)
+        (parent["terminal_status"] == "BACKTESTED" and reason in ("", "BACKTEST_LOSS"))
+        or can_repair_strategy(parent)
+        or waiting_for_window(parent)
+    )
     _require(eligible, "parent continuation")
     if "A00" in calls:
         _require(
@@ -1071,13 +1124,13 @@ def check_parent(archive, parent):
         )
         if decision.get("parent_topic") is not None:
             _require(decision["parent_topic"] == parent["decision"]["selected_ref"], "parent topic")
-    if reason and "A02" in calls:
+    if reason and not waiting_for_window(parent) and "A02" in calls:
         _require(
             calls["A02"]["context"]["parent_hypothesis"] == parent["hypothesis"],
             "parent hypothesis",
         )
     strategy = archive["strategy"]
-    prior = parent["strategy"]
+    prior = preceding_strategy(parent)
     if strategy:
         _require(
             strategy["parent_version"] == (prior["version"] if prior else None), "parent version"
@@ -1252,7 +1305,7 @@ def check_lineage(archive, parent, *, historical):
             strategy["parent_version"] if strategy else call["context"].get("parent_version")
         )
         if parent is not None:
-            actual = (parent.get("strategy") or {}).get("artifact_digest")
+            actual = (preceding_strategy(parent) or {}).get("artifact_digest")
             _require(historical or parent_digest == actual, "parent artifact")
             parent_digest = actual
         if not historical:
@@ -1260,8 +1313,8 @@ def check_lineage(archive, parent, *, historical):
                 _require(parent_digest is None, "unexpected parent artifact")
             else:
                 _require(
-                    number == 2
-                    and parent_version == 1
+                    type(parent_version) is int
+                    and 1 <= parent_version < number
                     and re.fullmatch("[0-9a-f]{64}", parent_digest),
                     "revision parent",
                 )

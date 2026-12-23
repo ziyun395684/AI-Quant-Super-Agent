@@ -27,6 +27,7 @@ from poc.scheduler.task_state import TransitionDenied
 
 __all__ = [
     "LAB_TASK_PREFIX",
+    "MAX_WORKER_ROUNDS",
     "MISSION_NODE_KIND",
     "MISSION_NODE_SCHEMA",
     "Handoff",
@@ -56,6 +57,7 @@ _MAX_PATH = 512
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 
 LAB_TASK_PREFIX = "lab-"
+MAX_WORKER_ROUNDS = 16
 MISSION_NODE_KIND = "v33_mission_node"
 MISSION_NODE_SCHEMA = "MissionNode.v1"
 _MISSION_NODE_FIELDS = frozenset(
@@ -456,7 +458,7 @@ def validate_mission_node(task_id: str, payload: Mapping[str, Any]) -> tuple[Any
         raise TaskRequestRejected("unsupported mission node contract")
     if not isinstance(payload["mission_id"], str) or _SOURCE_ID.fullmatch(payload["mission_id"]) is None:
         raise TaskRequestRejected("invalid mission id")
-    if type(payload["round_no"]) is not int or not 1 <= payload["round_no"] <= 2:
+    if type(payload["round_no"]) is not int or not 1 <= payload["round_no"] <= MAX_WORKER_ROUNDS:
         raise TaskRequestRejected("invalid mission round")
     if type(payload["seq"]) is not int or not 1 <= payload["seq"] <= 16:
         raise TaskRequestRejected("invalid mission node sequence")

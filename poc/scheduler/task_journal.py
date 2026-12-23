@@ -196,8 +196,10 @@ class SyntheticTaskJournal:
             self._append(conn, key, task, "created")
         return task
 
-    def list_tasks(self) -> list[Task]:
-        with self._engine.connect() as conn:
+    def list_tasks(self, *, connection: Connection | None = None) -> list[Task]:
+        if connection is not None and connection.engine is not self._engine:
+            raise TransitionDenied("task list requires the journal engine")
+        with self._engine.connect() if connection is None else nullcontext(connection) as conn:
             keys = conn.execute(select(_tasks.c.task_key)).scalars().all()
             tasks = [self._load(conn, key) for key in keys]
         return sorted(tasks, key=lambda task: task.task_id)

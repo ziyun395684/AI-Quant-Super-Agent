@@ -61,6 +61,7 @@ from poc.research.strategy_spec_v2 import (
     validate_strategy_spec,
 )
 from poc.scheduler.agent_roster import AgentId
+from poc.scheduler.task_requests import MAX_WORKER_ROUNDS
 from poc.security.control import SafetyControl
 
 SCHEMA = "ResearchRole.v2"
@@ -414,7 +415,7 @@ class RoleRequestV2:
         if (
             not all(_identifier(value) for value in (self.mission_id, self.task_id, self.call_id))
             or type(self.round_no) is not int
-            or not 1 <= self.round_no <= 2
+            or not 1 <= self.round_no <= MAX_WORKER_ROUNDS
             or type(self.role) is not AgentId
             or self.role not in ROLES
             or type(self.refs) is not tuple
@@ -531,7 +532,7 @@ class V2CallLedger:
 
     def __init__(
         self, control: SafetyControl, *, fence: int, mission_id: str, limits: MissionLimits,
-        legacy_claims: bool = False,
+        legacy_claims: bool = False, worker_bound: bool = False,
     ) -> None:
         if control.engine.dialect.name != "sqlite" or not _identifier(mission_id):
             raise ResearchRoleV2Rejected("V2 requires SQLite and a host-issued mission id")
@@ -539,6 +540,7 @@ class V2CallLedger:
             raise ResearchRoleV2Rejected("V2 ledger requires MissionLimits")
         self._control, self._fence, self._mission, self._limits = control, fence, mission_id, limits
         self._legacy_claims = legacy_claims
+        self._worker_bound = worker_bound
 
     @contextmanager
     def _authority(self) -> Iterator[Connection]:
@@ -581,7 +583,10 @@ class V2CallLedger:
     ) -> None:
         if (
             type(round_no) is not int
-            or not 1 <= round_no <= 2
+            or not 1 <= round_no <= (
+                min(self._limits.rounds, MAX_WORKER_ROUNDS)
+                if self._worker_bound and model_source == "MOCK" else 2
+            )
             or type(role) is not AgentId
             or role not in MODEL_ROLES
             or not all(_identifier(value) for value in (call_id, task_id, model))
@@ -787,13 +792,15 @@ class MockResearchRolesV2:
         mock: V2MockFixture,
         explore: bool = True,
         guard: Callable[[], None] | None = None,
+        worker_bound: bool = False,
     ) -> None:
         self._guard = guard
         self._explore = explore
         if not callable(mock):
             raise ResearchRoleV2Rejected("explicit V2 mock fixture required")
         self._ledger = V2CallLedger(
-            control, fence=fence, mission_id=mission_id, limits=limits, legacy_claims=not explore
+            control, fence=fence, mission_id=mission_id, limits=limits, legacy_claims=not explore,
+            worker_bound=worker_bound and guard is not None,
         )
         self._mission, self._mock = mission_id, mock
 
