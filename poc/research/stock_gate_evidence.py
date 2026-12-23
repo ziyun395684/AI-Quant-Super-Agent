@@ -256,10 +256,12 @@ def review_lock(scope, audit):
 class _ReviewedReplay(StockReplay):
     """Take the veto lock inside each actual step and finish before T25 commits."""
 
-    def __init__(self, args, scope, audit):
+    def __init__(self, args, scope, audit, mission_check):
+        if not callable(mission_check):
+            raise TypeError("stock replay requires mission authority")
         self._scope = scope
         self._audit = audit
-        super().__init__(*args)
+        super().__init__(*args, mission_check=mission_check)
 
     @contextmanager
     def _active(self, lease):
@@ -267,8 +269,8 @@ class _ReviewedReplay(StockReplay):
             yield state
 
 
-def _execute(args, candidate, fence, check, scope, audit):
-    with closing(_ReviewedReplay(args, scope, audit)) as replay:
+def _execute(args, candidate, fence, check, scope, audit, mission_check):
+    with closing(_ReviewedReplay(args, scope, audit, mission_check)) as replay:
         if _identity(replay.plan.header) != _identity(candidate):
             raise ValueError("replay identity mismatch")
         check()
@@ -283,12 +285,16 @@ def _execute(args, candidate, fence, check, scope, audit):
         return result
 
 
-def replay_evidence(scope, number, candidate, audit, *, execute, fence=None, check=None):
+def replay_evidence(
+    scope, number, candidate, audit, *, execute, fence=None, check=None, mission_check=None
+):
     db = _replay_db(scope, number)
     args = scope.journal, scope.store, db, candidate["task_id"]
     if audit["decision"] != "INCONCLUSIVE" or audit["candidate"] != digest(candidate):
         raise ValueError("unreviewed replay candidate")
-    result = _execute(args, candidate, fence, check, scope, audit) if execute else None
+    result = (
+        _execute(args, candidate, fence, check, scope, audit, mission_check) if execute else None
+    )
     if not db.is_file():
         raise ValueError("missing stock replay")
     with (

@@ -72,6 +72,16 @@ def _dimensions(metrics, stress, policy):
 
 
 def _fold(fold, policy, *, limit):
+    return {
+        "fold": fold["fold"],
+        "outer_id": fold["outer_id"],
+        "version": fold["version"],
+        **fold_evidence(fold, policy, limit=limit),
+    }
+
+
+def fold_evidence(fold, policy, *, limit):
+    """Derive descriptive evidence solely from sealed account and diagnostic rows."""
     score = fold["score"]
     metrics = account_metrics(
         score, periods_per_year=policy["periods_per_year"], annual_rf_bps=policy["annual_rf_bps"]
@@ -118,9 +128,6 @@ def _fold(fold, policy, *, limit):
         context={"source_digest": fold["version"], "evidence_refs": [fold["outer_id"]]},
     )
     return {
-        "fold": fold["fold"],
-        "outer_id": fold["outer_id"],
-        "version": fold["version"],
         "metrics": metrics,
         "stress": stress,
         "dimensions": dims,

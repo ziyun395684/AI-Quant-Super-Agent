@@ -1,6 +1,7 @@
 """Read-only T26 projection of a sealed LAB stock backtest for A07 and A06."""
 
 import json
+from copy import deepcopy
 from datetime import datetime
 from fractions import Fraction
 from hashlib import sha256
@@ -8,7 +9,7 @@ from pathlib import Path
 
 from poc.backtest.lab_stock_evaluation import EVALUATION_VERSION
 from poc.backtest.local_daily_close import close_ticks
-from poc.backtest.stock_assessment import _fold
+from poc.backtest.stock_assessment import _fold, fold_evidence
 from poc.backtest.stock_metric_dictionary import VERSION
 from poc.data.synthetic_ohlcv import FrozenOHLCVStore
 from poc.replay.stock_plan import _read_only_task
@@ -185,18 +186,19 @@ def _assessment(ledger, archive, identity):
     diagnostics = {d["kind"]: _diagnostic(d) for d in ledger["diagnostics"]}
     policy = stock_assessment_policy(EVALUATION_VERSION, tuple(diagnostics), VERSION)
     version = identity["strategy_digest"]
-    assessment = _fold(
-        {
-            "fold": archive["round_no"],
-            "outer_id": identity["attempt_id"],
-            "version": version,
-            "score": score,
-            "fits": [{"version": version, "result": ledger["training"]}],
-            "diagnostics": diagnostics,
-        },
-        policy,
-        limit=False,
-    )
+    binding = {"fold": archive["round_no"], "outer_id": identity["attempt_id"], "version": version}
+    fold = {
+        **binding,
+        "score": score,
+        "fits": [{"version": version, "result": ledger["training"]}],
+        "diagnostics": diagnostics,
+    }
+    # Treat the evaluator's return as a receipt. Rebuild its evidence from the
+    # original accounts, never from returned labels or a second OOS execution.
+    assessment = _fold(deepcopy(fold), deepcopy(policy), limit=False)
+    expected = {**binding, **fold_evidence(fold, policy, limit=False)}
+    if encode(assessment) != encode(expected):
+        raise ValueError("stock assessment does not match the sealed trial and account")
     enhanced = evaluation["stock_evaluation"]
     return {
         **{

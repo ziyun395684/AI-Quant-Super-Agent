@@ -25,7 +25,7 @@ def _now():
 class StockReplay:
     """One independent account per task, fenced by both the live control and a lease."""
 
-    def __init__(self, journal, store, replay_database, task_id):
+    def __init__(self, journal, store, replay_database, task_id, *, mission_check=None):
         self.source = Path(journal.engine.url.database).resolve()
         self.db = Path(replay_database).resolve()
         self.store = store
@@ -34,7 +34,7 @@ class StockReplay:
         self.plan = self._read()
         self.run_id = "SYNTH-STOCK-" + self.plan.digest[:36].upper()
         self.account_id = "SYNTH-ACCOUNT-" + self.plan.digest[:36].upper()
-        self.gate = StockGate(journal.engine, self.db)
+        self.gate = StockGate(journal.engine, self.db, mission_check=mission_check)
         self.runtime = SyntheticReplayRuntime(self.db)
 
     def _separate(self):

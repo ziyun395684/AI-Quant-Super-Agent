@@ -1,6 +1,6 @@
 """Fence a local nonblind stock replay with the task host's actual control state."""
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -55,7 +55,14 @@ def _check_mode(source: Connection) -> None:
 class StockGate:
     """Serialize control changes against the complete atomic result write."""
 
-    def __init__(self, source_engine: Engine, replay_database: Path) -> None:
+    def __init__(
+        self,
+        source_engine: Engine,
+        replay_database: Path,
+        *,
+        mission_check: Callable[[Connection], None] | None = None,
+    ) -> None:
+        self._mission_check = mission_check
         self._control = SafetyControl(source_engine, services=("scheduler",))
         self._journal = SimulatedOrderJournal(self._control)
         self._source = Path(source_engine.url.database or "").resolve()
@@ -95,6 +102,9 @@ class StockGate:
             source.exec_driver_sql("BEGIN IMMEDIATE")
             self._control.assert_allowed(source, fencing_token)
             _check_mode(source)
+            # The mission pause path serializes on this same physical lock.
+            if self._mission_check is not None:
+                self._mission_check(source)
             # Always commit (or roll back) the result before releasing the source
             # lock. The authority is never initialized, mutated or resumed here.
             with self._engine.begin() as result:
@@ -103,5 +113,9 @@ class StockGate:
                 _ORDER_METADATA.create_all(result)
                 tx = self._journal._effects(source, result, fencing_token)
                 yield tx
+                # Wall and dispatch deadlines can expire during an otherwise
+                # authorized write. Raise inside the result transaction.
+                if self._mission_check is not None:
+                    self._mission_check(source)
                 if not driver.in_transaction or not tx.conn.in_transaction:
                     raise SimulatedOrderUnavailable("stock replay transaction ended early")

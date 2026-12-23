@@ -105,7 +105,7 @@ if (Test-Path .\tools\aqs_v33\check_plan.py) { python .\tools\aqs_v33\check_plan
 | T23 | DEV | T19 T20 T22 | PASS | fx1-261223-0843 | [补齐 R2-01 的跨角色调度缺口](#v33-t23) |
 | T24 | DEV | T22 | PASS | fix1-261223-1454 | [让独立复核能发现共同错误](#v33-t24) |
 | T25 | DEV | T15 T21 | PASS | fx1-261223-1249 | [将历史回放接入独立时钟和账户恢复](#v33-t25) |
-| T26 | DEV | T23 T24 T25 | RECHECK | - | [完成 R2-11S 股票增强闭环](#v33-t26) |
+| T26 | DEV | T23 T24 T25 | PASS | fix1-261223-1454 | [完成 R2-11S 股票增强闭环](#v33-t26) |
 | T27 | DEV | T19 T20 T21 T22 | RECHECK | - | [预注册四组研究对照与负对照](#v33-t27) |
 | T28 | REAL | T18 T26 T27 | PENDING | - | [实测 AI 与记忆的增量价值](#v33-t28) |
 | T29 | HOST | T24 T26 | PENDING | - | [让实际研究进程与独立盲域真正隔离](#v33-t29) |

@@ -8,6 +8,7 @@ from time import time
 from sqlalchemy import inspect
 
 from poc.research.lab_strategy import encode
+from poc.research.mission_service import _ModeBoundControl
 from poc.research.stock_gate_evidence import (
     _replay_db,
     _source,
@@ -30,14 +31,22 @@ def _clock():
     return int(time())
 
 
+def _runnable(service, spec, scope, row, conn):
+    current = service._row(conn, spec.mission_id)
+    if current is None or current.reason or current.paused or current.busy:
+        raise ValueError("stock mission unavailable")
+    service._match(current, spec, scope)
+    if any(
+        getattr(current, key) != getattr(row, key) for key in ("started", "fence", "mode_revision")
+    ):
+        raise ValueError("stock mission authority changed")
+
+
 @contextmanager
 def _authority(service, spec, scope, row):
     runner = service._runner(spec, scope, row)
     with runner._authority() as conn:
-        current = service._row(conn, spec.mission_id)
-        service._match(current, spec, scope)
-        if current.reason or current.paused or current.busy:
-            raise ValueError("stock mission unavailable")
+        _runnable(service, spec, scope, row, conn)
         yield conn
 
 
@@ -262,6 +271,17 @@ def _dispatch(service, spec, scope, row, entry, facts):
         graph.require_dispatch(mission, now=_clock())
         return _authority(service, spec, scope, row)
 
+    control = _ModeBoundControl(
+        scope.control, row.mode_revision, started=row.started, wall_seconds=spec.limits.wall_seconds
+    )
+
+    def replay_authority(conn):
+        # Reuse StockGate's locked source connection. A second BEGIN IMMEDIATE
+        # here would block behind our own transaction.
+        graph.require_dispatch(mission, now=_clock())
+        control.assert_allowed(conn, row.fence)
+        _runnable(service, spec, scope, row, conn)
+
     def check():
         with guard():
             pass
@@ -297,6 +317,7 @@ def _dispatch(service, spec, scope, row, entry, facts):
                     execute=True,
                     fence=row.fence,
                     check=check,
+                    mission_check=replay_authority,
                 )
             _authorized(service, spec, scope, row)
             return _receipt(name, facts, evidence, reason, spec.limits.rounds)
