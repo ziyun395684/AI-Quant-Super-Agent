@@ -38,3 +38,5 @@
 - [ ] 7.2 PARTIAL (M11/M04/M15, M17-V deadline): protected independent review and L2/L3 activation, transitive live asset lineage, full cross-market structured experience/DTO and feedback actions including resource exhaustion and fee/data/overfit-specific decisions remain unverified. Revalidate with protected review, expanded market-specific mission and budget authorities; no automatic activation or vendor import. O-04 native selected; complete FMM-01–06 and optional FM-06 not claimed.
 
 - [x] V3.3 T33 合成股票 DEV。A06 审核、双时钟及有效血缘限制能力包。撤销、过期和反例传播到待复查与已发布版本，失败记录不充当成功知识。待主审。[本地收据](../../../artifacts/v33/T33/dev-261223-1932/result.json)
+
+- [x] V3.3 T33-FIX1 合成股票 DEV。首次冻结发现直接或上游过期，拒绝后保留失效、队列与执行时钟。传播或时钟漏写时整体回滚。待主审。[本地收据](../../../artifacts/v33/T33/fix1-261223-2010/result.json)

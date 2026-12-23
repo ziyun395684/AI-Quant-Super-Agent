@@ -43,3 +43,8 @@ The offline LAB SHALL use the research cutoff, actual review, live execution clo
 - **WHEN** an upstream observation is no longer valid
 - **THEN** pending packages SHALL require review, dependent work SHALL be blocked and published packages SHALL be marked invalid in the same invalidation transaction
 - **AND** stale knowledge SHALL NOT authorize a new proposal, even after reopening. An unrelated source remains available.
+
+#### Scenario: A proposal is the first operation to discover expiry
+- **WHEN** selecting an observation at or after its own or an ancestor's expiry during a freeze
+- **THEN** the LAB SHALL refuse the proposal without a trial and atomically retain the expiry, affected package and work states, and observed execution time across restart
+- **AND** a failed propagation write SHALL roll back the entire operation. A valid independent source and its unrelated work SHALL remain usable.

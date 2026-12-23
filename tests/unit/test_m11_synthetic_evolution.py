@@ -407,3 +407,134 @@ def test_v33_t33_exact_denominator_budget_and_failure_checks(tmp_path):
             row["usage"]["wall_ns"] = 60 * 10**9 + 1
         with pytest.raises(ValueError):
             assess(report, stock_plan(), "D", "C")
+
+
+def _other_lesson(lab, *, parents=()):
+    from .test_m11_synthetic_store import DAY, HISTORY, NOW, publish
+
+    key = publish(
+        lab.memory,
+        cause="SUCCESS",
+        source="b" * 64,
+        parents=parents,
+        start=HISTORY + DAY,
+        end=HISTORY + 2 * DAY,
+        visible_at=HISTORY + 2 * DAY,
+    )
+    lab.memory.approve(key, now=NOW)
+    return key
+
+
+@pytest.mark.parametrize("withdrawal", ["expiry", "correction"])
+def test_v33_t33_fix1_disjoint_basis(tmp_path, withdrawal):
+    from datetime import timedelta
+
+    from poc.research.synthetic_invalidation_bridge import ResearchQueue
+    from poc.research.synthetic_knowledge_lineage import research_node
+
+    from .test_m11_synthetic_store import NOW
+
+    cutoff = NOW + timedelta(minutes=10)
+    lab, original, clock = _seed(tmp_path, expires_at=cutoff, source="a" * 64)
+    other = _other_lesson(lab)
+    prior = _qualified(lab, original)
+    assert lab.publish("release", prior).revision == 1
+    child = _freeze(lab, other, method="D")
+    assert lab.status("model", child) == "PENDING"
+    root = lab.benchmark(child).root
+    if withdrawal == "correction":
+        clock[0] += timedelta(minutes=1)
+        ResearchQueue(lab.database, lab.memory).invalidate_source(
+            "a" * 64, reason="CORRECTION", now=clock[0]
+        )
+        with closing(sqlite3.connect(lab.database)) as db:
+            assert db.execute(
+                "SELECT reason FROM stock_packages WHERE package_id=?", (child,)
+            ).fetchone() == ("CORRECTION",)
+    else:
+        clock[0] = cutoff
+    reopened = _lab(lab.database, clock)
+    # No read of the predecessor should be needed to discover its expiry.
+    with pytest.raises(EvolutionRejected):
+        reopened.shadow("test", child)
+    assert {p.name for p in root.iterdir()} == {"plan.json", "frozen.json"}
+    assert reopened.status("model", child) == "RECHECK"
+    assert reopened.status("model", prior) == "INVALIDATED"
+    with closing(sqlite3.connect(lab.database)) as db:
+        assert set(
+            db.execute(
+                "SELECT source FROM synthetic_knowledge_edges WHERE node=?",
+                (research_node("S", child),),
+            )
+        ) == {(research_node("S", prior),), (research_node("M", other),)}
+        assert not db.execute("SELECT 1 FROM stock_steps WHERE package_id=?", (child,)).fetchall()
+    assert reopened.rollback("release", revision=1).revision == 2
+    fresh = _freeze(reopened, other)
+    assert _lab(lab.database, clock).status("model", fresh) == "PENDING"
+
+
+@pytest.mark.parametrize("upstream", [False, True])
+@pytest.mark.parametrize("fault", [None, "package", "candidate", "queue", "node", "clock"])
+def test_v33_t33_fix1_expiry_transaction(tmp_path, upstream, fault):
+    from datetime import timedelta
+
+    from poc.research.synthetic_invalidation_bridge import ResearchQueue
+
+    from .test_m11_synthetic_store import NOW
+    from .test_v33_t20_invalidation import enqueue
+
+    expiry = NOW + timedelta(minutes=10)
+    lab, key, clock = _seed(tmp_path, expires_at=expiry)
+    selected = _other_lesson(lab, parents=(key,)) if upstream else key
+    pid = _freeze(lab, selected)
+    queue = ResearchQueue(lab.database, lab.memory)
+    enqueue(queue, "leased", selected)
+    queue.claim("task-leased", now=NOW)
+    enqueue(queue, "pending", key)
+    root = lab.benchmark(pid).root.parent
+
+    def snapshot():
+        with closing(sqlite3.connect(lab.database)) as db:
+            return (
+                db.execute("SELECT observed FROM stock_clock").fetchall(),
+                db.execute("SELECT reason,invalidated_at FROM stock_packages").fetchall(),
+                db.execute("SELECT count(*) FROM synthetic_knowledge_invalidations").fetchone(),
+                db.execute("SELECT reason FROM research_candidates").fetchall(),
+                db.execute("SELECT status FROM research_queue ORDER BY task_id").fetchall(),
+            )
+
+    before = snapshot()
+    clock[0] = expiry
+    if fault:
+        event = {
+            "package": "UPDATE OF invalidated_at ON stock_packages",
+            "candidate": "UPDATE OF blocked_at ON research_candidates",
+            "queue": "UPDATE OF status ON research_queue",
+            "node": "INSERT ON synthetic_knowledge_invalidations",
+            "clock": "INSERT ON stock_clock",
+        }[fault]
+        with closing(sqlite3.connect(lab.database)) as db, db:
+            db.execute(f"CREATE TRIGGER omit BEFORE {event} BEGIN SELECT RAISE(IGNORE); END")
+        with pytest.raises(ValueError):
+            _freeze(lab, selected, hypothesis="First contact with an expired source")
+        assert snapshot() == before
+        assert list(root.iterdir()) == [lab.benchmark(pid).root]
+        with closing(sqlite3.connect(lab.database)) as db, db:
+            db.execute("DROP TRIGGER omit")
+
+    with pytest.raises(ValueError):
+        _freeze(_lab(lab.database, clock), selected, hypothesis="Check source at expiry")
+    stamp = expiry.isoformat(timespec="microseconds")
+    assert snapshot() == (
+        [(stamp,)],
+        [("EXPIRED", stamp)],
+        (1,),
+        [("EXPIRED",), ("EXPIRED",)],
+        [("BLOCKED",), ("BLOCKED",)],
+    )
+    clock[0] -= timedelta(microseconds=1)
+    with pytest.raises(EvolutionRejected, match="clock regressed"):
+        _freeze(_lab(lab.database, clock), selected, hypothesis="Try with a stale host clock")
+    assert list(root.iterdir()) == [lab.benchmark(pid).root]
+    clock[0] = expiry
+    assert lab.status("model", pid) == "RECHECK"

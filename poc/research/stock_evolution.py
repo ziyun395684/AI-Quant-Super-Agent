@@ -25,6 +25,7 @@ from poc.research.synthetic_invalidation_bridge import ResearchQueue
 from poc.research.synthetic_knowledge_lineage import (
     _register,
     _time,
+    has_recorded_expiry,
     invalidate_node,
     research_node,
 )
@@ -79,6 +80,14 @@ def _manifest(package):
     return replace(_BASE, knowledge=_digest(package), capability=_method(package["method"]))
 
 
+def _sources(package):
+    direct = research_node("M", package["lesson"]["key"])
+    rollback = package["rollback"]
+    if rollback == asdict(_BASE):
+        return (direct,)
+    return direct, research_node("S", rollback["knowledge"])
+
+
 class _Unavailable(EvolutionRejected):
     """Prior invalidation must remain committed when a live read is denied."""
 
@@ -122,16 +131,24 @@ class StockEvolutionLab:
             prior = conn.execute("SELECT observed FROM stock_clock WHERE id=1").fetchone()
             if prior and prior[0] > stamp:
                 raise EvolutionRejected("execution clock regressed")
-            conn.execute("INSERT OR REPLACE INTO stock_clock VALUES(1,?)", (stamp,))
+            written = conn.execute("INSERT OR REPLACE INTO stock_clock VALUES(1,?)", (stamp,))
+            if written.rowcount != 1 or conn.execute(
+                "SELECT observed FROM stock_clock WHERE id=1"
+            ).fetchone() != (stamp,):
+                raise EvolutionRejected("execution clock was not stored")
+            denial = None
             try:
                 yield conn, actor, now
-                _offline()
-                if _identity(self._authority.require(credential, action)) != actor:
-                    raise EvolutionRejected("operator changed during review")
-                self._current(conn)
-            except _Unavailable:
-                conn.commit()
-                raise
+            except _Unavailable as exc:
+                # Only a confirmed invalidation may survive a refused operation.
+                # Complete the normal transaction checks before reporting it.
+                denial = exc
+            _offline()
+            if _identity(self._authority.require(credential, action)) != actor:
+                raise EvolutionRejected("operator changed during review")
+            self._current(conn)
+        if denial is not None:
+            raise denial
 
     def benchmark(self, pid):
         _require_digest(pid)
@@ -270,13 +287,27 @@ class StockEvolutionLab:
     def _live(self, conn, pid, package, now):
         node = research_node("S", pid)
         lesson = package["lesson"]
-        _register(
-            conn, node, (research_node("M", lesson["key"]),), package["created"], existing_only=True
-        )
+        sources = _sources(package)
+        _register(conn, node, sources, package["created"], existing_only=True)
         if conn.execute(
             "SELECT 1 FROM stock_packages WHERE package_id=? AND invalidated_at IS NOT NULL", (pid,)
         ).fetchone():
             raise _Unavailable("package needs revalidation")
+        if len(sources) > 1:
+            prior = package["rollback"]["knowledge"]
+            basis, steps, _ = self._load(conn, prior)
+            if (
+                "RELEASED" not in steps
+                or steps["RELEASED"]["body"]["revision"] != package["base_revision"]
+                or basis["base_revision"] + 1 != package["base_revision"]
+                or asdict(_manifest(basis)) != package["rollback"]
+                or basis["scope"] != package["scope"]
+            ):
+                raise EvolutionRejected("inconsistent predecessor")
+            if "ROLLED_BACK" in steps:
+                raise _Unavailable("predecessor rolled back")
+            self._live(conn, prior, basis, now)
+            self._approved(prior, basis, steps)
         try:
             valid = self._lesson(conn, lesson["key"], package["scope"], now) == lesson
         except MemoryRejected:
@@ -314,7 +345,14 @@ class StockEvolutionLab:
                     raise EvolutionRejected("unrelated stock scope")
             if method == arm:
                 raise EvolutionRejected("no capability change")
-            lesson = self._lesson(conn, memory_id, scope, now)
+            try:
+                lesson = self._lesson(conn, memory_id, scope, now)
+            except MemoryRejected as exc:
+                # Selection can discover expiry in an ancestor. No package or
+                # trial exists yet, so retain only a verified expiry denial.
+                if has_recorded_expiry(conn, memory_id, now):
+                    raise _Unavailable("expired experiment source") from exc
+                raise
             package = {
                 "level": "L2",
                 "scope": scope,
@@ -335,7 +373,9 @@ class StockEvolutionLab:
             ).fetchone():
                 raise EvolutionRejected("vetoed package")
             node = research_node("S", pid)
-            _register(conn, node, (research_node("M", memory_id),), package["created"])
+            sources = _sources(package)
+            _register(conn, node, sources, package["created"])
+            _register(conn, node, sources, package["created"], existing_only=True)
             conn.execute(
                 "INSERT INTO stock_packages VALUES(?,?,?,NULL,NULL)", (pid, node, _encode(package))
             )

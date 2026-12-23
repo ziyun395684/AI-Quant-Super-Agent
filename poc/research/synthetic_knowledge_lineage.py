@@ -280,8 +280,8 @@ def origin_valid(
             if not expiry or expiry[0] != data["expires_at"]:
                 return False
             if expiry[0] <= timestamp:
-                invalidate_node(conn, node, "EXPIRED", datetime.fromisoformat(expiry[0]))
-                return False
+                # Do not let malformed-data handling catch a failed propagation.
+                break
             for revoked, at, reason in conn.execute(
                 "SELECT node,invalidated_at,reason_ref FROM synthetic_knowledge_invalidations "
                 "WHERE node IN (?,?)",
@@ -298,11 +298,36 @@ def origin_valid(
                     return False
             graph[key] = parents
             pending.extend(parents)
-        # A repeated ancestor in a diamond is legal. A back edge is not.
-        TopologicalSorter(graph).prepare()
+        else:
+            # A repeated ancestor in a diamond is legal. A back edge is not.
+            TopologicalSorter(graph).prepare()
+            return True
     except (ValueError, KeyError, TypeError, AttributeError):
         return False
-    return True
+    invalidate_node(conn, node, "EXPIRED", datetime.fromisoformat(expiry[0]))
+    return False
+
+
+def has_recorded_expiry(conn: sqlite3.Connection, memory_id: str, now: datetime) -> bool:
+    """Has live selection recorded a verified cutoff on this exact dependency chain?"""
+    if type(memory_id) is not str or not re.fullmatch(r"KM[0-9A-F]{30}", memory_id):
+        return False
+    return (
+        conn.execute(
+            """
+        WITH RECURSIVE upstream(id) AS (
+            SELECT ?
+            UNION SELECT e.source FROM synthetic_knowledge_edges e JOIN upstream ON e.node=upstream.id
+        )
+        SELECT 1 FROM synthetic_knowledge_expiries x
+        JOIN synthetic_knowledge_invalidations i ON i.node=x.node
+        WHERE x.node IN upstream AND i.invalidated_at=x.expires_at
+          AND i.reason_ref=? AND x.expires_at<=? LIMIT 1
+        """,
+            (research_node("M", memory_id), research_node("R", "EXPIRED"), _time(now)),
+        ).fetchone()
+        is not None
+    )
 
 
 def propagate_invalidation(
@@ -316,10 +341,15 @@ def invalidate_node(conn: sqlite3.Connection, node: str, reason: str, now: datet
     timestamp = _time(now)
     if SyntheticKnowledgeLineage._availability(conn, node) > timestamp:
         raise LineageConflict("invalidation precedes source availability")
-    conn.execute(
-        "INSERT OR IGNORE INTO synthetic_knowledge_invalidations VALUES(?, ?, ?)",
-        (node, timestamp, research_node("R", reason)),
-    )
+    lookup = "SELECT invalidated_at,reason_ref FROM synthetic_knowledge_invalidations WHERE node=?"
+    previous = conn.execute(lookup, (node,)).fetchone()
+    if previous is None:
+        expected = (timestamp, research_node("R", reason))
+        conn.execute(
+            "INSERT INTO synthetic_knowledge_invalidations VALUES(?, ?, ?)", (node, *expected)
+        )
+        if conn.execute(lookup, (node,)).fetchone() != expected:
+            raise LineageConflict("missing knowledge invalidation")
     _block_dependents(conn, node, reason, timestamp)
 
 
@@ -361,22 +391,38 @@ def _block_dependents(conn: sqlite3.Connection, node: str, reason: str, timestam
             "CROSS JOIN research.sqlite_master WHERE type='table' AND name='research_candidates'"
         ).fetchone()
     ):
-        conn.execute(
+        candidates = conn.execute(
             """
             WITH RECURSIVE affected(id) AS (
                 SELECT ?
                 UNION SELECT e.node FROM synthetic_knowledge_edges e JOIN affected ON e.source=affected.id
             )
-            UPDATE research_candidates SET blocked_at=?, reason=?
-            WHERE node IN (SELECT id FROM affected) AND blocked_at IS NULL
-        """,
-            (node, timestamp, reason),
-        )
-        conn.execute(
-            """
-            UPDATE research_queue SET status='BLOCKED', updated_at=?
-            WHERE candidate_id IN (SELECT candidate_id FROM research_candidates WHERE blocked_at IS NOT NULL)
-            AND status IN ('PENDING','CLAIMED','EXECUTING')
-        """,
-            (timestamp,),
-        )
+            SELECT candidate_id,blocked_at FROM research_candidates WHERE node IN affected
+            """,
+            (node,),
+        ).fetchall()
+        for candidate, blocked_at in candidates:
+            tasks = conn.execute(
+                "SELECT task_id FROM research_queue WHERE candidate_id=? "
+                "AND status IN ('PENDING','CLAIMED','EXECUTING')",
+                (candidate,),
+            ).fetchall()
+            if blocked_at is None:
+                conn.execute(
+                    "UPDATE research_candidates SET blocked_at=?,reason=? WHERE candidate_id=?",
+                    (timestamp, reason, candidate),
+                )
+                if conn.execute(
+                    "SELECT blocked_at,reason FROM research_candidates WHERE candidate_id=?",
+                    (candidate,),
+                ).fetchone() != (timestamp, reason):
+                    raise LineageConflict("missing candidate invalidation")
+            for (task,) in tasks:
+                conn.execute(
+                    "UPDATE research_queue SET status='BLOCKED',updated_at=? WHERE task_id=?",
+                    (timestamp, task),
+                )
+                if conn.execute(
+                    "SELECT status,updated_at FROM research_queue WHERE task_id=?", (task,)
+                ).fetchone() != ("BLOCKED", timestamp):
+                    raise LineageConflict("missing queue invalidation")

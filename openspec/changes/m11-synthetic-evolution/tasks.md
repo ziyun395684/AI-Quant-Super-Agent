@@ -16,3 +16,5 @@
 - [x] 3.2 RES-005/RES-006/RES-007 本地确定性切片（2026-12-15）：新增 `poc/research/local_strategy_forge.py`——`design_strategy_logic` 从模式（`breakout`/`reversion`）与阈值/费用/初始资金/回撤上限参数校验后生成确定性策略逻辑描述；`generate_strategy_code` 渲染含 `PARAMETERS`/`generate_signal`/`manage_position`/`check_risk` 的策略代码并通过既有 AST 静态守卫；`evaluate_strategy_function` 使用受限 AST 解释器（不调用 `exec`/`eval`、步数上限、仅白名单纯内置函数）执行生成代码；`run_strategy_self_tests` 运行静态守卫、参数一致性、信号/持仓/风控向量五类自检；`repair_strategy_code` 仅做换行规范化、补末尾换行与 `PARAMETERS` 规范重写，不修复安全或语义缺陷；`forge_strategy` 串接设计→生成/候选→自检→最多一次机械修复，失败如实保留；`register_forged_strategy` 仅允许自检通过代码登记入本地策略注册中心；新增 `scripts/run_local_strategy_forge.py`（模式/参数/候选文件/输出/报告/可选登记，未通过退出码 2）。测试 `tests/unit/test_local_strategy_forge.py` 23 项（含参数化非法规格、双模式生成与自检、行为向量、错误参数/缺接口/不安全代码检测、修复与不可修复边界、受限解释器拒绝不支持语法、Markdown 边界、登记幂等、CLI 生成/修复/错误/登记）。边界：纯本地模板与确定性规则，不调用 AI/模型，不代表正式策略逻辑设计、代码生成或自动修复验收；正式补验保持 2.1。
 
 - [x] V3.3 T33 合成股票 DEV。隔离实验室核对冻结四臂、独立主体和发布凭据。已验证实际提案切换和按版本回滚，禁止推广。待主审。[本地收据](../../../artifacts/v33/T33/dev-261223-1932/result.json)
+
+- [x] V3.3 T33-FIX1 合成股票 DEV。影子包绑定实际前版与直接记忆。任一依据失效后不得启动、继续裁定或发布，独立观察可在回滚后重提。待主审。[本地收据](../../../artifacts/v33/T33/fix1-261223-2010/result.json)

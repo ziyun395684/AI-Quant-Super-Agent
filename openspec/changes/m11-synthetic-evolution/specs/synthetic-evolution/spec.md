@@ -66,3 +66,8 @@ The offline LAB SHALL restrict proposals to bounded research methods, freeze the
 #### Scenario: Missing evidence or failed regression
 - **WHEN** an actor reviews its own proposal, a sample fails, a control or budget is inconsistent, or the switch and review history disagree
 - **THEN** the system SHALL refuse the unsupported transition or use, preserve the trial evidence and never increase the allowed resources.
+
+#### Scenario: A frozen comparison loses its predecessor
+- **WHEN** the active predecessor loses its evidence after a successor freezes against it, even if the successor uses a different valid observation
+- **THEN** the LAB SHALL persist the predecessor dependency, require revalidation of frozen, tested and judged successors, and prevent a new trial or further transition
+- **AND** authorized rollback SHALL preserve the option to submit the independent observation against the restored baseline.
