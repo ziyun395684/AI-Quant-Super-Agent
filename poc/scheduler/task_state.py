@@ -211,6 +211,20 @@ class Task:
             raise TransitionDenied("task is not pausable")
         return self._next(now, state=TaskState.PAUSED, lease=None, expires_at=None)
 
+    def _confirm_archived_wakeup(self, digest: str, *, revision: int, now: int) -> "Task":
+        """Close a previously dispatched window without granting an execution lease."""
+        self._guard(revision, now)
+        if (
+            self.state is not TaskState.PAUSED
+            or not re.fullmatch(r"wake-[0-9a-f]{40}", self.task_id)
+            or not 1 <= self.attempts <= self.max_attempts
+            or self.lease is not None
+            or self.expires_at is not None
+            or self.result is not None
+        ):
+            raise TransitionDenied("not a paused wake-up awaiting confirmation")
+        return self._next(now, state=TaskState.SUCCEEDED, result=_digest(digest))
+
     def resume(self, *, revision: int, now: int) -> "Task":
         self._guard(revision, now)
         if self.state is not TaskState.PAUSED or self.attempts >= self.max_attempts:

@@ -677,3 +677,195 @@ def test_v33_t31_reconciliation_requires_original_settlement(tmp_path, column):
     state = fresh.status("alpha")
     assert (state["state"], state["rounds"]) == ("PAUSED", 0)
     assert _counts(hosts) == (10, 5, 1)
+
+
+def _fix1_worker(service, hosts, clock):
+    from poc.scheduler.worker_loop import MissionWorker
+
+    return MissionWorker(service, hosts, clock=lambda: clock[0], lease_seconds=7200)
+
+
+def _fix1_session(worker):
+    with worker.engine.connect() as conn:
+        return tuple(conn.exec_driver_sql("SELECT * FROM m04_worker_session").one())
+
+
+def _fix1_delivery(worker):
+    with worker.engine.connect() as conn:
+        return (
+            conn.exec_driver_sql("SELECT COUNT(*) FROM aqs_inbox_events").scalar_one(),
+            conn.exec_driver_sql(
+                "SELECT last_version FROM aqs_consumer_offsets WHERE aggregate_id='mission-data:beta'"
+            ).scalar_one_or_none(),
+        )
+
+
+@pytest.mark.parametrize("step", ["waiting", "claimed", "archived"])
+def test_v33_t31_fix1_reject_partial_before_takeover(tmp_path, step):
+    from poc.scheduler.worker_loop import WorkerRejected
+
+    old, service, hosts, clock = _mission_fixture(tmp_path, projects=2)
+    assert not old.tick()["executed"]
+    old.signal("beta", 1)
+    if step != "waiting":
+        ticket = old.claim()
+        if step == "archived":
+            old.dispatch(ticket)
+    clock[0] += 7200
+    before = _fix1_session(old)
+    saved = [old.status(mid) for mid in ("alpha", "beta")]
+    counts = _counts(hosts)
+    partial = _fix1_worker(service, hosts[:1], clock)
+    with pytest.raises(WorkerRejected):
+        partial.tick()
+    partial.release()
+    assert _fix1_session(old) == before
+    assert [old.status(mid) for mid in ("alpha", "beta")] == saved
+    assert _counts(hosts) == counts
+    full = _fix1_worker(service, hosts[::-1], clock)
+    assert not full.tick()["executed"]
+    assert all(full.status(mid)["state"] == "PAUSED" for mid in ("alpha", "beta"))
+    assert _counts(hosts) == counts
+    full.resume("beta")
+    assert full.tick()["executed"] == (step != "archived")
+    assert _counts(hosts) == (10, 5, 1)
+    assert _fix1_delivery(full) == (1, 1)
+    assert full.status("alpha")["state"] == "PAUSED"
+
+
+def test_v33_t31_fix1_release_verifies_live_registry(tmp_path):
+    from poc.scheduler.worker_loop import WorkerPolicy, WorkerRejected
+    from scripts.mission_worker_host import prepare
+
+    service, hosts = prepare(tmp_path, initialize=True, projects=2)
+    clock = [BASE]
+    first = _fix1_worker(service, hosts[:1], clock)
+    first.register("alpha", WorkerPolicy(BASE + 850000))
+    assert not first.tick()["executed"]
+    # A second approved project was registered after the session opened.
+    full = _fix1_worker(service, hosts, clock)
+    full.register("beta", WorkerPolicy(BASE + 850000))
+    full.signal("beta", 1)
+    before = _fix1_session(first)
+    with pytest.raises(WorkerRejected):
+        first.release()
+    assert _fix1_session(first) == before
+    clock[0] += 7200
+    assert not full.tick()["executed"]
+    assert full.status("beta")["state"] == "PAUSED"
+    assert _counts(hosts) == (0, 0, 0)
+    full.release()
+    assert _fix1_session(full)[1] is None
+    reopened = _fix1_worker(service, hosts, clock)
+    assert not reopened.tick()["executed"]
+    reopened.resume("beta")
+    assert reopened.tick()["mission"] == "beta"
+
+
+def _fix1_interrupt(tmp_path, attempts, *, archive):
+    first, service, hosts, clock = _mission_fixture(tmp_path, projects=2)
+    first.signal("beta", 1)
+    current = first
+    for attempt in range(1, attempts + 1):
+        ticket = current.claim()
+        assert ticket.lease.generation == attempt
+        if attempt == attempts and archive:
+            current.dispatch(ticket)
+        clock[0] += 7200
+        previous = current
+        current = _fix1_worker(service, hosts, clock)
+        assert not current.tick()["executed"]
+        assert current.status("beta")["state"] == "PAUSED"
+        if attempt < attempts:
+            current.resume("beta")
+    return current, previous, ticket, hosts, clock
+
+
+@pytest.mark.parametrize("attempts", [1, 2])
+def test_v33_t31_fix1_confirm_is_not_an_execution_retry(tmp_path, attempts):
+    from poc.scheduler.worker_loop import WorkerRejected
+
+    worker, old, ticket, hosts, _ = _fix1_interrupt(tmp_path, attempts, archive=True)
+    key = ticket.lease.task_id
+    before = worker.journal.load(key)
+    assert before.attempts == attempts and before.max_attempts == 2
+    with pytest.raises(WorkerRejected):
+        old.resume("beta")
+    with pytest.raises(WorkerRejected):
+        old.commit(ticket)
+    assert _fix1_delivery(worker) == (0, None)
+    worker.resume("beta")
+    status = worker.status("beta")
+    task = worker.journal.load(key)
+    assert task.state.value == "succeeded" and task.result == status["archive"]
+    assert (task.attempts, task.max_attempts, task.revision) == (attempts, 2, before.revision + 1)
+    assert task.lease is None and task.expires_at is None
+    assert (status["rounds"], status["requests"], status["pending"]) == (1, 5, None)
+    with pytest.raises(WorkerRejected):
+        worker.resume("beta")
+    assert not worker.tick()["executed"]
+    assert _counts(hosts) == (10, 5, 1) and _fix1_delivery(worker) == (1, 1)
+    print(
+        "confirmed",
+        task.attempts,
+        task.max_attempts,
+        status["rounds"],
+        status["requests"],
+        _counts(hosts),
+        _fix1_delivery(worker),
+    )
+
+
+def test_v33_t31_fix1_exhausted_before_dispatch_stays_paused(tmp_path):
+    from poc.scheduler.worker_loop import WorkerRejected
+
+    worker, _, ticket, hosts, _ = _fix1_interrupt(tmp_path, 2, archive=False)
+    before = worker.journal.load(ticket.lease.task_id)
+    with pytest.raises(WorkerRejected):
+        worker.resume("beta")
+    assert not worker.tick()["executed"]
+    assert before == worker.journal.load(ticket.lease.task_id)
+    assert _counts(hosts) == (1, 0, 0) and _fix1_delivery(worker) == (0, None)
+    worker.signal("alpha", 1)
+    worker.resume("alpha")
+    assert worker.tick()["mission"] == "alpha"
+
+
+@pytest.mark.parametrize("block", ["expired", "stop", "missing", "unsettled", "rollback"])
+def test_v33_t31_fix1_second_archive_needs_valid_confirmation(tmp_path, block):
+    from sqlalchemy.exc import IntegrityError
+
+    from poc.scheduler.worker_loop import WorkerRejected
+
+    worker, _, ticket, hosts, clock = _fix1_interrupt(tmp_path, 2, archive=True)
+    key = ticket.lease.task_id
+    if block == "expired":
+        clock[0] = BASE + 850000
+        worker = _fix1_worker(worker.service, hosts, clock)
+        assert not worker.tick()["executed"]
+    elif block == "stop":
+        hosts[0][1].control.stop(actor="OPERATOR", reason="stop before recovery")
+    else:
+        with worker.engine.begin() as conn:
+            if block == "missing":
+                conn.exec_driver_sql("DELETE FROM aqs_lab_archives")
+            elif block == "unsettled":
+                conn.exec_driver_sql(
+                    "UPDATE aqs_v33_role_calls SET status='RESERVED' WHERE role='A01'"
+                )
+            else:
+                conn.exec_driver_sql("""CREATE TRIGGER decline_offset BEFORE INSERT ON aqs_consumer_offsets
+                BEGIN SELECT RAISE(ABORT,'fixture offset failure'); END""")
+    before = worker.journal.load(key)
+    counts = _counts(hosts)
+    with pytest.raises(IntegrityError if block == "rollback" else WorkerRejected):
+        worker.resume("beta")
+    assert worker.journal.load(key) == before
+    assert worker.status("beta")["rounds"] == 0 and _fix1_delivery(worker) == (0, None)
+    assert _counts(hosts) == counts
+    if block == "rollback":
+        with worker.engine.begin() as conn:
+            conn.exec_driver_sql("DROP TRIGGER decline_offset")
+        worker.resume("beta")
+        assert worker.journal.load(key).attempts == 2 and _fix1_delivery(worker) == (1, 1)
+        assert _counts(hosts) == counts

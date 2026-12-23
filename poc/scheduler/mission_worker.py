@@ -14,7 +14,7 @@ from uuid import uuid4
 from sqlalchemy import select
 
 from poc.events.store import Event, OutboxStore, outbox
-from poc.scheduler.task_journal import Action, Command
+from poc.scheduler.task_journal import Action, Command, mission_wakeup_id
 from poc.scheduler.task_recovery import SyntheticTaskRecovery
 from poc.scheduler.task_state import LeaseRef, Priority, TaskState
 from poc.scheduler.task_wakeup import MissionWakeups, WakeupRejected
@@ -369,6 +369,13 @@ class MissionWorker:
     def _session(conn):
         return conn.exec_driver_sql("SELECT * FROM m04_worker_session WHERE singleton=1").one()
 
+    def _require_full_registry(self, conn):
+        # The session covers the entire journal. Compare under BEGIN IMMEDIATE,
+        # including on release, since another project can register after entry.
+        registered = set(conn.exec_driver_sql("SELECT mission FROM m04_worker_projects").scalars())
+        if registered != self.projects.keys():
+            raise WorkerRejected("incomplete worker registry")
+
     def _owned(self, conn, now):
         session = self._session(conn)
         if (
@@ -400,6 +407,7 @@ class MissionWorker:
             session = self._session(conn)
             if session.owner != self.owner or self.epoch != session.generation:
                 return
+            self._require_full_registry(conn)
             now = self._now()
             for mid in self.projects:
                 self._interrupt(conn, self._load(conn, mid), now, "PAUSED", "RESTART_REVIEW")
@@ -417,6 +425,7 @@ class MissionWorker:
         self.service._require(Permission.ASSIGN_RESEARCH_TASK)
         with self._write() as conn:
             now = self._now()
+            self._require_full_registry(conn)
             docs = [self._load(conn, mid) for mid in self.projects]
             self._enter(conn, now, docs)
             ready = []
@@ -450,7 +459,7 @@ class MissionWorker:
                 self._save(conn, other, now)
             mid = d["mission"]
             number = d["rounds"] + 1
-            key = "wake-" + _digest([mid, number])[:40]
+            key = mission_wakeup_id(mid, number)
             if d["pending"]:
                 task = self.journal.load(key, connection=conn)
             else:
@@ -673,6 +682,19 @@ class MissionWorker:
         def confirmed(tx, accepted):
             # Delivery success describes disposition of a window, even if
             # the underlying scientific conclusion was NO_OP or negative.
+            if task.state == TaskState.PAUSED:
+                # The validated archive exists already. Confirm it and the event
+                # atomically without issuing another lease or spending an attempt.
+                self._save(tx, d, now)
+                self.journal._confirm_archived_wakeup(
+                    tx,
+                    task,
+                    event=accepted,
+                    consumer=MissionWakeups.consumer,
+                    now=now,
+                    digest=d["archive"],
+                )
+                return
             self.journal.transition(
                 task.task_id,
                 Command(Action.SUCCEED, task.revision, now, lease=task.lease, digest=d["archive"]),
@@ -697,26 +719,32 @@ class MissionWorker:
             d = self._load(conn, mid)
             if self.epoch is not None:
                 self._owned(conn, now)
+            self._require_full_registry(conn)
             if d["state"] != "PAUSED" or self._limit(conn, d, now):
                 raise WorkerRejected("project not eligible for recovery")
             if d["pending"]:
-                task = self.journal.load(d["pending"], connection=conn)
-                if task.state != TaskState.PAUSED or task.attempts >= task.max_attempts:
-                    raise WorkerRejected("recovery exhausted")
-                task = self.journal.transition(
-                    task.task_id, Command(Action.RESUME, task.revision, now), connection=conn
-                )
+                key = mission_wakeup_id(mid, d["rounds"] + 1)
+                if d["pending"] != key:
+                    raise WorkerRejected("unrelated pending wake-up")
+                task = self.journal.load(key, connection=conn)
+                if task.state != TaskState.PAUSED:
+                    raise WorkerRejected("expected a paused wake-up")
                 if d["phase"] == "DISPATCHED":
                     report = self.service.archive(mid)
-                    task = self.journal.transition(
-                        task.task_id,
-                        Command(Action.CLAIM, task.revision, now, worker_id=self.owner),
-                        connection=conn,
-                    )
+                    now = self._now()
+                    if self.epoch is not None:
+                        self._owned(conn, now)
+                    if self._limit(conn, d, now):
+                        raise WorkerRejected("project no longer eligible for confirmation")
                     self._finish(conn, d, task, self._event(conn, d), report, now)
                     return
                 if d["phase"] != "CLAIMED":
                     raise WorkerRejected("unknown dispatch phase")
+                if task.attempts >= task.max_attempts:
+                    raise WorkerRejected("recovery exhausted")
+                self.journal.transition(
+                    task.task_id, Command(Action.RESUME, task.revision, now), connection=conn
+                )
             d.update(state="WAITING", reason="MANUAL_RESUME", phase=None)
             self._save(conn, d, now)
 

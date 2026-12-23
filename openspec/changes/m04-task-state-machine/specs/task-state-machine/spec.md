@@ -177,3 +177,12 @@ The LAB_OFFLINE worker SHALL persist a Mission approval and its window allocatio
 - **WHEN** another worker takes over a previously active session
 - **THEN** it pauses outstanding work, rejects the previous lease generation, and requires explicit authorization to resume
 - **AND** it reconciles a completed round against the ordered archives and settled request records before confirming the delivery. An uncertain action is never automatically resubmitted.
+
+#### Scenario: The registry changes across a shared-session restart
+- **WHEN** an instance lacks a project registered in the shared journal at claim or release time
+- **THEN** the worker SHALL reject the operation before changing the session or project states. The full replacement worker SHALL pause all outstanding projects on takeover and require explicit recovery.
+
+#### Scenario: The last execution attempt completed before acknowledgement
+- **WHEN** an authorized operator resumes a paused dispatch with a matching archived result, verified usage, valid controls and the next pending event
+- **THEN** confirmation SHALL atomically close that wake-up, advance the Mission and consume the event once without another lease or change in the attempt count
+- **AND** a missing or inconsistent result SHALL remain unconfirmed. An exhausted task interrupted before dispatch SHALL never be scheduled for another attempt.

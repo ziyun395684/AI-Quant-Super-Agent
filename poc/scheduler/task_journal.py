@@ -1,5 +1,6 @@
 """Local synthetic task journal; no worker execution, authorization or relay starts here."""
 
+import json
 import re
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass
@@ -11,7 +12,7 @@ from uuid import uuid4
 from sqlalchemy import JSON, Column, Integer, MetaData, String, Table, insert, select, update
 from sqlalchemy.engine import Connection, Engine
 
-from poc.events.store import Event, OutboxStore
+from poc.events.store import Event, OutboxStore, inbox, outbox
 from poc.scheduler.agent_roster import AgentId, WorkType, route_task
 from poc.scheduler.graph_journal import GraphJournal, GraphStopped
 from poc.scheduler.task_state import LeaseRef, Priority, Task, TaskState, TransitionDenied
@@ -105,6 +106,11 @@ class Command:
                 return task.cancel(**fields)
             case _:
                 raise TransitionDenied("missing command inputs")
+
+
+def mission_wakeup_id(mission: str, version: int) -> str:
+    identity = json.dumps([mission, version], separators=(",", ":")).encode()
+    return "wake-" + sha256(identity).hexdigest()[:40]
 
 
 def _key(task_id: str) -> str:
@@ -322,15 +328,51 @@ class SyntheticTaskJournal:
                 if binding is None:
                     conn.execute(insert(_assignments).values(task_key=key, binding=assignment))
             changed = command.apply(current)
-            write = conn.execute(
-                update(_tasks)
-                .where(_tasks.c.task_key == key, _tasks.c.revision == current.revision)
-                .values(revision=changed.revision, snapshot=asdict(changed))
-            )
-            if write.rowcount != 1:
-                raise TransitionDenied("stale task revision")
-            self._append(conn, key, changed, command.action.value)
+            self._persist(conn, key, current, changed, command.action.value)
         return changed
+
+    def _confirm_archived_wakeup(self, conn, task, *, event, consumer, now, digest):
+        """Only the archive consumer may close a paused wake-up in its delivery transaction."""
+        if conn.engine is not self._engine or not conn.in_transaction():
+            raise TransitionDenied("confirmation requires the journal transaction")
+        key = _key(task.task_id)
+        current = self._load(conn, key)
+        received = conn.execute(
+            select(inbox.c.event_id).where(
+                inbox.c.consumer == consumer, inbox.c.event_id == event.event_id
+            )
+        ).scalar_one_or_none()
+        mid = event.aggregate_id.removeprefix("mission-data:")
+        receipt = conn.execute(
+            select(outbox.c.payload)
+            .where(outbox.c.aggregate_id == "mission-worker:" + mid)
+            .order_by(outbox.c.aggregate_version.desc())
+            .limit(1)
+        ).scalar_one_or_none()
+        if (
+            current != task
+            or task.task_id != mission_wakeup_id(mid, event.aggregate_version)
+            or received is None
+            or not receipt
+            or event.event_type != "mission.window.available"
+            or receipt["mission"] != mid
+            or receipt["rounds"] != event.aggregate_version
+            or receipt["pending"] is not None
+            or receipt["archive"] != digest
+        ):
+            raise TransitionDenied("missing or conflicting archive confirmation")
+        changed = current._confirm_archived_wakeup(digest, revision=task.revision, now=now)
+        self._persist(conn, key, current, changed, "archive_confirmed")
+
+    def _persist(self, conn, key, current, changed, action):
+        write = conn.execute(
+            update(_tasks)
+            .where(_tasks.c.task_key == key, _tasks.c.revision == current.revision)
+            .values(revision=changed.revision, snapshot=asdict(changed))
+        )
+        if write.rowcount != 1:
+            raise TransitionDenied("stale task revision")
+        self._append(conn, key, changed, action)
 
     def claim_next(self, worker_id: str, *, now: int) -> Task | None:
         """Claim the highest-priority eligible task; ineligible claims are skipped, not forced."""
