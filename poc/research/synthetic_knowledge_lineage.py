@@ -324,6 +324,32 @@ def invalidate_node(conn: sqlite3.Connection, node: str, reason: str, now: datet
 
 
 def _block_dependents(conn: sqlite3.Connection, node: str, reason: str, timestamp: str) -> None:
+    # T33 packages live in the same graph as reviewed memories. Include the
+    # attached research store when the audit authority owns the transaction.
+    if conn.execute(
+        "SELECT 1 FROM pragma_table_list WHERE name='stock_packages' "
+        "AND schema IN ('main','research') AND type='table'"
+    ).fetchone():
+        pending = conn.execute(
+            """
+            WITH RECURSIVE affected(id) AS (
+                SELECT ?
+                UNION SELECT e.node FROM synthetic_knowledge_edges e JOIN affected ON e.source=affected.id
+            )
+            SELECT package_id FROM stock_packages WHERE node IN affected AND invalidated_at IS NULL
+        """,
+            (node,),
+        ).fetchall()
+        for (key,) in pending:
+            changed = conn.execute(
+                "UPDATE stock_packages SET invalidated_at=?,reason=? "
+                "WHERE package_id=? AND invalidated_at IS NULL",
+                (timestamp, reason, key),
+            )
+            if changed.rowcount != 1 or conn.execute(
+                "SELECT invalidated_at,reason FROM stock_packages WHERE package_id=?", (key,)
+            ).fetchone() != (timestamp, reason):
+                raise LineageConflict("missing capability invalidation")
     if conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='research_candidates'"
     ).fetchone() or (

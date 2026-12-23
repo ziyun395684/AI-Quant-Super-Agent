@@ -136,37 +136,53 @@ class SyntheticEvolutionJournal:
             raise ValueError("typed rollback mode required")
         with closing(sqlite3.connect(self._database)) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
-            current = self._current(conn)
-            if evidence.revision != current.revision or evidence.candidate != candidate.digest:
-                raise EvolutionRejected("evidence does not match the active revision and candidate")
-            level = classify_change(current.manifest, candidate)
-            if level is EvolutionLevel.L3:
-                raise EvolutionRejected("L3 requires a protected manual approval workflow")
-            if level is EvolutionLevel.L2 and evidence.independent_test is None:
-                raise EvolutionRejected("L2 requires independent test evidence")
-            if (
-                rollback
-                and conn.execute(
-                    "SELECT 1 FROM synthetic_evolution_releases "
-                    "WHERE digest = ? AND manifest = ? AND revision < ? LIMIT 1",
-                    (candidate.digest, candidate._encode(), current.revision),
-                ).fetchone()
-                is None
-            ):
-                raise EvolutionRejected("rollback target was never active")
-            next_revision = current.revision + 1
-            conn.execute(
-                "INSERT INTO synthetic_evolution_releases "
-                "(revision, digest, manifest, action, level, review_ref, test_ref) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (
-                    next_revision,
-                    candidate.digest,
-                    candidate._encode(),
-                    "rollback" if rollback else "activate",
-                    level.value,
-                    evidence.independent_review,
-                    evidence.independent_test,
-                ),
-            )
-        return ReleaseState(next_revision, candidate)
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE name='stock_packages'").fetchone():
+                raise EvolutionRejected("managed releases require the stock lab")
+            return self._transition(conn, candidate, evidence, rollback=rollback)
+
+    def _transition(self, conn, candidate, evidence, *, rollback=False):
+        """Join a managed release and its evidence in the caller's write transaction."""
+        if not conn.in_transaction:
+            raise EvolutionRejected("active transaction required")
+        if evidence.independent_test == evidence.independent_review or candidate.digest in (
+            evidence.independent_test,
+            evidence.independent_review,
+        ):
+            raise EvolutionRejected("independent test and review must be distinct")
+        current = self._current(conn)
+        if evidence.revision != current.revision or evidence.candidate != candidate.digest:
+            raise EvolutionRejected("evidence does not match the active revision and candidate")
+        level = classify_change(current.manifest, candidate)
+        if level is EvolutionLevel.L3:
+            raise EvolutionRejected("L3 requires a protected manual approval workflow")
+        if level is EvolutionLevel.L2 and evidence.independent_test is None:
+            raise EvolutionRejected("L2 requires independent test evidence")
+        if (
+            rollback
+            and conn.execute(
+                "SELECT 1 FROM synthetic_evolution_releases "
+                "WHERE digest = ? AND manifest = ? AND revision < ? LIMIT 1",
+                (candidate.digest, candidate._encode(), current.revision),
+            ).fetchone()
+            is None
+        ):
+            raise EvolutionRejected("rollback target was never active")
+        next_revision = current.revision + 1
+        conn.execute(
+            "INSERT INTO synthetic_evolution_releases "
+            "(revision, digest, manifest, action, level, review_ref, test_ref) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                next_revision,
+                candidate.digest,
+                candidate._encode(),
+                "rollback" if rollback else "activate",
+                level.value,
+                evidence.independent_review,
+                evidence.independent_test,
+            ),
+        )
+        result = ReleaseState(next_revision, candidate)
+        if self._current(conn) != result:
+            raise EvolutionRejected("release write missing")
+        return result

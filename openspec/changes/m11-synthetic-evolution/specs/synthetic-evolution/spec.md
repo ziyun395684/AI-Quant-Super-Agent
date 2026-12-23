@@ -54,3 +54,15 @@ A04 SHALL 保持冻结假设和数据，不接受任意源码或越界特征。�
 #### Scenario: 机械修复与不可修复失败
 - **WHEN** 候选代码参数与设计不一致或含 CRLF/缺末尾换行，或含非白名单导入/缺失接口
 - **THEN** 前者按规范参数与换行修复后重跑自检，后者不被修复且如实报告未通过自检
+
+### Requirement: Isolated stock capability review and rollback
+The offline LAB SHALL restrict proposals to bounded research methods, freeze their scope, source, hypothesis and predecessor before trials, and separate the author, test operator and independent judge by authenticated subject and credential. Synthetic results SHALL NOT authorize promotion to a real service, permission changes or a core change.
+
+#### Scenario: A complete paired rehearsal changes proposal ordering
+- **WHEN** a reviewed observation supports a preregistered method, the four synthetic arms and controls reconcile, and the paired result meets the frozen development criterion
+- **THEN** an authorized release SHALL change the actual isolated proposal ranking and retain the prior version, test and decision references
+- **AND** an authorized rollback of that revision SHALL restore the earlier ranking on identical input after restart.
+
+#### Scenario: Missing evidence or failed regression
+- **WHEN** an actor reviews its own proposal, a sample fails, a control or budget is inconsistent, or the switch and review history disagree
+- **THEN** the system SHALL refuse the unsupported transition or use, preserve the trial evidence and never increase the allowed resources.

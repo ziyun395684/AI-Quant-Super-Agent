@@ -35,3 +35,11 @@ LAB 同 Mission 的下一轮 SHALL 校验私有归档的归属、来源摘要、
 #### Scenario: 任务被取消或记忆审核未通过
 - **WHEN** 研究任务被取消，或未接受的评审记忆被失效
 - **THEN** 取消以独立终态归档且不启动下一轮；未接受的评审不能通过失效变成历史有效知识
+
+### Requirement: Reviewed stock observations govern downstream capabilities
+The offline LAB SHALL use the research cutoff, actual review, live execution clock and transitive provenance when selecting an L1 source for an L2 package. A failed experiment SHALL remain inspectable without becoming evidence of success.
+
+#### Scenario: A counterexample, expiry or withdrawal invalidates a dependency
+- **WHEN** an upstream observation is no longer valid
+- **THEN** pending packages SHALL require review, dependent work SHALL be blocked and published packages SHALL be marked invalid in the same invalidation transaction
+- **AND** stale knowledge SHALL NOT authorize a new proposal, even after reopening. An unrelated source remains available.
