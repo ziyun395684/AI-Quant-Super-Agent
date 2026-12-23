@@ -764,11 +764,22 @@ class MissionService:
         return result
 
     def tick(self, mission_id: str) -> dict:
+        return self._tick(mission_id, stock=False)
+
+    def _tick(self, mission_id: str, *, stock: bool) -> dict:
         self._require(Action.ASSIGN_RESEARCH_TASK)
         spec, scope, row = self._load(mission_id)
         with scope.journal.engine.begin() as conn:
             conn.exec_driver_sql("BEGIN IMMEDIATE")
             row = self._row(conn, mission_id)
+            if (
+                not stock
+                and inspect(conn).has_table("aqs_stock_runs")
+                and conn.exec_driver_sql(
+                    "SELECT 1 FROM aqs_stock_runs WHERE mission=?", (mission_id,)
+                ).first()
+            ):
+                raise MissionServiceError("stock closure owns further dispatch")
             if row.paused or row.busy or row.reason:
                 raise MissionServiceError("mission paused or interrupted")
             _ModeBoundControl(scope.control, row.mode_revision).assert_allowed(conn, row.fence)
@@ -809,6 +820,22 @@ class MissionService:
                 or archives[0]["archive"]["terminal_status"] == "CANCELLED"
             )
         )
+
+    def run_stock(self, spec: MissionSpec) -> dict:
+        """Complete the nonblind stock path using the registered LAB host only."""
+        from poc.research.stock_closure import run_stock
+
+        self._require(Action.CREATE_RESEARCH_PROJECT)
+        self._require(Action.ASSIGN_RESEARCH_TASK)
+        self._require(Action.VIEW_AUTHORIZED_PROGRESS)
+        return run_stock(self, spec)
+
+    def stock_report(self, mission_id: str) -> dict:
+        """Verify the versioned projection against its authoritative stores."""
+        from poc.research.stock_closure import stock_report
+
+        self._require(Action.VIEW_AUTHORIZED_PROGRESS)
+        return stock_report(self, mission_id)
 
     def run(self, spec: MissionSpec) -> dict:
         self.start(spec)

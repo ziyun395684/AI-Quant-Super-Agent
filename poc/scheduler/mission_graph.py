@@ -147,6 +147,18 @@ def _check_payload(node: Node, payload: dict) -> None:
         source = "MISSING" if status == "MISSING" else "CONTRACT_FIXTURE"
         if status == "REJECT" and detail.get("reason") == "MEMORY_DEPENDENCY_INVALID":
             source = "NOT_EXECUTED"
+        if detail.get("source") == "LAB_NONBLIND":
+            # A successful dispatch is not admission. Require both immutable
+            # bindings even on rejection. The stock host checks the actual bytes.
+            if (
+                status not in ("PASS", "REJECT")
+                or detail.get("authority") is not False
+                or not _hex(detail.get("candidate"))
+                or not _hex(detail.get("evidence"))
+                or detail.get("executor") != node.owner.value
+            ):
+                raise ValueError("invalid nonblind receipt")
+            return
         if detail.get("source") != source:
             raise ValueError("invalid executor source")
     if node.name == "archive" and status == "PASS" and type(detail.get("failure")) is not bool:

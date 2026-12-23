@@ -316,17 +316,57 @@ def _mock(request, messages):
     return Fixture(Outcome.RESPONSE, "review", json.dumps(body), Usage(0, 0))
 
 
+class _SpecParser(argparse.ArgumentParser):
+    def error(self, message):
+        raise ValueError("INVALID_CLI_ARGUMENTS")
+
+
+def _stock_main(argv: list[str]) -> int:
+    """Run a disposable synthetic T07 mission and print its validated projection."""
+    from scripts.stock_e2e_fixture import CASES, prepare_stock_case
+
+    parser = _SpecParser(description="Offline synthetic stock closure", allow_abbrev=False)
+    parser.add_argument("--stock-e2e", choices=CASES, required=True)
+    parser.add_argument("--workspace", type=Path, required=True)
+    scope = None
+    try:
+        args = parser.parse_args(argv)
+        service, spec, scope = prepare_stock_case(args.workspace, args.stock_e2e)
+        if args.stock_e2e == "veto":
+            from scripts.stock_veto_fixture import seed_veto
+
+            seed_veto(service, spec, scope)
+        result = service.run_stock(spec)
+        report = service.stock_report(spec.mission_id)
+        if result != report:
+            raise RuntimeError("stock closure readback mismatch")
+        print(json.dumps(report, allow_nan=False))
+        return 0
+    except (ValueError, PermissionError, OperationBlocked) as exc:
+        allowed = {
+            "INVALID_CLI_ARGUMENTS",
+            "WORKSPACE_NOT_EMPTY",
+            "LOCAL_WORKSPACE_REQUIRED",
+            "LAB_OFFLINE_REQUIRED",
+        }
+        reason = str(exc) if str(exc) in allowed else "STOCK_CLOSURE_REJECTED"
+        print(json.dumps({"state": "REJECTED", "reason": reason}))
+        return 2
+    except (OSError, RuntimeError, KeyError, TypeError, SQLAlchemyError, sqlite3.Error):
+        print(json.dumps({"state": "FAILED", "reason": "STOCK_CLOSURE_UNAVAILABLE"}))
+        return 3
+    finally:
+        if scope is not None:
+            scope.journal.engine.dispose()
+
+
 def _spec_main(argv: list[str]) -> int:
     """V3.3 entry. The operator registry is separate from untrusted MissionSpec."""
     from poc.research.mission_service import LabHostScope, MissionService, MissionServiceError
     from poc.research.mission_spec import MissionSpecError, load_mission_spec
     from poc.security.authz import Principal, Role, ServerAuthorizer
 
-    class SpecParser(argparse.ArgumentParser):
-        def error(self, message):
-            raise ValueError("INVALID_CLI_ARGUMENTS")
-
-    parser = SpecParser(description="V3.3 Mission specification entry", allow_abbrev=False)
+    parser = _SpecParser(description="V3.3 Mission specification entry", allow_abbrev=False)
     parser.add_argument(
         "action",
         choices=("plan", "start", "tick", "run", "status", "archive", "pause", "resume", "stop"),
@@ -579,6 +619,8 @@ def _spec_main(argv: list[str]) -> int:
 
 def main(argv=None) -> int | None:
     argv = list(sys.argv[1:] if argv is None else argv)
+    if "--stock-e2e" in argv or any(arg.startswith("--stock-e2e=") for arg in argv):
+        return _stock_main(argv)
     # Legacy scripts retain their exact invocation and result semantics.
     if (
         "--spec" in argv
