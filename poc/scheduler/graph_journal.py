@@ -64,6 +64,34 @@ def _inputs(s, node):
     return {k: s["outputs"][k]["digest"] for k in node.dependencies}
 
 
+def _build_refusal(s):
+    """A scheduler admission refusal, never a handoff from an executed build."""
+    pool = s["outputs"].get("pool")
+    if not pool or pool["payload"]["status"] != "REJECT":
+        return None
+    detail = pool["payload"]["detail"]
+    if not (
+        detail.get("reason") == "BUDGET_EXHAUSTED"
+        and detail.get("phase") == "PREFLIGHT"
+        and detail.get("target") == "build"
+        and detail.get("executed") is False
+    ):
+        return None
+    build = s["nodes"]["build"]
+    if build["dispatched"] or build["attempts"] or build["state"] != TaskState.CANCELLED:
+        raise TransitionDenied("budget refusal conflicts with build state")
+    admission = {
+        "schema": "MissionAdmission.v1",
+        "mission": s["mission"],
+        "round_no": s["round_no"],
+        "mode": s["mode"],
+        "node": "build",
+        "inputs": {"pool": pool["digest"]},
+        "payload": pool["payload"],
+    }
+    return {**admission, "digest": _digest(admission)}
+
+
 def _node(s):
     return next(n for n in mission_graph(s["mode"]) if n.name == s["current"])
 
@@ -144,8 +172,15 @@ def _success(s, now, lease, digest):
 class GraphJournal:
     """The host provides a trusted monotonic seconds clock and an isolated SQLite file."""
 
-    def __init__(self, path: Path, *, clock: Callable[[], int] | None = None):
+    def __init__(
+        self,
+        path: Path,
+        *,
+        clock: Callable[[], int] | None = None,
+        archive_usage: Callable[[str], dict] | None = None,
+    ):
         self._clock = clock
+        self._archive_usage = archive_usage
         self.path = path
         with closing(sqlite3.connect(path)) as db:
             db.executescript("""
@@ -169,8 +204,51 @@ class GraphJournal:
             db.execute("BEGIN IMMEDIATE")
             yield db
 
-    @staticmethod
-    def _save(db, s, now, kind):
+    def _recover_archive(self, s):
+        """Record interrupted custody from durable evidence, without running A09 again."""
+        node = next(n for n in mission_graph(s["mode"]) if n.name == "archive")
+        row = s["nodes"]["archive"]
+        inputs = row["inputs"]
+        if inputs != _inputs(s, node):
+            raise TransitionDenied("archive dispatch inputs changed")
+        detail = {
+            "failure": True,
+            "reason": s["reason"],
+            "interruption": row["terminal_reason"],
+            "inputs": inputs,
+            "mode": s["mode"],
+            "promotion_allowed": False,
+            "disposition": "REJECT",
+        }
+        evaluation = s["outputs"].get("evaluate")
+        if evaluation:
+            detail["evaluation_ref"] = evaluation["digest"]
+            facts = evaluation["payload"]["detail"]
+            for field in ("candidate", "protocol_id", "compute_runs", "statistical_trials"):
+                if field in facts:
+                    detail[field] = facts[field]
+        if self._archive_usage:
+            usage = self._archive_usage(s["mission"])
+            if detail.keys() & usage.keys():
+                raise TransitionDenied("conflicting usage evidence")
+            detail.update(usage)
+        s["outputs"]["archive"] = make_handoff(
+            mission=s["mission"],
+            round_no=s["round_no"],
+            node=node,
+            inputs=inputs,
+            payload={"status": "ERROR", "detail": detail, "ref": _digest(detail)},
+        ).as_dict()
+
+    def _save(self, db, s, now, kind):
+        # Publish failure, its receipt and the outbox version in the same transaction.
+        # A suspended dispatch stays fenced until explicitly recovered.
+        if (
+            s["status"] == "FAILED"
+            and s["nodes"]["archive"]["dispatched"]
+            and "archive" not in s["outputs"]
+        ):
+            self._recover_archive(s)
         s["version"] += 1
         s["updated_at"] = now
         event = {
@@ -226,7 +304,10 @@ class GraphJournal:
             _time(now, s["updated_at"])
         for node in mission_graph(s["mode"]):
             item = s["outputs"].get(node.name)
-            if item is not None:
+            if node.name == "build" and (denial := _build_refusal(s)) is not None:
+                if _encode(item) != _encode(denial):
+                    raise TransitionDenied("missing or inconsistent admission refusal")
+            elif item is not None:
                 validate_handoff(
                     item,
                     mission=mission,
@@ -472,6 +553,8 @@ class GraphJournal:
             _success(s, now, lease, receipt.digest)
         else:
             _fail(s, now, reason, body["status"])
+            if node.name == "pool" and (denial := _build_refusal(s)) is not None:
+                s["outputs"]["build"] = denial
 
     def step(self, mission, *, now, handler):
         lease = self.claim(mission, now=now)

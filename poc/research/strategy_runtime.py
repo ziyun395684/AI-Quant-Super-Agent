@@ -509,6 +509,7 @@ def compile_strategy_artifact(
     parent_version: int | None = None,
     message: str = "",
     created_at: datetime | None = None,
+    guard=None,
 ) -> StrategyArtifactV2:
     """Compile only after the protocol (hypothesis + search scope) is frozen."""
     try:
@@ -524,8 +525,14 @@ def compile_strategy_artifact(
     if scope.digest != protocol.parameters_ref:
         raise _reject("SEARCH_SCOPE_NOT_FROZEN", "search scope digest does not match the frozen protocol")
 
+    if guard is not None:
+        guard()
     compiled = _compile_checked_spec(hypothesis, scope, spec)
+    if guard is not None:
+        guard()
     tests_digest = _self_test_digest(compiled)
+    if guard is not None:
+        guard()
     try:
         artifact, _inserted = register_artifact_v2(
             registry,
@@ -559,6 +566,7 @@ def seal_candidate(
     benchmark_ref: str,
     engine_ref: str,
     sealed_at: datetime,
+    guard=None,
 ) -> CandidateManifest:
     """Bind the final artifact, parameters, costs, train data, benchmark and engine."""
     try:
@@ -611,9 +619,14 @@ def seal_candidate(
             tests_digest=artifact.tests_digest,
             sealed_at=sealed,
         )
-        register.seal_candidate(manifest)
     except StrategyRuntimeRejected:
         raise
+    except (ValueError, RegistrationConflict) as exc:
+        raise _reject("CANDIDATE_CONFLICT", str(exc)) from exc
+    if guard is not None:
+        guard()
+    try:
+        register.seal_candidate(manifest)
     except (ValueError, RegistrationConflict) as exc:
         raise _reject("CANDIDATE_CONFLICT", str(exc)) from exc
     return manifest
@@ -638,6 +651,7 @@ def evaluate_candidate_oos(
     attempt_id: str,
     started_at: datetime,
     finished_at: datetime | None = None,
+    guard=None,
 ) -> dict:
     """Run OOS after freezing all execution inputs.
 
@@ -740,6 +754,8 @@ def evaluate_candidate_oos(
     # Bind the complete data, not only its digest. Decode the same immutable bytes
     # for execution so no caller-owned mutable references survive the claim.
     input_payload = _canonical({**input_document, "bars": frozen_bars}).encode("utf-8")
+    if guard is not None:
+        guard()
     try:
         claimed = register.claim_start(
             attempt_id,
@@ -806,6 +822,26 @@ def evaluate_candidate_oos(
             "summary": stored_result["summary"],
             "rows": tuple(stored_result["rows"]),
         }
+
+    def check_claim():
+        if guard is None:
+            return
+        try:
+            guard()
+        except Exception:
+            # Close the existing claim once. A revoked dispatch cannot publish
+            # successful OOS evidence or leave a claim eligible for execution.
+            register.finish(
+                attempt_id,
+                AttemptOutcome(
+                    fixed_finish or datetime.now(UTC),
+                    OutcomeKind.CANCELLED,
+                    StopReason.CANCEL_REQUESTED,
+                ),
+            )
+            raise
+
+    check_claim()
     try:
         result = replay_strategy(
             compiled,
@@ -858,6 +894,7 @@ def evaluate_candidate_oos(
                 "ATTEMPT_CONFLICT", f"could not record failed attempt: {record_exc}"
             ) from record_exc
         raise
+    check_claim()
     try:
         register.finish(
             attempt_id,

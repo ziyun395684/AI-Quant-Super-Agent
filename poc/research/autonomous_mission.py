@@ -898,6 +898,7 @@ class AutonomousMission:
         self._fence, self._mission_id, self._root = fence, mission_id, root
         self._symbols, self._windows, self._limits = symbols, windows, limits
         self._model_source, self._call_role = model_source, call_role
+        self._dispatch_guard: Callable[[], None] | None = None
         self._memory_database = memory_database
         self._explore = explore
         self._reviewed = reviewed_memory
@@ -1445,6 +1446,10 @@ class AutonomousMission:
         }
 
     # -- node implementations ------------------------------------------------
+    def _check_dispatch(self) -> None:
+        if self._dispatch_guard is not None:
+            self._dispatch_guard()
+
     def _model(
         self,
         round_no: int,
@@ -1469,6 +1474,7 @@ class AutonomousMission:
             "input_tokens": None, "output_tokens": None, "cost_minor": 0,
             "call_ref": None, "decision": None, "error_code": None,
         }
+        self._check_dispatch()
         try:
             reply = self._call_role(request)
         except RoleBudgetExhausted as exc:
@@ -1494,6 +1500,8 @@ class AutonomousMission:
             decision=reply.decision,
         )
         calls.append(record)
+        # Keep settled usage, but never continue under a replacement lease.
+        self._check_dispatch()
         return reply
 
     def _record_lineage(
@@ -1512,6 +1520,7 @@ class AutonomousMission:
         if stage == LineageStage.RESULT:
             # The register has consumed this attempt even if RESULT cannot be appended.
             references = {k: stored[k] for k in ("attempt_id", "ledger_digest", "evidence_digest")}
+        self._check_dispatch()
         with _lineage_write(stage.value, **references):
             record_lineage(
                 db,
@@ -1831,6 +1840,7 @@ class AutonomousMission:
         # the evidence excerpts shown to A01. They contain no mission ID.
         evidence = stage["candidate"].data_digest
         execution = _execution_id(self._mission_id, round_no)
+        self._check_dispatch()
         try:
             with _lineage_write("HYPOTHESIS"):
                 binding = begin_lineage(
@@ -1885,6 +1895,7 @@ class AutonomousMission:
             parameters_ref=scope.digest,
             snapshot_ids=tuple(candidate.snapshot_refs),
         )
+        self._check_dispatch()
         register = SyntheticExperimentRegister(self._db)
         with self._control.engine.begin() as conn:
             conn.exec_driver_sql("BEGIN IMMEDIATE")
@@ -2012,11 +2023,13 @@ class AutonomousMission:
             train = stage["train_sessions"]
             candidate = stage["candidate"]
             bars = self._bars(candidate.snapshot_refs, train[-1], train)
+            self._check_dispatch()
             try:
                 comparison = discovery.run_comparison(
                     lineage_db, scope_id=self._research_scope, pool=self._symbols, candidate=candidate,
                     execution=stage["registered_execution"], spec=spec, hypothesis=context["hypothesis"],
                     bars=bars, scope=stage["search_scope"], progress=search,
+                    guard=self._dispatch_guard,
                 )
             except sqlite3.Error as exc:
                 receipt = search["training_receipt"]
@@ -2082,7 +2095,9 @@ class AutonomousMission:
         parent_version = stage.get("parent_version")
         message = str(stage.get("strategy_message", "Fixed-version V2 round 1"))
         created_at = datetime.now(UTC)
+        self._check_dispatch()
         artifact = compile_strategy_artifact(
+            guard=self._dispatch_guard,
             register=register, registry=registry, protocol_id=protocol.protocol_id,
             hypothesis=h, scope=scope, spec=spec, strategy_id=strategy_id,
             model_call_ref=model_call_ref, parent_version=parent_version,
@@ -2092,13 +2107,16 @@ class AutonomousMission:
         costs = CostModel(0, 0)
         train_data = _training_data(stage)
         sealed_at = datetime.now(UTC)
+        self._check_dispatch()
         manifest = seal_candidate(
+            guard=self._dispatch_guard,
             register=register, registry=registry, candidate_id=candidate_id,
             protocol_id=protocol.protocol_id, artifact=artifact, hypothesis=h,
             scope=scope, parameters=parameters, costs_ref=COSTS_REF,
             costs=costs, train_data=train_data, benchmark_ref=BENCHMARK_REF,
             engine_ref=ENGINE_REF, sealed_at=sealed_at,
         )
+        self._check_dispatch()
         try:
             oos_scan = scan_lab_stocks(
                 self._root, (symbol,), sessions=oos, as_of=oos[-1],
@@ -2119,7 +2137,9 @@ class AutonomousMission:
             ) from exc
         replay_config = _mission_config()
         started_at = datetime.now(UTC)
+        self._check_dispatch()
         outcome = evaluate_candidate_oos(
+            guard=self._dispatch_guard,
             register=register, registry=registry, candidate_id=candidate_id,
             hypothesis=h, scope=scope, artifact=artifact, parameters=parameters,
             costs_ref=COSTS_REF, costs=costs, train_data=train_data,
@@ -2127,6 +2147,7 @@ class AutonomousMission:
             replay_config=replay_config, attempt_id=attempt_id,
             started_at=started_at,
         )
+        self._check_dispatch()
         evidence_document = json.loads(
             register.evidence(str(outcome["evidence_digest"])).decode("utf-8")
         )

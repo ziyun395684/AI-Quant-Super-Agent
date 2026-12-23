@@ -316,3 +316,155 @@ def test_v33_t23_inflight_control_fences_late_results(tmp_path, action):
     j.resume("m", now=13)
     state = j.step("m", now=14, handler=handler)
     assert state["status"] == "FAILED" and set(state["outputs"]) == {"archive"}
+
+
+@pytest.mark.parametrize(
+    ("action", "reason"),
+    [
+        ("pause", "DISPATCH_INTERRUPTED"),
+        ("reopen", "DISPATCH_INTERRUPTED"),
+        ("inflight", "DISPATCH_INTERRUPTED"),
+        ("lease", "LEASE_EXPIRED"),
+        ("approval", "APPROVAL_EXPIRED"),
+    ],
+)
+def test_v33_t23_interrupted_archive_real_graph(tmp_path, monkeypatch, action, reason):
+    from poc.research import stock_graph
+    from poc.research.autonomous_mission import read_role_calls
+    from poc.research.mission_service import MissionService
+    from poc.scheduler.agent_roster import AgentId
+    from scripts.run_autonomous_research import _v2_mock
+
+    from .test_m04_agent_dispatcher import graph_fixture
+
+    svc, spec, host = graph_fixture(tmp_path, "interrupted")
+    clock = [int(stock_graph.time())]
+    monkeypatch.setattr(stock_graph, "time", lambda: clock[0])
+    dispatched = []
+    reserved = []
+
+    def interrupt(req, messages):
+        reply = _v2_mock(req, messages)
+        if req.role is AgentId.A09:
+            state = app.read()
+            dispatched.append(state["nodes"]["archive"]["inputs"])
+            if action == "inflight":
+                app.pause()
+                reserved.extend(read_role_calls(host.control, spec.mission_id))
+                app.resume()
+            elif action in ("pause", "reopen"):
+                app.pause()
+            elif action == "lease":
+                clock[0] = state["nodes"]["archive"]["deadline"]
+            else:
+                clock[0] = state["approval_until"]
+        return reply
+
+    host = replace(host, v2_mock=interrupt)
+    svc = MissionService((host,), svc._authorizer, "local-fixture", pipeline="AUTONOMOUS_V2")
+    app = svc.open_graph(spec)
+    end = app.run()
+    if action in ("pause", "reopen"):
+        assert end["status"] == "PAUSED" and "archive" not in end["outputs"]
+        assert app.run() == end
+        if action == "reopen":
+            app = svc.open_graph(spec)
+        app.resume()
+        end = app.run()
+    assert end["status"] == "FAILED" and end["reason"] == reason
+    outputs = end["outputs"]
+    assert "decide" not in outputs and end["nodes"]["decide"]["state"] == "cancelled"
+    calls = read_role_calls(host.control, spec.mission_id)
+    assert len(calls) == 5
+    assert "archive" in outputs
+    archive = outputs["archive"]
+    assert archive["payload"]["status"] == "ERROR"
+    detail = archive["payload"]["detail"]
+    assert detail["failure"] is True and detail["reason"] == reason
+    assert detail["promotion_allowed"] is False and detail["disposition"] == "REJECT"
+    assert dispatched == [archive["inputs"]] == [detail["inputs"]]
+    assert detail["inputs"] == {"replay": outputs["replay"]["digest"]}
+    assert detail["model_calls"] == 5
+    assert detail["call_ids"] == [c["call_id"] for c in calls]
+    if action == "inflight":
+        (pending,) = [c["call_id"] for c in reserved if c["status"] == "RESERVED"]
+        assert detail["pending_calls"] == [pending]
+        assert detail["call_evidence"] == stock_graph._digest(reserved)
+    else:
+        assert not detail["pending_calls"]
+        assert detail["call_evidence"] == stock_graph._digest(calls)
+    assert detail["evaluation_ref"] == outputs["evaluate"]["digest"]
+    evaluation = outputs["evaluate"]["payload"]["detail"]
+    for field in ("candidate", "protocol_id", "compute_runs", "statistical_trials"):
+        assert detail[field] == evaluation[field]
+    history = app._journal.events(spec.mission_id)
+    assert sum(event["status"] == "FAILED" for event in history) == 1
+    assert app.run() == svc.open_graph(spec).run() == end
+    assert app._journal.events(spec.mission_id) == history
+    assert read_role_calls(host.control, spec.mission_id) == calls
+    assert len(dispatched) == 1
+
+
+def test_v33_t23_interrupted_archive_stopped_until_controlled_recovery(tmp_path):
+    j = register(tmp_path)
+    advance(j, "archive")
+    before = j.read("m")["outputs"]
+
+    def halt(*args):
+        j.stop("m", now=12)
+        return handler(*args)
+
+    stopped = j.step("m", now=11, handler=halt)
+    assert stopped["status"] == "STOPPED" and stopped["outputs"] == before
+    history = j.events("m")
+    j = register(tmp_path)
+    assert j.step("m", now=13, handler=halt) == stopped and j.events("m") == history
+    state = j.resume("m", now=14)
+    assert state["status"] == "FAILED" and state["reason"] == "EMERGENCY_STOP"
+    assert state["outputs"]["archive"]["payload"]["detail"]["failure"] is True
+    assert register(tmp_path).step("m", now=15, handler=halt) == state
+    assert len(j.events("m")) == len(history) + 1
+
+
+@pytest.mark.parametrize("prior_error", [False, True])
+def test_v33_t23_interrupted_archive_crash_and_atomic_recovery(tmp_path, prior_error):
+    j = register(tmp_path)
+    if prior_error:
+        j.step(
+            "m",
+            now=11,
+            handler=lambda *a: {"status": "REJECT", "ref": "a" * 64, "detail": {"reason": "RISK"}},
+        )
+    else:
+        advance(j, "archive")
+    requests = []
+
+    def crash(name, inputs, prior):
+        requests.append((name, inputs, prior))
+        raise SystemExit
+
+    with pytest.raises(SystemExit):
+        j.step("m", now=12, handler=crash)
+    state = j.read("m")
+    deadline = state["nodes"]["archive"]["deadline"]
+    history = j.events("m")
+    with closing(sqlite3.connect(j.path)) as db:
+        db.execute(
+            """CREATE TRIGGER break_outbox BEFORE INSERT ON graph_outbox
+               BEGIN SELECT RAISE(ABORT, 'injected'); END"""
+        )
+    with pytest.raises(sqlite3.IntegrityError, match="injected"):
+        register(tmp_path).step("m", now=deadline, handler=crash)
+    assert j.read("m") == state and j.events("m") == history
+    with closing(sqlite3.connect(j.path)) as db:
+        db.execute("DROP TRIGGER break_outbox")
+    end = register(tmp_path).step("m", now=deadline + 1, handler=crash)
+    assert end["status"] == "FAILED"
+    assert end["reason"] == ("RISK" if prior_error else "LEASE_EXPIRED")
+    archive = end["outputs"]["archive"]
+    assert requests == [("archive", archive["inputs"], "RISK" if prior_error else None)]
+    detail = archive["payload"]["detail"]
+    assert detail["failure"] is True and detail["reason"] == end["reason"]
+    assert detail["interruption"] == "LEASE_EXPIRED"
+    assert register(tmp_path).step("m", now=deadline + 2, handler=crash) == end
+    assert len(j.events("m")) == len(history) + 1

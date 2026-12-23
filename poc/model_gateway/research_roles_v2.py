@@ -786,7 +786,9 @@ class MockResearchRolesV2:
         limits: MissionLimits,
         mock: V2MockFixture,
         explore: bool = True,
+        guard: Callable[[], None] | None = None,
     ) -> None:
+        self._guard = guard
         self._explore = explore
         if not callable(mock):
             raise ResearchRoleV2Rejected("explicit V2 mock fixture required")
@@ -807,6 +809,8 @@ class MockResearchRolesV2:
         input_cap, reserved = role_reservation(messages)
         if self._explore:
             input_cap, reserved = role_token_bounds(input_cap, MAX_RESPONSE)
+        if self._guard is not None:
+            self._guard()
         self._ledger.reserve(
             round_no=request.round_no,
             call_id=request.call_id,
@@ -819,6 +823,17 @@ class MockResearchRolesV2:
             reserved_units=reserved,
             output_cap=MAX_RESPONSE if self._explore else None,
         )
+        if self._guard is not None:
+            try:
+                self._guard()
+            except Exception:
+                # Reservation succeeded, but the fixture never received the request.
+                self._ledger.finish(
+                    call_id=request.call_id,
+                    status="REJECTED",
+                    transport={"state": "NOT_SENT", "intent_key": None, "receipt": None},
+                )
+                raise
         started = monotonic()
         raw: str | None = None
         transport = {"state": "FIXTURE_ERROR", "intent_key": None, "receipt": None}

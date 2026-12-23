@@ -306,6 +306,10 @@ def execute_study(spec: OuterStudy, *, ledger_path: Path, execution_path: Path, 
             evidence = {"threshold": threshold}
             state = "FAILED"
             try:
+                # begin() may block on another writer. Account for a revoked
+                # reservation without starting a computation on a stale lease.
+                if guard is not None:
+                    guard()
                 if role == "DIAGNOSTIC":
                     evidence["result"] = stock_stress_case(
                         case,
@@ -411,19 +415,41 @@ def reconcile_study(protocol_id: str, *, ledger_path: Path, execution_path: Path
         return dict(status="EVALUATED", folds=folds, **book)
 
 
-def preflight_study(
-    spec: OuterStudy, *, ledger_path: Path, execution_path: Path
-) -> tuple[int, int]:
-    """Check feasibility before dispatch. Freeze and begin must still recheck atomically."""
+def _study_requirements(spec: OuterStudy) -> tuple[dict, dict]:
     windows, manifest = _plan(spec)
     if manifest is None:
         raise ValueError("INSUFFICIENT_OUTER_WINDOWS")
     folds = len(windows)
+    # _drive scores every fit, validates the top two, then scores one outer
+    # window and each registered diagnostic. SEAL records no computation.
     trials = folds * len(spec.search_bps)
-    runs = trials + folds * (3 + len(manifest.get("assessment", {}).get("stress_cases", [])))
-    if trials > spec.trial_limit or runs > spec.compute_limit:
+    validations = 2 * folds
+    stress = folds * len(manifest.get("assessment", {}).get("stress_cases", []))
+    runs = trials + validations + folds + stress
+    return manifest, {
+        "folds": folds,
+        "statistical_trials": trials,
+        "validation_runs": validations,
+        "outer_runs": folds,
+        "stress_runs": stress,
+        "compute_runs": runs,
+        "over_family_limit": trials > spec.trial_limit or runs > spec.compute_limit,
+    }
+
+
+def study_workload(spec: OuterStudy) -> dict:
+    """Count a fresh study without opening stores or reserving family capacity."""
+    return _study_requirements(spec)[1]
+
+
+def preflight_study(
+    spec: OuterStudy, *, ledger_path: Path, execution_path: Path
+) -> tuple[int, int]:
+    """Check feasibility before dispatch. Freeze and begin must still recheck atomically."""
+    manifest, workload = _study_requirements(spec)
+    if workload["over_family_limit"]:
         raise ValueError("FAMILY_LIMIT")
     if ledger_path.exists() or execution_path.exists():
         with _stores(ledger_path, execution_path, existing=True) as (ledger, _, _):
             ledger.freeze(mission=spec.mission, manifest=manifest, check_only=True)
-    return trials, runs
+    return workload["statistical_trials"], workload["compute_runs"]

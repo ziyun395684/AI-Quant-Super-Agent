@@ -10,7 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from itertools import pairwise
 from pathlib import Path
@@ -21,12 +21,13 @@ from sqlalchemy import inspect, select, text
 from sqlalchemy.engine import Connection
 
 from poc.backtest.lab_stock_evaluation import build_fold_plan, freeze_evaluation_policy
+from poc.backtest.outer_study import OuterStudy, study_workload
 from poc.data.synthetic_ohlcv import FrozenOHLCVStore
 from poc.model_gateway.lab_roles import MockFixture
 from poc.research import opportunity_search, opportunity_usage
 from poc.research.autonomous_mission import AutonomousMission
 from poc.research.lab_mission import LabMission
-from poc.research.mission_spec import MissionSpec, parse_mission_spec
+from poc.research.mission_spec import MissionLimits, MissionSpec, parse_mission_spec
 from poc.scheduler.task_journal import SyntheticTaskJournal
 from poc.security.application import SafetyControlApplication
 from poc.security.authz import Action, ServerAuthorizer
@@ -34,6 +35,22 @@ from poc.security.control import OperationBlocked, SafetyControl, operation_mode
 
 if TYPE_CHECKING:
     from poc.research.stock_graph import StockGraphHost
+
+
+def graph_workload(study: OuterStudy, limits: MissionLimits) -> dict:
+    """Count one graph round, including candidate comparisons and the later assessment."""
+    candidate = {"statistical_trials": 1, "comparison_runs": 2, "backtest_runs": 1}
+    candidate["compute_runs"] = candidate["comparison_runs"] + candidate["backtest_runs"]
+    assessment = study_workload(replace(study, assessment=True))
+    trials = candidate["statistical_trials"] + assessment["statistical_trials"]
+    runs = candidate["compute_runs"] + assessment["compute_runs"]
+    return {
+        "candidate": candidate,
+        "study": assessment,
+        "statistical_trials": trials,
+        "compute_runs": runs,
+        "over_budget": trials > limits.strategy_trials_per_round or runs > limits.max_compute_runs,
+    }
 
 
 def _archive_usage(result, interrupted, gate):
@@ -323,7 +340,35 @@ class MissionService:
                         offset = existing.offset
                     else:
                         offset = self._offset(conn, scope)
-        return self._plan(spec, scope, offset)
+        result = self._plan(spec, scope, offset)
+        if scope.graph is None or self._pipeline != "AUTONOMOUS_V2" or result["state"] == "BLOCKED":
+            return result
+
+        # Binding only registers the mission. The graph checks this same demand
+        # before dispatch so a refusal can still be journaled and archived.
+        from poc.research.stock_graph import StockGraphHost
+
+        if type(scope.graph) is not StockGraphHost:
+            raise MissionServiceError("missing registered graph host")
+        try:
+            scope.graph.validate(spec, scope)
+            workload = graph_workload(scope.graph.study, spec.limits)
+        except ValueError:
+            return self._output(spec, "BLOCKED", "STUDY_UNAVAILABLE")
+        study = workload["study"]
+        result["plan"].update(
+            workload=workload,
+            strategy_trials_per_round=workload["statistical_trials"],
+            compute_runs_upper=workload["compute_runs"],
+            comparison_runs_per_round=workload["candidate"]["comparison_runs"],
+            folds_per_round=study["folds"],
+            stress_per_round=study["stress_runs"],
+        )
+        if study["over_family_limit"]:
+            result.update(state="BLOCKED", reason="STUDY_UNAVAILABLE")
+        elif workload["over_budget"]:
+            result.update(state="BLOCKED", reason="BUDGET_EXHAUSTED")
+        return result
 
     @staticmethod
     def _row(conn, mission_id):
@@ -446,6 +491,7 @@ class MissionService:
             roles = MockResearchRolesV2(
                 mode_control, fence=row.fence, mission_id=spec.mission_id,
                 limits=spec.limits, mock=scope.v2_mock, explore=scope.search_enabled(spec.limits),
+                guard=(lambda: runner._check_dispatch()) if scope.graph is not None else None,
             )
             call_role = roles.invoke
         else:
@@ -455,7 +501,7 @@ class MissionService:
                 explore=scope.search_enabled(spec.limits),
             )
             call_role = lambda request: roles.invoke(request, permit=scope.v2_permit)
-        return AutonomousMission(
+        runner = AutonomousMission(
             scope.journal, mode_control, scope.store, fence=row.fence,
             mission_id=spec.mission_id, root=scope.root, symbols=scope.symbols,
             windows=tuple(windows), limits=spec.limits, model_source=spec.model_source,
@@ -464,6 +510,7 @@ class MissionService:
             evaluation_ref=scope.evaluation_ref, explore=scope.search_enabled(spec.limits),
             reviewed_memory=scope.reviewed_memory,
         )
+        return runner
 
     def open_graph(self, spec: MissionSpec):
         """Only a host provisioned for the restricted graph can use this entry."""

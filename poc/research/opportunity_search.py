@@ -187,7 +187,7 @@ def _check_identity(record, logic, shape, holding):
 
 
 def run_comparison(
-    db, *, scope_id, pool, candidate, execution, spec, hypothesis, bars, scope, progress
+    db, *, scope_id, pool, candidate, execution, spec, hypothesis, bars, scope, progress, guard=None
 ):
     """Serialize the scientific check and both training runs before any OOS access."""
     key = logic_key(spec, hypothesis=hypothesis, scope=scope)
@@ -231,7 +231,9 @@ def run_comparison(
                 prior is None or (prior["logic_key"] != key and trial["logic_key"] == key)
             ):
                 prior = trial
-        comparison = compare_training(spec, ablation(spec), hypothesis, bars, scope)
+        if guard is not None:
+            guard()
+        comparison = compare_training(spec, ablation(spec), hypothesis, bars, scope, guard=guard)
         _grade(comparison, peers, prior)
         # Preserve completed work outside the SQLite transaction. Only rows
         # visible after commit are eligible for future scientific comparisons.
@@ -247,6 +249,8 @@ def run_comparison(
         )
         checksum = digest(receipt)
         progress["training_receipt"] = {"state": "WRITE_FAILED", "digest": checksum}
+        if guard is not None:
+            guard()
         written = conn.execute(
             "INSERT INTO aqs_training_trials VALUES(?,?,?,?,?,?,?)",
             (
@@ -273,6 +277,8 @@ def run_comparison(
             checksum,
         ):
             raise sqlite3.IntegrityError("missing or inconsistent training receipt")
+        if guard is not None:
+            guard()
     progress["training_receipt"]["state"] = "COMMITTED"
     return comparison
 

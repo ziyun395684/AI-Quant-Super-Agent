@@ -169,6 +169,7 @@ def compare_training(
     scope: runtime.SearchScope,
     *,
     legacy: bool = False,
+    guard=None,
 ) -> dict:
     """Replay frozen training arms, retaining v1 declared-limit keys for old archives."""
     proposal = hypothesis_from_raw(hypothesis, allowed_refs=scope.allowed_features)
@@ -179,9 +180,13 @@ def compare_training(
     config = training_config()
 
     def run(arm: ss.CompiledStrategy) -> tuple[list[dict], dict]:
+        if guard is not None:
+            guard()
         result = runtime.replay_strategy(
             arm, bars, config, costs=costs, hypothesis=proposal, scope=scope
         )
+        if guard is not None:
+            guard()
         trace = training_trace(result.rows, config)
         for point, row in zip(trace, result.rows, strict=True):
             point.update(

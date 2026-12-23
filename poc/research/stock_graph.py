@@ -20,7 +20,9 @@ from poc.model_gateway.research_roles_v2 import (
 )
 from poc.research.autonomous_mission import _NodeAbort
 from poc.research.hypothesis_contract import assess_stock_risk
+from poc.research.mission_service import graph_workload
 from poc.research.synthetic_invalidation_bridge import PropagationRejected
+from poc.research.trial_ledger import TrialLedger
 from poc.scheduler.agent_dispatcher import mission_graph
 from poc.scheduler.agent_roster import AgentId
 from poc.scheduler.discussion import resolve_dissent
@@ -146,7 +148,10 @@ class StockGraph:
             "ledger_path": self._lineage.with_suffix(".family.sqlite"),
             "execution_path": self._lineage.with_suffix(".execution.sqlite"),
         }
-        self._journal = GraphJournal(runner._db.with_suffix(".graph.sqlite"), clock=_now)
+        self._journal = GraphJournal(
+            runner._db.with_suffix(".graph.sqlite"), clock=_now, archive_usage=self._archive_usage
+        )
+        self._runner._dispatch_guard = self._guard
         self._nodes = mission_graph(self._host.mode)
         self._until = min(self._host.approval_until, int(row.started + spec.limits.wall_seconds))
         self._binding = _digest([spec.digest, scope.identity, row.fence, row.mode_revision])
@@ -268,6 +273,14 @@ class StockGraph:
                 task_id, self._train[-1], () if name == "select" else self._stage["adopted"], run
             )
             self._guard()
+            # The family may have filled while an executor (including A09)
+            # was running. Preserve its usage, never publish a new success.
+            if (
+                payload["status"] == "PASS"
+                and name in ("risk", "audit", "replay", "archive", "decide")
+                and self._limit_reached()
+            ):
+                return _reject("FAMILY_LIMIT", "ERROR")
             return payload
         except (MemoryRejected, PropagationRejected):
             return _reject("MEMORY_DEPENDENCY_INVALID", source="NOT_EXECUTED")
@@ -301,31 +314,41 @@ class StockGraph:
 
     def _perform(self, name, inputs, seq, task_id):
         stage = self._stage
-        if name == "pool":
+        if name in ("pool", "build", "evaluate"):
             try:
-                self._required = preflight_study(
+                workload = graph_workload(self._host.study, self._spec.limits)
+                study = workload["study"]
+                if study["over_family_limit"]:
+                    return _reject("STUDY_UNAVAILABLE", cause="FAMILY_LIMIT")
+                if workload["over_budget"]:
+                    return _reject(
+                        "BUDGET_EXHAUSTED",
+                        phase="PREFLIGHT",
+                        target="build",
+                        executed=False,
+                        workload=workload,
+                    )
+                required = preflight_study(
                     replace(self._host.study, assessment=True), **self._paths
                 )
+                if required != (study["statistical_trials"], study["compute_runs"]):
+                    raise ValueError("inconsistent study requirements")
             except ValueError as exc:
                 return _reject("STUDY_UNAVAILABLE", cause=str(exc)[:150])
-        if name == "build":
-            trials, runs = self._required
-            if (
-                trials + 1 > self._spec.limits.strategy_trials_per_round
-                or runs + 3 > self._spec.limits.max_compute_runs
-            ):
-                return _reject("BUDGET_EXHAUSTED")
-            if stage["candidate"].symbol != self._host.study.symbol:
-                return _reject("STUDY_SYMBOL_MISMATCH")
+            self._guard()
+        if name == "build" and stage["candidate"].symbol != self._host.study.symbol:
+            return _reject("STUDY_SYMBOL_MISMATCH")
+        if name in ("audit", "replay", "archive", "decide"):
+            self._verify_pair()
+            if self._limit_reached():
+                return _reject("FAMILY_LIMIT", "ERROR")
         if name in ("audit", "replay"):
             gate = getattr(self._host, name)
             owner = AgentId.A06 if name == "audit" else AgentId.A08
             if gate is None:
                 return _reject("MISSING_" + owner.value, "MISSING", source="MISSING")
-            self._verify_pair()
+            self._guard()
             return gate.inspect(owner, self._candidate, inputs)
-        if name == "evaluate":
-            preflight_study(replace(self._host.study, assessment=True), **self._paths)
         if name == "decide":
             return _result(
                 {
@@ -338,7 +361,6 @@ class StockGraph:
                 }
             )
         if name == "archive":
-            self._verify_pair()
             self._guard()
         digest, summary, body, _, _ = self._v2(name, seq, task_id)
         if name == "evaluate":
@@ -355,8 +377,9 @@ class StockGraph:
                     "summary": stage["outcome"]["summary"],
                     "protocol_id": report["protocol_id"],
                     "assessment_digest": _digest(report),
-                    "compute_runs": 3 + report["compute_runs"],
-                    "statistical_trials": 1 + report["statistical_trials"],
+                    "compute_runs": workload["candidate"]["compute_runs"] + report["compute_runs"],
+                    "statistical_trials": workload["candidate"]["statistical_trials"]
+                    + report["statistical_trials"],
                 }
             )
         if name == "risk":
@@ -377,6 +400,15 @@ class StockGraph:
         if _digest(report) != _digest(self._assessment):
             raise ValueError("study changed after evaluation")
         return report
+
+    def _limit_reached(self):
+        # The assessment is immutable. Only a live family read can authorize
+        # further work. New computations still reserve in TrialLedger.begin.
+        book = TrialLedger(self._paths["ledger_path"]).export(self._assessment["protocol_id"])
+        return (
+            book["family_statistical_trials"] >= book["manifest"]["trial_limit"]
+            or book["family_compute_runs"] >= book["manifest"]["compute_limit"]
+        )
 
     def _risk(self, digest, inputs):
         report = self._verify_pair()
@@ -414,6 +446,8 @@ class StockGraph:
             or report["risk"]["status"] != "PASS"
         ):
             codes.append(report["stop_reason"] or "STUDY_FAILED")
+        elif self._limit_reached():
+            codes.append("FAMILY_LIMIT")
         if codes:
             ref = inputs["evaluate"]
             dissent = resolve_dissent(
@@ -425,8 +459,20 @@ class StockGraph:
                 return _reject(codes[0], discussion=dissent, **facts)
         return _result(facts)
 
+    def _archive_usage(self, mission):
+        calls = read_role_calls(self._scope.control, mission)
+        not_sent = [
+            c["call_id"] for c in calls if (c["transport"] or {}).get("state") == "NOT_SENT"
+        ]
+        return {
+            "model_calls": len(calls) - len(not_sent),
+            "not_sent_calls": not_sent,
+            "call_evidence": _digest(calls),
+            "call_ids": [c["call_id"] for c in calls],
+            "pending_calls": [c["call_id"] for c in calls if c["status"] == "RESERVED"],
+        }
+
     def _archive(self, inputs, reason):
-        calls = read_role_calls(self._scope.control, self._mission)
         return _result(
             {
                 "failure": bool(reason),
@@ -435,8 +481,7 @@ class StockGraph:
                 "candidate": getattr(self, "_candidate", None),
                 "promotion_allowed": False,
                 "missing": ["A06", "A08"],
-                "model_calls": len(calls),
-                "call_evidence": _digest(calls),
+                **self._archive_usage(self._mission),
                 "mode": self._host.mode,
                 "disposition": "REJECT" if reason else "LAB_ONLY",
             }

@@ -102,7 +102,7 @@ if (Test-Path .\tools\aqs_v33\check_plan.py) { python .\tools\aqs_v33\check_plan
 | T20 | DEV | T17 | PASS | fx1-261223-0843 | [记住研究结论及其适用边界](#v33-t20) |
 | T21 | DEV | T15 T17 | PASS | fx1-261223-0843 | [处理跨轮试验次数及真正样本外验证](#v33-t21) |
 | T22 | DEV | T21 | PASS | fx1-261223-0843 | [八维评价、风险否决和研究停止](#v33-t22) |
-| T23 | DEV | T19 T20 T22 | RECHECK | t23-261223-0101 | [补齐 R2-01 的跨角色调度缺口](#v33-t23) |
+| T23 | DEV | T19 T20 T22 | PASS | fx1-261223-0843 | [补齐 R2-01 的跨角色调度缺口](#v33-t23) |
 | T24 | DEV | T22 | PENDING | - | [让独立复核能发现共同错误](#v33-t24) |
 | T25 | DEV | T15 T21 | PENDING | - | [将历史回放接入独立时钟和账户恢复](#v33-t25) |
 | T26 | DEV | T23 T24 T25 | PENDING | - | [完成 R2-11S 股票增强闭环](#v33-t26) |
