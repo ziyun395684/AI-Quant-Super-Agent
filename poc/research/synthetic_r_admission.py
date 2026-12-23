@@ -25,6 +25,7 @@ from poc.audit.synthetic_review import (
     ReviewRejected,
     SyntheticReviewLedger,
 )
+from poc.research.stock_evidence import stock_store
 from poc.research.synthetic_admission import (
     Finding,
     Gate,
@@ -93,6 +94,8 @@ class RAdmissionRecord:
     prerequisite_digest: str | None
     r_evidence: GateEvidence | None
     created_at: datetime
+    stock_request: str | None = None
+    missing: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         _id(self.admission_id)
@@ -109,6 +112,14 @@ class RAdmissionRecord:
             or re.fullmatch(r"[A-Z][A-Z0-9_]{1,63}", self.reason_code) is None
         ):
             raise AdmissionRejected("canonical admission reason code required")
+        if self.stock_request is not None:
+            _digest(self.stock_request)
+        if self.missing and (
+            not self.stock_request
+            or self.finding is Finding.PASS
+            or self.missing != tuple(g.value for g in Gate if g.value in self.missing)
+        ):
+            raise AdmissionRejected("invalid missing gate list")
         if self.prerequisite_digest is not None:
             _digest(self.prerequisite_digest)
         if self.finding is Finding.PASS:
@@ -126,6 +137,11 @@ class RAdmissionRecord:
         return json.dumps(
             {
                 "schema": 1,
+                **(
+                    {"stock_request": self.stock_request, "missing": self.missing}
+                    if self.stock_request
+                    else {}
+                ),
                 "admission_id": self.admission_id,
                 "version": self.version,
                 "review_id": self.review_id,
@@ -177,6 +193,24 @@ class SyntheticRAdmissionAuthority:
         prerequisites: tuple[GateEvidence, ...],
         now: datetime,
     ) -> RAdmissionRecord:
+        with closing(self._reviews._connect()) as source:
+            if stock_store(source):
+                raise AdmissionRejected("dedicated stock admission required")
+        record = self._decision(admission_id, review_id, version, prerequisites, now)
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if stock_store(conn):
+                raise AdmissionRejected("stock authority required")
+            return self._append_locked(conn, record)
+
+    @classmethod
+    def provision_stock(cls, database, bundle):
+        """Create a fresh, nontransferable TEST fixture, never a formal authority."""
+        from poc.assets.stock_publication import provision
+
+        provision(database, bundle)
+
+    def _decision(self, admission_id, review_id, version, prerequisites, now):
         _id(admission_id)
         _digest(version)
         checked_at = _utc(now)
@@ -213,7 +247,7 @@ class SyntheticRAdmissionAuthority:
                 r_evidence=None,
                 created_at=checked_at,
             )
-        return self._append(record)
+        return record
 
     @staticmethod
     def _evaluate_prerequisites(
@@ -259,6 +293,10 @@ class SyntheticRAdmissionAuthority:
             raise AdmissionIntegrityError("synthetic review chain is inconsistent") from exc
         if review.decision is not ReviewDecision.PASS:
             return "REVIEW_NOT_PASS", None
+        if review.reason_code == "STOCK_TEST_AUTHORITY":
+            with closing(self._reviews._connect()) as source:
+                if not stock_store(source):
+                    return "TEST_AUTHORITY_NOT_PORTABLE", None
         if review.evidence_digest != digest:
             return "REVIEW_DOES_NOT_BIND_PREREQUISITES", None
         if review.created_at > now:
@@ -276,43 +314,52 @@ class SyntheticRAdmissionAuthority:
         )
         return None, evidence
 
-    def _append(self, record: RAdmissionRecord) -> RAdmissionRecord:
-        if type(record) is not RAdmissionRecord:
-            raise AdmissionRejected("typed synthetic R admission record required")
+    def _append_locked(self, conn, record):
+        """Append under the same write lock as any dependent asset transition."""
+        if not conn.in_transaction or type(record) is not RAdmissionRecord:
+            raise AdmissionRejected("locked typed admission required")
         manifest = record.manifest()
-        with closing(self._connect()) as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                self._verify_conn(conn)
-                prior = conn.execute(
-                    "SELECT manifest, entry_hash FROM synthetic_r_admissions WHERE admission_id=?",
-                    (record.admission_id,),
-                ).fetchone()
-                if prior is not None:
-                    conn.rollback()
-                    if prior[0] == manifest:
-                        return record
-                    raise AdmissionRejected("admission ID already exists with different content")
-                previous = conn.execute(
-                    "SELECT entry_hash FROM synthetic_r_admission_chain "
-                    "ORDER BY sequence DESC LIMIT 1"
-                ).fetchone()
-                previous_hash = self.GENESIS if previous is None else previous[0]
-                entry_hash = sha256(bytes.fromhex(previous_hash) + manifest).hexdigest()
-                conn.execute(
-                    "INSERT INTO synthetic_r_admissions(admission_id, manifest, entry_hash) "
-                    "VALUES(?, ?, ?)",
-                    (record.admission_id, manifest, entry_hash),
-                )
-                conn.execute(
-                    "INSERT INTO synthetic_r_admission_chain("
-                    "admission_id, previous_hash, entry_hash) VALUES(?, ?, ?)",
-                    (record.admission_id, previous_hash, entry_hash),
-                )
-                conn.commit()
-            except BaseException:
-                conn.rollback()
-                raise
+        self._verify_conn(conn)
+        prior = conn.execute(
+            "SELECT manifest, entry_hash FROM synthetic_r_admissions WHERE admission_id=?",
+            (record.admission_id,),
+        ).fetchone()
+        if prior is not None:
+            if prior[0] == manifest:
+                return record
+            raise AdmissionRejected("admission ID already exists with different content")
+        if (
+            record.finding is Finding.PASS
+            and conn.execute(
+                "SELECT 1 FROM synthetic_r_admissions "
+                "WHERE json_extract(manifest,'$.review_id')=? AND json_extract(manifest,'$.finding')='PASS'",
+                (record.review_id,),
+            ).fetchone()
+        ):
+            raise AdmissionRejected("review already has a passing admission")
+        previous = conn.execute(
+            "SELECT entry_hash FROM synthetic_r_admission_chain ORDER BY sequence DESC LIMIT 1"
+        ).fetchone()
+        previous_hash = self.GENESIS if previous is None else previous[0]
+        entry_hash = sha256(bytes.fromhex(previous_hash) + manifest).hexdigest()
+        admission = conn.execute(
+            "INSERT INTO synthetic_r_admissions(admission_id, manifest, entry_hash) "
+            "VALUES(?, ?, ?)",
+            (record.admission_id, manifest, entry_hash),
+        )
+        if admission.rowcount != 1:
+            raise AdmissionIntegrityError("admission write incomplete")
+        chain = conn.execute(
+            "INSERT INTO synthetic_r_admission_chain("
+            "admission_id, previous_hash, entry_hash) VALUES(?, ?, ?)",
+            (record.admission_id, previous_hash, entry_hash),
+        )
+        if chain.rowcount != 1 or conn.execute(
+            "SELECT manifest, entry_hash FROM synthetic_r_admissions WHERE admission_id=?",
+            (record.admission_id,),
+        ).fetchone() != (manifest, entry_hash):
+            raise AdmissionIntegrityError("admission chain write incomplete")
+        self._verify_conn(conn)
         return record
 
     def get(self, admission_id: str) -> RAdmissionRecord:
@@ -340,9 +387,13 @@ class SyntheticRAdmissionAuthority:
                 None if data["r_evidence"] is None else _evidence_from_manifest(data["r_evidence"])
             ),
             created_at=datetime.fromisoformat(data["created_at"]),
+            stock_request=data.get("stock_request"),
+            missing=tuple(data.get("missing", ())),
         )
 
-    def pass_for_review(self, review_id: str) -> RAdmissionRecord | None:
+    def pass_for_review(
+        self, review_id: str, *, now: datetime | None = None
+    ) -> RAdmissionRecord | None:
         """Return only a currently usable pass. Historical records remain available via get."""
         if (
             not isinstance(review_id, str)
@@ -354,6 +405,9 @@ class SyntheticRAdmissionAuthority:
             rows = conn.execute(
                 "SELECT manifest FROM synthetic_r_admissions ORDER BY admission_id"
             ).fetchall()
+            stock = stock_store(conn)
+        if stock and now is None:
+            raise AdmissionRejected("stock eligibility requires a current check time")
         matches: list[RAdmissionRecord] = []
         for (manifest,) in rows:
             data = json.loads(manifest)
@@ -363,6 +417,14 @@ class SyntheticRAdmissionAuthority:
             raise AdmissionIntegrityError("multiple passing R admissions for one review")
         if matches and self._reviews.has_veto(self._reviews.get(review_id)):
             return None
+        if matches and stock:
+            from poc.assets.stock_publication import current_stock
+
+            return current_stock(self, matches[0], _utc(now))
+        if matches and now is not None:
+            record = matches[0]
+            if not record.created_at <= _utc(now) < record.r_evidence.expires_at:
+                return None
         return matches[0] if matches else None
 
     def verify(self) -> int:
@@ -376,6 +438,7 @@ class SyntheticRAdmissionAuthority:
             "a.manifest, a.entry_hash FROM synthetic_r_admission_chain c "
             "JOIN synthetic_r_admissions a USING(admission_id) ORDER BY c.sequence"
         ).fetchall()
+        stock = stock_store(conn)
         previous = cls.GENESIS
         for expected, (
             sequence,
@@ -394,6 +457,8 @@ class SyntheticRAdmissionAuthority:
                 raise AdmissionIntegrityError("admission entry hash mismatch")
             data = json.loads(manifest)
             canonical = json.dumps(data, sort_keys=True, separators=(",", ":")).encode("ascii")
+            if stock != ("stock_request" in data):
+                raise AdmissionIntegrityError("R journal outside its issuing scope")
             if data.get("admission_id") != admission_id or canonical != manifest:
                 raise AdmissionIntegrityError("admission manifest is noncanonical")
             previous = entry_hash

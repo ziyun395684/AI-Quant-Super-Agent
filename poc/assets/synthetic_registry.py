@@ -3,6 +3,7 @@
 This is a research-workflow fixture only. It never grants production qualification,
 enables live trading, or treats a synthetic PASS as a real independent R approval.
 """
+
 from __future__ import annotations
 
 import json
@@ -15,6 +16,7 @@ from hashlib import sha256
 from pathlib import Path
 
 from poc.audit.synthetic_review import ReviewDecision, SyntheticReviewLedger
+from poc.research.stock_evidence import stock_store
 
 
 class AssetRejected(ValueError):
@@ -88,8 +90,14 @@ class SyntheticAssetRegistry:
         return conn
 
     @staticmethod
-    def _append_event(conn: sqlite3.Connection, event_id: str, asset_id: str,
-                      event_type: str, payload: dict, now: datetime) -> None:
+    def _append_event(
+        conn: sqlite3.Connection,
+        event_id: str,
+        asset_id: str,
+        event_type: str,
+        payload: dict,
+        now: datetime,
+    ) -> None:
         _id(event_id)
         body = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("ascii")
         digest = sha256(body).hexdigest()
@@ -101,80 +109,111 @@ class SyntheticAssetRegistry:
             if prior != (asset_id, event_type, body, digest):
                 raise AssetConflict("asset event ID already exists with different content")
             return
-        conn.execute(
+        written = conn.execute(
             "INSERT INTO synthetic_asset_events(event_id, asset_id, event_type, payload, event_digest, created_at) "
             "VALUES(?, ?, ?, ?, ?, ?)",
             (event_id, asset_id, event_type, body, digest, now.isoformat(timespec="microseconds")),
         )
+        if written.rowcount != 1 or conn.execute(
+            "SELECT asset_id,event_type,payload,event_digest FROM synthetic_asset_events WHERE event_id=?",
+            (event_id,),
+        ).fetchone() != (asset_id, event_type, body, digest):
+            raise AssetConflict("asset event write incomplete")
 
-    def register(self, asset_id: str, candidate_digest: str, code_digest: str,
-                 *, event_id: str, now: datetime) -> AssetSnapshot:
-        _id(asset_id); _digest(candidate_digest); _digest(code_digest); now = _utc(now)
-        payload = {"candidate_digest": candidate_digest, "code_digest": code_digest}
+    def register(
+        self,
+        asset_id: str,
+        candidate_digest: str,
+        code_digest: str,
+        *,
+        event_id: str,
+        now: datetime,
+    ) -> AssetSnapshot:
         with closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
-            prior = conn.execute(
-                "SELECT candidate_digest, code_digest FROM synthetic_assets WHERE asset_id=?",
-                (asset_id,),
-            ).fetchone()
-            if prior is None:
-                if conn.execute(
-                    "SELECT 1 FROM synthetic_veto_subjects WHERE subject IN (?, ?)",
-                    (asset_id, candidate_digest),
-                ).fetchone():
-                    raise AssetRejected("cannot register an asset with an audit veto")
-                conn.execute(
-                    "INSERT INTO synthetic_assets(asset_id, candidate_digest, code_digest, state, updated_at) "
-                    "VALUES(?, ?, ?, ?, ?)",
-                    (asset_id, candidate_digest, code_digest, AssetState.CANDIDATE,
-                     now.isoformat(timespec="microseconds")),
-                )
-            elif prior != (candidate_digest, code_digest):
-                raise AssetConflict("asset ID already exists with different candidate/code")
-            self._append_event(conn, event_id, asset_id, "REGISTERED", payload, now)
+            if stock_store(conn):
+                raise AssetRejected("test stock scope is sealed")
+            self._register_locked(conn, asset_id, candidate_digest, code_digest, event_id, now)
             conn.commit()
         return self.get(asset_id)
 
-    def attach_review(self, asset_id: str, review_id: str, *, event_id: str,
-                      now: datetime) -> AssetSnapshot:
-        _id(asset_id); _id(review_id); now = _utc(now)
+    def _register_locked(self, conn, asset_id, candidate_digest, code_digest, event_id, now):
+        _id(asset_id)
+        _digest(candidate_digest)
+        _digest(code_digest)
+        now = _utc(now)
+        payload = {"candidate_digest": candidate_digest, "code_digest": code_digest}
+        prior = conn.execute(
+            "SELECT candidate_digest, code_digest FROM synthetic_assets WHERE asset_id=?",
+            (asset_id,),
+        ).fetchone()
+        if prior is None:
+            if conn.execute(
+                "SELECT 1 FROM synthetic_veto_subjects WHERE subject IN (?, ?)",
+                (asset_id, candidate_digest),
+            ).fetchone():
+                raise AssetRejected("cannot register an asset with an audit veto")
+            conn.execute(
+                "INSERT INTO synthetic_assets(asset_id, candidate_digest, code_digest, state, updated_at) "
+                "VALUES(?, ?, ?, ?, ?)",
+                (
+                    asset_id,
+                    candidate_digest,
+                    code_digest,
+                    AssetState.CANDIDATE,
+                    now.isoformat(timespec="microseconds"),
+                ),
+            )
+        elif prior != (candidate_digest, code_digest):
+            raise AssetConflict("asset ID already exists with different candidate/code")
+        self._append_event(conn, event_id, asset_id, "REGISTERED", payload, now)
+
+    def attach_review(
+        self, asset_id: str, review_id: str, *, event_id: str, now: datetime
+    ) -> AssetSnapshot:
+        _id(asset_id)
+        _id(review_id)
+        now = _utc(now)
         review = self._reviews.get(review_id)
         review_manifest = review.manifest()
         review_digest = sha256(review_manifest).hexdigest()
         with closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
+            if stock_store(conn) or review.reason_code == "STOCK_TEST_AUTHORITY":
+                raise AssetRejected("stock assets require an atomic independent R decision")
             if review.decision is not ReviewDecision.PASS or self._reviews.has_veto(review):
                 raise AssetRejected(
                     "only a passing synthetic review without a veto can mark an asset reviewed"
                 )
             row = conn.execute(
                 "SELECT candidate_digest, code_digest, state, review_id, review_digest "
-                "FROM synthetic_assets WHERE asset_id=?", (asset_id,)
+                "FROM synthetic_assets WHERE asset_id=?",
+                (asset_id,),
             ).fetchone()
             if row is None:
                 raise AssetRejected("asset does not exist")
-            if row[2] == AssetState.INVALIDATED or conn.execute(
-                "SELECT 1 FROM synthetic_veto_subjects WHERE subject IN (?, ?)",
-                (asset_id, row[0]),
-            ).fetchone():
+            if (
+                row[2] == AssetState.INVALIDATED
+                or conn.execute(
+                    "SELECT 1 FROM synthetic_veto_subjects WHERE subject IN (?, ?)",
+                    (asset_id, row[0]),
+                ).fetchone()
+            ):
                 raise AssetRejected("invalidated asset cannot be reviewed or resurrected")
             if row[2] == AssetState.ARCHIVED:
                 raise AssetRejected("archived asset cannot be promoted")
             if row[3] is not None and (row[3], row[4]) != (review_id, review_digest):
                 raise AssetConflict("asset is already bound to another review")
-            payload = {"review_id": review_id, "review_digest": review_digest}
-            self._append_event(conn, event_id, asset_id, "SYNTHETIC_REVIEWED", payload, now)
-            conn.execute(
-                "UPDATE synthetic_assets SET state=?, review_id=?, review_digest=?, updated_at=? WHERE asset_id=?",
-                (AssetState.REVIEWED, review_id, review_digest,
-                 now.isoformat(timespec="microseconds"), asset_id),
-            )
+            self._attach_locked(conn, asset_id, review_id, review_digest, event_id, now)
             conn.commit()
         return self.get(asset_id)
 
-    def invalidate(self, asset_id: str, reason: str, *, event_id: str,
-                   now: datetime) -> AssetSnapshot:
-        _id(asset_id); _id(event_id); now = _utc(now)
+    def invalidate(
+        self, asset_id: str, reason: str, *, event_id: str, now: datetime
+    ) -> AssetSnapshot:
+        _id(asset_id)
+        _id(event_id)
+        now = _utc(now)
         if not isinstance(reason, str) or re.fullmatch(r"[A-Z][A-Z0-9_]{1,63}", reason) is None:
             raise AssetRejected("canonical invalidation reason required")
         with self._reviews.research_transaction(self._database) as conn:
@@ -193,20 +232,57 @@ class SyntheticAssetRegistry:
                     conn.rollback()
                     return self.get(asset_id)
                 raise AssetConflict("invalidated asset cannot be rebound")
-            self._append_event(conn, event_id, asset_id, "INVALIDATED", {"reason": reason}, now)
-            conn.execute(
-                "UPDATE synthetic_assets SET state=?, invalidation_reason=?, updated_at=? WHERE asset_id=?",
-                (AssetState.INVALIDATED, reason, now.isoformat(timespec="microseconds"), asset_id),
-            )
-            from poc.research.audit_invalidation import withdraw_asset
-
-            withdraw_asset(conn, asset_id, reason, event_id, now)
+            self._invalidate_locked(conn, asset_id, reason, event_id, now)
         return self.get(asset_id)
 
+    def _attach_locked(self, conn, asset_id, review_id, review_digest, event_id, now):
+        payload = {"review_id": review_id, "review_digest": review_digest}
+        self._append_event(conn, event_id, asset_id, "SYNTHETIC_REVIEWED", payload, now)
+        written = conn.execute(
+            "UPDATE synthetic_assets SET state=?, review_id=?, review_digest=?, updated_at=? WHERE asset_id=?",
+            (
+                AssetState.REVIEWED,
+                review_id,
+                review_digest,
+                now.isoformat(timespec="microseconds"),
+                asset_id,
+            ),
+        )
+
+        if written.rowcount != 1 or conn.execute(
+            "SELECT state,review_id,review_digest,updated_at FROM synthetic_assets WHERE asset_id=?",
+            (asset_id,),
+        ).fetchone() != (
+            AssetState.REVIEWED,
+            review_id,
+            review_digest,
+            now.isoformat(timespec="microseconds"),
+        ):
+            raise AssetConflict("asset review write incomplete")
+
+    def _invalidate_locked(self, conn, asset_id, reason, event_id, now):
+        self._append_event(conn, event_id, asset_id, "INVALIDATED", {"reason": reason}, now)
+        written = conn.execute(
+            "UPDATE synthetic_assets SET state=?, invalidation_reason=?, updated_at=? WHERE asset_id=?",
+            (AssetState.INVALIDATED, reason, now.isoformat(timespec="microseconds"), asset_id),
+        )
+        if written.rowcount != 1 or conn.execute(
+            "SELECT state,invalidation_reason,updated_at FROM synthetic_assets WHERE asset_id=?",
+            (asset_id,),
+        ).fetchone() != (AssetState.INVALIDATED, reason, now.isoformat(timespec="microseconds")):
+            raise AssetConflict("asset withdrawal write incomplete")
+        from poc.research.audit_invalidation import withdraw_asset
+
+        withdraw_asset(conn, asset_id, reason, event_id, now)
+
     def archive(self, asset_id: str, *, event_id: str, now: datetime) -> AssetSnapshot:
-        _id(asset_id); _id(event_id); now = _utc(now)
+        _id(asset_id)
+        _id(event_id)
+        now = _utc(now)
         with closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
+            if stock_store(conn):
+                raise AssetRejected("use a stock withdrawal, not a generic archive")
             row = conn.execute(
                 "SELECT state FROM synthetic_assets WHERE asset_id=?", (asset_id,)
             ).fetchone()
@@ -233,7 +309,13 @@ class SyntheticAssetRegistry:
         if row is None:
             raise KeyError(asset_id)
         return AssetSnapshot(
-            asset_id, row[0], row[1], row[2], row[3], row[4], row[5],
+            asset_id,
+            row[0],
+            row[1],
+            row[2],
+            row[3],
+            row[4],
+            row[5],
             datetime.fromisoformat(row[6]),
         )
 
@@ -276,11 +358,13 @@ class SyntheticAssetRegistry:
         with closing(self._connect()) as conn:
             rows = conn.execute(
                 "SELECT event_id,event_type,payload,event_digest FROM synthetic_asset_events "
-                "WHERE asset_id=? ORDER BY sequence", (asset_id,)
+                "WHERE asset_id=? ORDER BY sequence",
+                (asset_id,),
             ).fetchall()
             asset = conn.execute(
                 "SELECT candidate_digest,code_digest,state,review_id,review_digest,"
-                "invalidation_reason FROM synthetic_assets WHERE asset_id=?", (asset_id,)
+                "invalidation_reason FROM synthetic_assets WHERE asset_id=?",
+                (asset_id,),
             ).fetchone()
         if asset is None or not rows:
             raise AssetRejected("asset lifecycle evidence is missing")
@@ -298,13 +382,23 @@ class SyntheticAssetRegistry:
                     raise AssetConflict("invalid asset registration history")
                 projection[0], projection[1] = payload["candidate_digest"], payload["code_digest"]
             elif event_type == "SYNTHETIC_REVIEWED":
-                if projection[0] is None or projection[2] in (AssetState.INVALIDATED, AssetState.ARCHIVED):
+                if projection[0] is None or projection[2] in (
+                    AssetState.INVALIDATED,
+                    AssetState.ARCHIVED,
+                ):
                     raise AssetConflict("invalid review event ordering")
                 if set(payload) != {"review_id", "review_digest"}:
                     raise AssetConflict("invalid review event payload")
-                if projection[3] is not None and (projection[3], projection[4]) != (payload["review_id"], payload["review_digest"]):
+                if projection[3] is not None and (projection[3], projection[4]) != (
+                    payload["review_id"],
+                    payload["review_digest"],
+                ):
                     raise AssetConflict("review binding changed in event history")
-                projection[2], projection[3], projection[4] = AssetState.REVIEWED, payload["review_id"], payload["review_digest"]
+                projection[2], projection[3], projection[4] = (
+                    AssetState.REVIEWED,
+                    payload["review_id"],
+                    payload["review_digest"],
+                )
             elif event_type == "INVALIDATED":
                 if (
                     projection[0] is None
@@ -314,7 +408,11 @@ class SyntheticAssetRegistry:
                     raise AssetConflict("invalid invalidation event ordering")
                 projection[2], projection[5] = AssetState.INVALIDATED, payload["reason"]
             elif event_type == "ARCHIVED":
-                if projection[0] is None or projection[2] in (AssetState.INVALIDATED, AssetState.ARCHIVED) or payload:
+                if (
+                    projection[0] is None
+                    or projection[2] in (AssetState.INVALIDATED, AssetState.ARCHIVED)
+                    or payload
+                ):
                     raise AssetConflict("invalid archive event ordering")
                 projection[2] = AssetState.ARCHIVED
             else:
@@ -329,6 +427,7 @@ class SyntheticAssetRegistry:
         with closing(self._connect()) as conn:
             rows = conn.execute(
                 "SELECT event_id, event_type, event_digest FROM synthetic_asset_events "
-                "WHERE asset_id=? ORDER BY sequence", (asset_id,)
+                "WHERE asset_id=? ORDER BY sequence",
+                (asset_id,),
             ).fetchall()
         return tuple(rows)

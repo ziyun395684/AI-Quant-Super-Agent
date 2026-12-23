@@ -47,3 +47,7 @@
 ## 10. 本地研究端到端 runbook（2026-12-15，一期）
 
 - [x] 10.1 本地研究端到端 runbook（2026-12-15，一期口径 A 收尾）：新增 `scripts/run_local_runbook.py` 编排器（预检 → 主研究链全开关 → 协议横向对比 → 失败归档 → 逐步产物核验 → 运行清单报告），支持 `--dry-run`/`--verify-only`/`--out-dir`/`--eval-config`，输出确定性运行清单摘要与边界声明；新增 `docs/LOCAL-RESEARCH-RUNBOOK.md` 从零跑通手册（分步可复制命令、产物清单、故障排查、多 Agent 协作/控制台手工章节）；`tests/unit/test_local_research_runbook.py` 17 项通过，含从空目录端到端跑通与文档/命令对账。PRD 无对应需求编号，trace/audit 状态与统计不变；不构成正式验收或实盘能力。
+
+## 11. 合成股票证据与失效
+
+- [x] V3.3 T30 按 §7.3 核验股票协议分区、G1–G6、G7-A 与独立 R，原子发布到隔离测试库，保留失效历史与三类示例，不授予正式资格。合成股票 DEV，待主审。[本地收据](../../../artifacts/v33/T30/dev-261223-1611/result.json)

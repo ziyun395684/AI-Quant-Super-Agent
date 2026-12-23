@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import json
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
 
+from poc.assets import stock_publication
 from poc.assets.synthetic_registry import AssetConflict, AssetRejected, SyntheticAssetRegistry
 from poc.audit.synthetic_review import SyntheticReviewLedger
+from poc.research.stock_evidence import stock_store
+from poc.research.stock_evidence import timestamp as stock_timestamp
 from poc.research.synthetic_r_admission import (
     AdmissionIntegrityError,
     AdmissionRejected,
@@ -40,6 +44,36 @@ class SyntheticDossierExporter:
         self._assets = assets
         self._reviews = reviews
         self._r_admissions = r_admissions
+
+    def export_stock(self, *, now: datetime) -> ResearchDossier:
+        if self._r_admissions is None or self._reviews is not self._r_admissions._reviews:
+            raise DossierRejected("independent stock authority required")
+        document = stock_publication.view(self._r_admissions, self._assets, now)
+        document["exported_at"] = stock_timestamp(now)
+        payload = json.dumps(document, sort_keys=True, separators=(",", ":")).encode("ascii")
+        return ResearchDossier(
+            document["asset"]["asset_id"], payload, sha256(payload).hexdigest(), now
+        )
+
+    def verify_stock(self, dossier: ResearchDossier, *, now: datetime) -> None:
+        if type(dossier) is not ResearchDossier:
+            raise DossierRejected("typed stock dossier required")
+        latest = self.export_stock(now=now)
+        expected = json.loads(latest.payload)
+        expected["exported_at"] = stock_timestamp(dossier.created_at)
+        if (
+            dossier.created_at > now
+            or dossier.created_at < datetime.fromisoformat(expected["asset"]["updated_at"])
+            or any(
+                dossier.created_at < datetime.fromisoformat(attempt["at"])
+                for attempt in expected["attempts"]
+            )
+            or dossier.asset_id != latest.asset_id
+            or dossier.payload
+            != json.dumps(expected, sort_keys=True, separators=(",", ":")).encode("ascii")
+            or dossier.digest != sha256(dossier.payload).hexdigest()
+        ):
+            raise DossierRejected("stock dossier no longer matches the current authority")
 
     def verify(self, dossier: ResearchDossier, *, expected_asset_id: str) -> None:
         if type(dossier) is not ResearchDossier or dossier.asset_id != expected_asset_id:
@@ -90,6 +124,9 @@ class SyntheticDossierExporter:
         if not isinstance(created_at, datetime) or created_at.utcoffset() is None:
             raise DossierRejected("timezone-aware export timestamp required")
         timestamp = created_at.astimezone(UTC)
+        with closing(self._assets._connect()) as conn:
+            if stock_store(conn):
+                raise DossierRejected("stock dossiers require current stock authority")
         asset = self._assets.get(asset_id)
         try:
             events = self._assets.verify_events(asset_id)
@@ -101,6 +138,8 @@ class SyntheticDossierExporter:
                 record = self._reviews.get(asset.review_id)
             except (KeyError, ValueError) as exc:
                 raise DossierRejected("bound synthetic review record is unavailable") from exc
+            if record.reason_code == "STOCK_TEST_AUTHORITY":
+                raise DossierRejected("stock review cannot be exported outside its authority")
             review_manifest = record.manifest()
             review_digest = sha256(review_manifest).hexdigest()
             if review_digest != asset.review_digest:
@@ -120,7 +159,7 @@ class SyntheticDossierExporter:
             if asset.review_id is None or review is None:
                 raise DossierRejected("passing independent R admission requires a review record")
             try:
-                admission = self._r_admissions.pass_for_review(asset.review_id)
+                admission = self._r_admissions.pass_for_review(asset.review_id, now=timestamp)
             except (AdmissionRejected, AdmissionIntegrityError) as exc:
                 raise DossierRejected(
                     "independent R admission evidence failed integrity verification"
