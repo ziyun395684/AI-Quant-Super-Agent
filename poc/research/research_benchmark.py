@@ -19,6 +19,7 @@ from poc.research.benchmark_design import (
     synthetic_plan,
 )
 from poc.research.benchmark_proposals import propose, validate_proposals
+from poc.research.benchmark_reconciliation import check_version, reconcile_score
 from poc.research.benchmark_statistics import summarize
 from poc.research.trial_ledger import TrialLedger
 
@@ -146,6 +147,7 @@ class _Attempts:
         self.barrier = None
 
     def run(self, stage, version, threshold, parent, prices):
+        check_version(self.protocol, version, threshold, self.study)
         outer = self.protocol["folds"][0]["outer"]
         window = outer if stage == "OUTER" else None
         inputs = {"threshold": threshold, "prices": _digest(prices)}
@@ -179,6 +181,18 @@ class _Attempts:
                 state = "FAILED"
                 evidence = {**inputs, "error": type(exc).__name__}
             else:
+                if stage != "SEAL":
+                    try:
+                        reconcile_score(score, prices, threshold, self.study)
+                    except (ArithmeticError, LookupError, TypeError, ValueError) as exc:
+                        # Integrity failures consume this attempt and stop the
+                        # experiment. They are never missing-at-random scores.
+                        self.ledger.finish(
+                            aid,
+                            state="FAILED",
+                            evidence={**inputs, "error": "INVALID_TRIAL_RESULT"},
+                        )
+                        raise ValueError(f"inconsistent {stage} account or signal") from exc
                 state = "COMPLETED"
                 evidence = {**inputs, "result": score}
             self.ledger.finish(aid, state=state, evidence=evidence)
@@ -211,19 +225,15 @@ class _Attempts:
             or rec["state"] not in ("COMPLETED", "FAILED")
             or rec["compute_runs"] != int(stage != "SEAL")
             or rec["statistical_trials"] != int(stage == "FIT")
-            or any(detail.get(k) != v for k, v in inputs.items())
+            or _encode({k: detail.get(k) for k in inputs}) != _encode(inputs)
         ):
             raise ValueError("unexpected benchmark lineage")
         result = detail.get("result")
         if rec["state"] == "COMPLETED" and stage != "SEAL":
-            if (
-                not result
-                or result["threshold_bps"] != threshold
-                or result["cost_bps"] != self.study.cost_bps
-                or result["holding"] != self.study.holding
-                or tuple(r["price"] for r in result["rows"]) != prices
-            ):
-                raise ValueError("unexpected trial result")
+            if set(detail) != set(inputs) | {"result"}:
+                raise ValueError("unexpected successful trial evidence")
+            if not self.write:
+                reconcile_score(result, prices, threshold, self.study)
         elif result is not None or (rec["state"] == "FAILED" and not detail.get("error")):
             raise ValueError("incorrect failure receipt")
         return {
@@ -304,9 +314,12 @@ def _consume(selection, journal, prices):
             return "NO_CANDIDATE", selection["reason"], None
         return "FAILED", selection["reason"], None
     score = journal.run("OUTER", seal["version"], seal["threshold"], seal["attempt_id"], prices)
-    if score["error"]:
-        return "FAILED", score["error"], None
-    result = score["result"]
+    return _classification(score["result"], score["error"])
+
+
+def _classification(result, error):
+    if error:
+        return "FAILED", error, None
     if not result["orders"]:
         return "CASH", "NO_SIGNAL", result
     if not result["fills"]:
@@ -354,6 +367,23 @@ def _outcome(sel, journal, outcome, timing, barrier):
         raise ValueError("invalid or exhausted benchmark timing")
     register = journal.verify()
     seal = sel["seal"] or {}
+    if _digest(sel) != barrier["seals"][journal.arm]:
+        raise ValueError("selection changed after synchronous seal")
+    if seal:
+        last = register["attempts"][-1]
+        detail = last["evidence"]
+        if (
+            last["stage"] != "OUTER"
+            or last["parent"] != seal["attempt_id"]
+            or last["version"] != seal["version"]
+            or detail["threshold"] != seal["threshold"]
+            or detail["barrier"] != _digest(barrier)
+            or _encode(outcome)
+            != _encode(_classification(detail.get("result"), detail.get("error")))
+        ):
+            raise ValueError("benchmark outcome differs from charged outer trial")
+    elif result is not None or status not in ("NO_CANDIDATE", "FAILED"):
+        raise ValueError("unsealed benchmark outcome")
     proposal = sel["proposal"]
     usage = {
         **timing,
