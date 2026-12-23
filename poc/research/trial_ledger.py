@@ -315,6 +315,21 @@ class TrialLedger:
                 "evidence": json.loads(row["evidence"] or "null"),
             }
 
+    def _check_stage(self, manifest, rows, stage, version, parent, window, fold):
+        _check_lineage(rows, stage, version, parent, window, manifest["folds"][fold]["outer"])
+
+    def _checked_outcome(self, manifest, row, state, evidence):
+        # Historical unlabelled stock receipts stay stock-only.
+        if evidence.get("market", "STOCK") != manifest["market"]:
+            raise ValueError("attempt evidence market mismatch")
+        if (
+            row["stage"] == "SEAL"
+            and state == "COMPLETED"
+            and evidence.get("window") != manifest["folds"][row["fold"]]["outer"]
+        ):
+            raise ValueError("wrong sealed window")
+        return state, _encode(evidence)
+
     def begin(
         self,
         protocol_id: str,
@@ -345,7 +360,7 @@ class TrialLedger:
             if plan["train"][0] <= self._exposure(conn):
                 raise ValueError(f"past {self._market} exposure")
             rows = [r for r in attempts if r["fold"] == fold]
-            _check_lineage(rows, stage, version, parent, window, plan["outer"])
+            self._check_stage(manifest, rows, stage, version, parent, window, fold)
             trials = int(stage in ("FIT", "REGENERATE"))
             runs = int(stage != "SEAL")
             if (
@@ -374,16 +389,7 @@ class TrialLedger:
             if not row:
                 raise ValueError("unknown attempt")
             manifest = self._export(conn, row["protocol_id"])["manifest"]
-            # Historical unlabelled stock receipts stay stock-only.
-            if evidence.get("market", "STOCK") != manifest["market"]:
-                raise ValueError("attempt evidence market mismatch")
-            if (
-                row["stage"] == "SEAL"
-                and state == "COMPLETED"
-                and evidence.get("window") != manifest["folds"][row["fold"]]["outer"]
-            ):
-                raise ValueError("wrong sealed window")
-            outcome = (state, _encode(evidence))
+            outcome = self._checked_outcome(manifest, row, state, evidence)
             conn.execute(
                 "INSERT OR IGNORE INTO trial_outcomes VALUES(?,?,?,?)",
                 (attempt_id, *outcome, _identity(attempt_id, *outcome)),

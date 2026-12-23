@@ -281,6 +281,13 @@ def _protocol(panel, market, plan):
         "family_id": _digest(["FUTURES", "intraday", market.root]),
         "root": market.root,
         "data_digest": market.data_digest,
+        "window_quotes": [
+            {
+                role: _digest([[asdict(q) for q in market.books[day].values()] for day in block])
+                for role, block in fold.items()
+            }
+            for fold in folds
+        ],
         "calendar_digest": _digest(calendar),
         "calendar": calendar,
         "deliveries": [asdict(d) for d in panel.deliveries],
@@ -307,6 +314,186 @@ def _plan_from(manifest):
         return FuturesPlan(**(values | {"search_bps": tuple(values["search_bps"])}))
     except (TypeError, KeyError) as exc:
         raise ValueError("malformed futures plan") from exc
+
+
+_ROLE = {"FIT": "train", "VALIDATE": "validation", "SEAL": "outer", "OUTER": "outer"}
+
+
+def _reservation(manifest, protocol, attempt, fold, stage, version):
+    for n in manifest["search_bps"]:
+        if manifest["candidates"][str(n)]["version"] == version:
+            return {
+                "protocol_id": protocol,
+                "attempt_id": attempt,
+                "market": "FUTURES",
+                "data_digest": manifest["data_digest"],
+                "fold": fold,
+                "stage": stage,
+                "window": manifest["folds"][fold][_ROLE[stage]],
+                "version": version,
+                "threshold_bps": n,
+            }
+    raise ValueError("unknown futures candidate")
+
+
+def _check_selection(manifest, rows, stage, version, parent):
+    """Check only the current fold, under the same write lock as the reservation."""
+    versions = {c["version"] for c in manifest["candidates"].values()}
+    if stage not in _ROLE or version not in versions or "window_quotes" not in manifest:
+        raise ValueError("unregistered futures stage, data or version")
+    if any(row["state"] not in ("COMPLETED", "STARTED") for row in rows):
+        raise ValueError("futures search stopped after unsuccessful attempt")
+    if stage == "FIT":
+        return
+
+    def winners(source, expected, count):
+        records = [r for r in rows if r["stage"] == source]
+        if (
+            len(records) != len(expected)
+            or {r["version"] for r in records} != expected
+            or any(r["state"] != "COMPLETED" for r in records)
+        ):
+            raise ValueError("incomplete futures selection stage")
+        ranked = sorted(
+            records, key=lambda r: (-r["evidence"]["net_cents"], r["evidence"]["threshold_bps"])
+        )
+        return {r["version"]: r["attempt_id"] for r in ranked[:count]}
+
+    trained = winners("FIT", versions, 2)
+    if stage == "VALIDATE":
+        if trained.get(version) != parent:
+            raise ValueError("validation outside training top two")
+        return
+    selected = winners("VALIDATE", set(trained), 1)
+    if version not in selected or (stage == "SEAL" and selected[version] != parent):
+        raise ValueError("candidate lost frozen validation ranking")
+
+
+def _check_targets(manifest, days, signals, sessions):
+    # Follow the declared delivery chain, independently of signal direction.
+    contracts = [d["spec"]["contract"] for d in manifest["deliveries"]]
+    rolls = manifest["rolls"]
+    side = held = 0
+    for i, day in enumerate(days):
+        index = sum(roll < day for roll in rolls)
+        contract = contracts[index]
+        roll_to = contracts[index + 1] if day in rolls and i + 1 < len(days) else None
+        target = signals[i]["target_lots"]
+        if type(target) is not int or target not in (-1, 0, 1):
+            raise ValueError("invalid lot target")
+        if i >= len(days) - 2:
+            if target:
+                raise ValueError("position escapes scoring window")
+            action = "FLATTEN" if side else "END"
+        elif side == target:
+            action = "HOLD"
+        else:
+            action = {1: "LONG", -1: "SHORT", 0: "EXIT"}[target]
+        expected = {
+            "day": day,
+            "contract": contract,
+            "signal": action,
+            "held": held,
+            "roll_to": roll_to,
+            "target_lots": target,
+        }
+        position = [roll_to or contract, target] if target else None
+        if _encode(signals[i]) != _encode(expected) or _encode(sessions[i]["target"]) != _encode(
+            position
+        ):
+            raise ValueError("signal and execution context mismatch")
+        held = (held + 1 if side == target else 1) if target else 0
+        side = target
+
+
+def _check_execution_receipt(manifest, binding, evidence):
+    """Bind the host output to the frozen input and score, without another trial."""
+    role = _ROLE[binding["stage"]]
+    candidate = manifest["candidates"][str(binding["threshold_bps"])]
+    start, end = binding["window"]
+    days = [s["day"] for s in manifest["calendar"] if start <= s["day"] <= end]
+    for name in ("signals", "sessions", "settlements"):
+        records = evidence.get(name)
+        if (
+            not isinstance(records, list)
+            or len(records) != len(days)
+            or any(
+                not isinstance(record, dict) or record.get("day") != day
+                for record, day in zip(records, days, strict=True)
+            )
+        ):
+            raise ValueError("wrong or incomplete futures scoring window")
+    sessions = evidence["sessions"]
+    quotes = [s.get("quotes") for s in sessions]
+    if _digest(quotes) != manifest["window_quotes"][binding["fold"]][role]:
+        raise ValueError("quotes differ from frozen futures window")
+
+    rows = evidence["settlements"]
+    cash = manifest["plan"]["initial_cash"]
+    for i, (signal, session, row) in enumerate(
+        zip(evidence["signals"], sessions, rows, strict=True)
+    ):
+        if (
+            signal.keys() != {"day", "contract", "signal", "held", "roll_to", "target_lots"}
+            or session.keys() != {"day", "quotes", "target"}
+            or row.keys()
+            != {
+                "day",
+                "variation",
+                "fees",
+                "slippage",
+                "equity",
+                "margin",
+                "position",
+                "maintenance",
+                "available",
+                "legs",
+            }
+            or any(
+                type(row[k]) is not int
+                for k in (
+                    "variation",
+                    "fees",
+                    "slippage",
+                    "equity",
+                    "margin",
+                    "maintenance",
+                    "available",
+                )
+            )
+            or row["position"] != (sessions[i - 1]["target"] if i else None)
+            or row["equity"]
+            != (rows[i - 1]["equity"] if i else cash)
+            + row["variation"]
+            - row["fees"]
+            - row["slippage"]
+            or row["available"] != row["equity"] - row["margin"]
+        ):
+            raise ValueError("invalid futures scoring record")
+    if rows[0]["equity"] != cash or rows[-1]["position"] is not None:
+        raise ValueError("invalid futures window boundary")
+    _check_targets(manifest, days, evidence["signals"], sessions)
+    metrics, _ = _metrics({"settlements": rows})
+    digest = _digest(rows)
+    expected = binding | {
+        "format": manifest["engine"],
+        "scope": "LAB_OFFLINE",
+        "source": manifest["source"],
+        "market_executability": "NOT_EVALUATED",
+        "initial_cash": cash,
+        "specs": [d["spec"] for d in manifest["deliveries"]],
+        "strategy": candidate["strategy"],
+        "strategy_digest": _digest(candidate["strategy"]),
+        "signals": evidence["signals"],
+        "sessions": sessions,
+        "settlements": rows,
+        "event_digest": digest,
+        "batch_digest": digest,
+        "metrics": metrics,
+        "net_cents": rows[-1]["equity"] - cash,
+    }
+    if _encode(evidence) != _encode(expected):
+        raise ValueError("wrong futures candidate, terms or score")
 
 
 class FuturesTrialLedger(TrialLedger):
@@ -340,13 +527,37 @@ class FuturesTrialLedger(TrialLedger):
             raise ValueError("unbound futures registration")
         return super().freeze(mission=mission, manifest=manifest, check_only=check_only)
 
-    def begin(self, protocol_id, *, stage, version, **kwargs):
-        candidates = self.export(protocol_id)["manifest"]["candidates"]
-        if stage not in ("FIT", "VALIDATE", "SEAL", "OUTER") or not any(
-            candidate["version"] == version for candidate in candidates.values()
-        ):
-            raise ValueError("unregistered futures stage or version")
-        return super().begin(protocol_id, stage=stage, version=version, **kwargs)
+    def _check_stage(self, manifest, rows, stage, version, parent, window, fold):
+        super()._check_stage(manifest, rows, stage, version, parent, window, fold)
+        _check_selection(manifest, rows, stage, version, parent)
+
+    def _checked_outcome(self, manifest, row, state, evidence):
+        outcome = super()._checked_outcome(manifest, row, state, evidence)
+        # Verify exactly the snapshot being written, including all nested records.
+        evidence = json.loads(outcome[1])
+        if "window_quotes" not in manifest:
+            raise ValueError("historical protocol has no frozen quote binding")
+        binding = _reservation(
+            manifest,
+            row["protocol_id"],
+            row["attempt_id"],
+            row["fold"],
+            row["stage"],
+            row["version"],
+        )
+        if state != "COMPLETED":
+            if any(
+                not isinstance(evidence.get(k), str) or not evidence[k].strip()
+                for k in ("error", "reason")
+            ):
+                raise ValueError("incomplete futures failure")
+            binding.update(error=evidence["error"], reason=evidence["reason"])
+        elif row["stage"] != "SEAL":
+            _check_execution_receipt(manifest, binding, evidence)
+            return outcome
+        if _encode(evidence) != _encode(binding):
+            raise ValueError("wrong futures seal or failure receipt")
+        return outcome
 
 
 def register_futures(database: Path, mission: str, panel: FuturesPanel, plan: FuturesPlan) -> str:
@@ -377,22 +588,21 @@ def evaluate_futures(database: Path, protocol_id: str, panel: FuturesPanel) -> d
             parent=parent,
             window=tuple(window) if stage == "OUTER" else None,
         )
+        binding = _reservation(manifest, protocol_id, attempt, index, stage, version)
         try:
             if stage == "SEAL":
-                evidence = {"market": "FUTURES", "version": version, "window": window}
+                evidence = binding
             else:
                 rule = FuturesRule(**candidate["strategy"])
-                evidence = _run(market, window_days, rule, plan.initial_cash)
-                evidence.update(version=version, threshold_bps=threshold)
+                evidence = binding | _run(market, window_days, rule, plan.initial_cash)
         except Exception as exc:
             ledger.finish(
                 attempt,
                 state="FAILED",
-                evidence={
-                    "market": "FUTURES",
-                    "version": version,
+                evidence=binding
+                | {
                     "error": type(exc).__name__,
-                    "reason": str(exc),
+                    "reason": str(exc).strip() or type(exc).__name__,
                 },
             )
             raise

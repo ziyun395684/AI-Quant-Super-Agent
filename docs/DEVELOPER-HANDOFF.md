@@ -1,5 +1,11 @@
 # AI Quant Super Agent — 开发接管检查点
 
+## 最新接管检查点（2026-12-23 T36-FIX1，离线 DEV 通过，待主审）
+
+已处理 [d8a4ba1 主审](../artifacts/v33/REVIEW-d8a4ba1/REVIEW.md) 的 F01、F02。共享账本在写入事务内调用校验，期货分支核对冻结候选、完整阶段、排名、阶段窗口和序列化结果。新协议冻结各折报价摘要，原无该依据的期货记录仍可读取，不回填、不续写。股票回放未改。
+
+[本轮收据](../artifacts/v33/T36/fix1-261223-2325/result.json)实跑 176 项通过，另复用 36 项。[独审](../artifacts/v33/T36/fix1-261223-2325/independent/REVIEW.md)含三候选平局和合法执行失败。诊断累计 12/30 分钟、差异修正及开发会话各 2/2。若同根因复发应停报。仅本地合成 DEV，等待主审。最终提交及重放命令见[返修交接](../artifacts/v33/AUTO-T41/T36-FIX1/BATCH.md)。
+
 ## 最新接管检查点（2026-12-23 T36，合成期货离线 DEV 通过，待主审）
 
 从 `develop@5a7111a` 开始。本次入口为 [futures_experiment.py](../poc/backtest/futures_experiment.py) 的 `register_futures` 和 `evaluate_futures`。先在专用临时库登记合成面板及试验计划，执行时同库重验。双向策略以一手为上限，隔离合约历史，夜盘按明示日历归属，计价与费用统一使用整数分。外层失败保留曝光。单窗 `run_futures_window` 只用于机制核对。原单合约与股票入口保留。

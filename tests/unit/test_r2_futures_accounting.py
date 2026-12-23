@@ -537,3 +537,233 @@ def test_v33_t36_fit_uses_only_own_window(tmp_path):
     left, right = (r["attempts"][-1]["evidence"] for r in reports)
     assert left["strategy_digest"] == right["strategy_digest"]
     assert left["net_cents"] - right["net_cents"] == 1000
+
+
+@pytest.fixture
+def registered36(tmp_path):
+    from poc.backtest.futures_experiment import evaluate_futures, register_futures
+
+    # 10 and 20 have identical scores. 300 and 500 never trade. Search order
+    # deliberately disagrees with the frozen secondary ranking.
+    plan = replace(_plan36(), search_bps=(500, 20, 300, 10), trial_limit=4, compute_limit=7)
+    panel = _delivery_panel(full=True)
+    path = tmp_path / "source.db"
+    pid = register_futures(path, "lab", panel, plan)
+    report = evaluate_futures(path, pid, panel)
+    return panel, plan, report
+
+
+def _reserve36(ledger, pid, row):
+    return ledger.begin(
+        pid,
+        fold=row["fold"],
+        stage=row["stage"],
+        version=row["version"],
+        parent=row["parent"],
+        window=tuple(row["window"]) if row["window"] else None,
+    )
+
+
+def _mirror36(path, fixture, stop):
+    from poc.backtest.futures_experiment import FuturesTrialLedger, register_futures
+
+    panel, plan, report = fixture
+    pid = register_futures(path, "lab", panel, plan)
+    assert pid == report["protocol_id"]
+    ledger = FuturesTrialLedger(path)
+    for row in report["attempts"][:stop]:
+        key = _reserve36(ledger, pid, row)
+        assert key == row["attempt_id"]
+        ledger.finish(key, evidence=row["evidence"], state=row["state"])
+    return ledger, pid, report["attempts"]
+
+
+def test_v33_t36_receipt_content_and_restart(tmp_path, registered36):
+    from copy import deepcopy
+
+    from poc.backtest.futures_experiment import FuturesTrialLedger
+
+    db = tmp_path / "mirror.db"
+    ledger, pid, rows = _mirror36(db, registered36, 0)
+    for i, row in enumerate(rows):
+        key = _reserve36(ledger, pid, row)
+        before = ledger.export(pid)
+        good = row["evidence"]
+        corrupt = [{k: v for k, v in good.items() if k != drop} for drop in good]
+        corrupt.append(good | {"version": rows[1 if i == 0 else 0]["version"]})
+        if row["stage"] != "SEAL":
+            other = next(r for r in rows[:4] if r["version"] != row["version"])["evidence"]
+            corrupt.extend(
+                [
+                    good
+                    | {"strategy": other["strategy"], "strategy_digest": other["strategy_digest"]},
+                    good | {"threshold_bps": False},
+                    good | {"data_digest": "1" * 64},
+                    good | {"net_cents": good["net_cents"] + 1},
+                    good | {"initial_cash": good["initial_cash"] + 1},
+                ]
+            )
+            for field in ("signals", "sessions", "settlements"):
+                bad = deepcopy(good)
+                bad[field][2]["day"] = bad[field][0]["day"]
+                corrupt.append(bad)
+            bad = deepcopy(good)
+            bad["sessions"][1]["quotes"][0]["close"] += 10
+            corrupt.append(bad)
+        if row["stage"] == "OUTER":
+            corrupt.append(rows[4]["evidence"])
+            corrupt.append(
+                good | {k: rows[4]["evidence"][k] for k in ("signals", "sessions", "settlements")}
+            )
+        if i == 0:
+            corrupt.append(rows[1]["evidence"])
+        for bad in corrupt:
+            with pytest.raises(ValueError):
+                ledger.finish(key, evidence=bad)
+        ledger = FuturesTrialLedger(db)
+        assert ledger.export(pid) == before
+        ledger.finish(key, evidence=good)
+        ledger.finish(key, evidence=good)
+    assert ledger.export(pid) == registered36[2]
+
+
+def test_v33_t36_complete_search_ranking_and_ties(tmp_path, registered36):
+    from poc.backtest.futures_experiment import FuturesTrialLedger
+
+    db = tmp_path / "rank.db"
+    ledger, pid, rows = _mirror36(db, registered36, 0)
+    assert [r["evidence"]["threshold_bps"] for r in rows[4:6]] == [10, 20]
+    assert rows[-1]["evidence"]["threshold_bps"] == 10
+
+    def reject(stage, parent):
+        before = ledger.export(pid)
+        with pytest.raises(ValueError):
+            ledger.begin(
+                pid, fold=0, stage=stage, version=parent["version"], parent=parent["attempt_id"]
+            )
+        assert FuturesTrialLedger(db).export(pid) == before
+
+    for i, row in enumerate(rows):
+        if i == 1:
+            reject("VALIDATE", rows[0])
+        if i == 4:
+            reject("VALIDATE", rows[2])
+        if i == 5:
+            reject("SEAL", rows[4])
+        if i == 6:
+            reject("SEAL", rows[5])
+        key = _reserve36(ledger, pid, row)
+        if i == 3:
+            reject("VALIDATE", rows[1])
+        if i == 5:
+            reject("SEAL", rows[4])
+        ledger.finish(key, evidence=row["evidence"])
+    assert FuturesTrialLedger(db).export(pid) == registered36[2]
+
+
+@pytest.mark.parametrize("stage", ["FIT", "VALIDATE", "SEAL", "OUTER"])
+def test_v33_t36_failed_receipt_is_bound(tmp_path, registered36, monkeypatch, stage):
+    from poc.backtest import futures_experiment as host
+
+    panel, plan, report = registered36
+    index = next(i for i, row in enumerate(report["attempts"]) if row["stage"] == stage)
+    db = tmp_path / "failure.db"
+    ledger, pid, rows = _mirror36(db, registered36, index)
+    row = rows[index]
+    key = _reserve36(ledger, pid, row)
+    before = ledger.export(pid)
+    wrong = {
+        "market": "FUTURES",
+        "version": rows[1]["version"],
+        "error": "ValueError",
+        "reason": "failed",
+    }
+    with pytest.raises(ValueError):
+        ledger.finish(key, state="FAILED", evidence=wrong)
+    with pytest.raises(ValueError):
+        ledger.finish(key, state="FAILED", evidence=row["evidence"])
+    assert host.FuturesTrialLedger(db).export(pid) == before
+    if stage == "SEAL":
+        ledger.finish(key, evidence=row["evidence"])
+        return
+    source = tmp_path / "fault.db"
+    assert host.register_futures(source, "lab", panel, plan) == pid
+    execute = host._run
+    calls = 0
+
+    def inject(*args):
+        nonlocal calls
+        calls += 1
+        if calls == sum(r["stage"] != "SEAL" for r in rows[: index + 1]):
+            raise ValueError("synthetic execution failure")
+        return execute(*args)
+
+    monkeypatch.setattr(host, "_run", inject)
+    with pytest.raises(ValueError, match="synthetic execution failure"):
+        host.evaluate_futures(source, pid, panel)
+    result = host.FuturesTrialLedger(source).export(pid)
+    failed = result["attempts"][-1]
+    assert failed["state"] == "FAILED" and failed["attempt_id"] == key
+    for field in failed["evidence"]:
+        incomplete = {k: v for k, v in failed["evidence"].items() if k != field}
+        with pytest.raises(ValueError):
+            ledger.finish(key, state="FAILED", evidence=incomplete)
+    ledger.finish(key, state="FAILED", evidence=failed["evidence"])
+    ledger.finish(key, state="FAILED", evidence=failed["evidence"])
+    assert host.FuturesTrialLedger(db).export(pid) == result
+    if stage != "OUTER":
+        with pytest.raises(ValueError):
+            _reserve36(ledger, pid, rows[index + 1])
+    assert ledger.export(pid) == result
+
+
+def test_v33_t36_different_data_and_protocol(tmp_path, registered36):
+    from poc.backtest.futures_experiment import evaluate_futures, register_futures
+
+    _, plan, report = registered36
+    db = tmp_path / "cross.db"
+    ledger, pid, rows = _mirror36(db, registered36, 0)
+    key = _reserve36(ledger, pid, rows[0])
+    before = ledger.export(pid)
+    for mission, side in (("lab", -1), ("other", 1)):
+        source = tmp_path / (mission + ".db")
+        panel = _delivery_panel(full=True, side=side)
+        other = register_futures(source, mission, panel, plan)
+        assert other != report["protocol_id"]
+        receipt = evaluate_futures(source, other, panel)["attempts"][0]["evidence"]
+        with pytest.raises(ValueError):
+            ledger.finish(key, evidence=receipt)
+        assert ledger.export(pid) == before
+    ledger.finish(key, evidence=rows[0]["evidence"])
+
+
+def test_v33_t36_concurrent_validation_preserves_budget(tmp_path, registered36):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from poc.backtest.futures_experiment import FuturesTrialLedger
+
+    path = tmp_path / "race.db"
+    ledger, pid, rows = _mirror36(path, registered36, 4)
+    gate = Barrier(3)
+
+    def register(row):
+        other = FuturesTrialLedger(path)
+        gate.wait(timeout=10)
+        try:
+            return other.begin(
+                pid, stage="VALIDATE", version=row["version"], parent=row["attempt_id"]
+            )
+        except ValueError:
+            return None
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        result = list(pool.map(register, [rows[3], rows[3], rows[2]]))
+    assert result[2] is None
+    assert sorted(v for v in result if v) == [rows[4]["attempt_id"]]
+    saved = ledger.export(pid)
+    assert saved["compute_runs"] == 5 and saved["statistical_trials"] == 4
+    ledger.finish(rows[4]["attempt_id"], evidence=rows[4]["evidence"])
+    for row in rows[5:]:
+        ledger.finish(_reserve36(ledger, pid, row), evidence=row["evidence"])
+    assert FuturesTrialLedger(path).export(pid) == registered36[2]
