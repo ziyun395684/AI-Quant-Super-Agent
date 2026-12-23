@@ -557,7 +557,16 @@ class SyntheticMemoryStore:
 
 
 _RESEARCH = {"COST", "SAMPLE", "SIGNAL", "EXECUTION", "REGIME", "NO_FILL", "SUCCESS"}
-_ARCHIVE = {"CANCELLED", "INTERRUPTED", "INFRASTRUCTURE", "BUDGET"}
+_ARCHIVE = {
+    "CANCELLED",
+    "INTERRUPTED",
+    "INFRASTRUCTURE",
+    "BUDGET",
+    "A09_REJECTED",
+    "RISK_REJECTED",
+    "NO_OPPORTUNITY",
+    "STRATEGY_REJECTED",
+}
 _CAUSES = {
     MemoryType.EXPERIMENT: _RESEARCH | _ARCHIVE,
     MemoryType.STRATEGY: _RESEARCH,
@@ -785,9 +794,9 @@ class ReviewedMemory:
             raise MemoryRejected("review evidence changed")
         return data, row[1], row[3], row[4], row[5]
 
-    def _usable_origin(self, conn, data, created, now):
+    def _usable_origin(self, conn, data, created, now, *, historical=False):
         """Recheck each ancestor's original A00 authorization as well as live graph state."""
-        if not origin_valid(conn, data["memory_id"], now, data["source"]):
+        if not origin_valid(conn, data["memory_id"], now, data["source"], historical=historical):
             return False
         stack = [(data, created)]
         checked = {}
@@ -939,7 +948,16 @@ class ReviewedMemory:
                 )
             ]
             return self._select(
-                conn, ids, actor, scope, research_at, now, domain, _bounded(topic), limit
+                conn,
+                ids,
+                actor,
+                scope,
+                research_at,
+                now,
+                domain,
+                _bounded(topic),
+                limit,
+                historical=True,
             )
 
     def require(
@@ -972,7 +990,16 @@ class ReviewedMemory:
             if connection is None:
                 conn.execute("BEGIN IMMEDIATE")
             result = self._select(
-                conn, [_bounded(memory_id, 32)], actor, scope, research_at, now, domain, None, 1
+                conn,
+                [_bounded(memory_id, 32)],
+                actor,
+                scope,
+                research_at,
+                now,
+                domain,
+                None,
+                1,
+                historical=connection is None,
             )
             if connection is None:
                 conn.commit()
@@ -980,7 +1007,9 @@ class ReviewedMemory:
             raise MemoryRejected("memory unavailable")
         return result[0]
 
-    def _select(self, conn, ids, actor, scope, research_at, now, domain, topic, limit):
+    def _select(
+        self, conn, ids, actor, scope, research_at, now, domain, topic, limit, *, historical
+    ):
         research, at = _stamp(research_at), _stamp(now)
         _bounded(actor, 32)
         _bounded(scope)
@@ -1002,12 +1031,15 @@ class ReviewedMemory:
             elif status != "VALID" or not verified or not created <= verified <= at:
                 decisions[key] = "NOT_REVIEWED_OR_INVALID"
             elif at >= data["expires_at"]:
+                propagate_invalidation(
+                    conn, key, "EXPIRED", datetime.fromisoformat(data["expires_at"])
+                )
                 decisions[key] = "EXPIRED"
             elif research < data["visible_at"] or (
                 data["consumed_oos"] and research <= data["end"]
             ):
                 decisions[key] = "FUTURE_OR_REUSED_OOS"
-            elif not self._usable_origin(conn, data, created, now):
+            elif not self._usable_origin(conn, data, created, now, historical=historical):
                 decisions[key] = "SOURCE_OR_REVIEW"
             elif topic is not None and data["topic"] != topic:
                 decisions[key] = "UNRELATED"

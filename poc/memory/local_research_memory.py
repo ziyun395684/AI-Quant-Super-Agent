@@ -208,6 +208,10 @@ def record_round_memory(memory, archive, source: str, *, parent=None) -> str:
             cause = "SIGNAL" if net < 0 else "SAMPLE"
         else:
             cause = "SUCCESS"
+    elif reason in {"A09_REJECTED", "RISK_REJECTED", "STRATEGY_REJECTED", "NO_OPPORTUNITY"}:
+        # Preserve the replay-verified terminal decision on its private source receipt.
+        # ROLE_REJECTED can represent a failed call (including a timeout).
+        cause = reason
     elif reason == "BUDGET_EXHAUSTED":
         cause = "BUDGET"
     elif archive["terminal_status"] in ("NO_OP", "CANCELLED"):

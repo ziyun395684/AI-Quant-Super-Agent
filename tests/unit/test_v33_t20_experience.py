@@ -200,3 +200,81 @@ def test_v33_t20_unreviewed_direct_parent_correction(tmp_path, timing):
         queue.invalidate_source(origin, reason="CORRECTION", now=datetime.now(UTC))
         with pytest.raises(ValueError):
             memory.approve(key, now=datetime.now(UTC))
+
+
+@pytest.mark.parametrize(
+    "fault,reason,cause,consumed",
+    [
+        ("decline", "A09_REJECTED", "A09_REJECTED", True),
+        ("timeout", "ROLE_REJECTED", "INFRASTRUCTURE", True),
+        ("risk", "RISK_REJECTED", "RISK_REJECTED", True),
+        ("empty", "NO_OPPORTUNITY", "NO_OPPORTUNITY", False),
+        ("strategy", "STRATEGY_REJECTED", "STRATEGY_REJECTED", False),
+    ],
+)
+def test_v33_t20_f07_archive_cause_and_private_evidence(
+    tmp_path, monkeypatch, fault, reason, cause, consumed
+):
+    import json
+    import sqlite3
+    from contextlib import closing
+
+    from poc.memory.local_research_memory import record_round_memory
+    from poc.memory.synthetic_store import MemoryRejected, ReviewedMemory
+
+    def respond(req, messages):
+        response = lab._v2_mock(req, messages)
+        if req.role.value == "A09":
+            if fault == "timeout":
+                raise TimeoutError("synthetic A09 timeout")
+            if fault == "decline":
+                return replace(response, summary=response.summary.replace("KEEP", "REJECT"))
+        if req.role.value == "A04" and fault == "strategy":
+            body = json.loads(response.summary)
+            body["entry"][1][1] = ["unexplained", ["field", "close"]]
+            return replace(response, summary=lab.e2e._raw(body))
+        return response
+
+    db = tmp_path / "reviewed.db"
+    svc, spec = prepare(tmp_path, fault, db, mock=respond)
+    if fault == "empty":
+        prices = svc._scopes[0].root / "000001.csv"
+        prices.rename(prices.with_suffix(".excluded"))
+    if fault == "risk":
+        policy = mission.assess_policy_risk
+        monkeypatch.setattr(mission, "assess_policy_risk", lambda *a, **kw: policy(None))
+
+    (row,) = svc.run(spec)["archives"]
+    archive, source = row["archive"], row["digest"]
+    assert archive["reason"] == reason
+    assert bool(archive["evaluation"]) is consumed
+    if fault == "decline":
+        assert archive["disposition"]["disposition"] == "REJECT"
+        assert archive["role_calls"][-1]["status"] == "SETTLED"
+    if fault == "timeout":
+        assert archive["disposition"] is None
+        assert archive["role_calls"][-1]["status"] == "REJECTED"
+    if fault == "risk":
+        assert archive["risk"]["status"] == "REJECT"
+    assert mission.replay_frozen_round(archive)["digest"] == archive["replay"]["digest"]
+    assert svc.run(spec)["archives"] == [row]
+    memory = ReviewedMemory(db)
+    key = record_round_memory(memory, archive, source)
+    with closing(sqlite3.connect(db)) as conn:
+        (record,) = conn.execute(
+            "SELECT content FROM synthetic_memories WHERE source_digest=?", (source,)
+        ).fetchall()
+    data = json.loads(record[0])
+    assert data["memory_id"] == key and data["source"] == source
+    assert data["cause"] == cause
+    assert data["consumed_oos"] is consumed and not data["readers"]
+    now = datetime.now(UTC)
+    with pytest.raises(MemoryRejected):
+        memory.approve(key, now=now)
+    query = {
+        "scope": data["scope"],
+        "research_at": datetime.fromisoformat(data["end"]) + timedelta(days=1),
+        "now": now,
+    }
+    assert memory.private_fact(key, actor="A09", source=source, **query)["cause"] == cause
+    assert not memory.search(actor="A00", topic=data["topic"], **query)

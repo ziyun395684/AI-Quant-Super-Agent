@@ -292,3 +292,69 @@ def test_v33_t20_shared_ancestor_is_not_a_cycle(tmp_path):
     enqueue(queue, "joined", joined)
     queue.claim("task-joined", now=NOW)
     assert queue.execute("task-joined", now=LATER, action=lambda: "ok") == "ok"
+
+
+@pytest.mark.parametrize("lookup", ["search", "require"])
+def test_v33_t20_live_expiry_blocks_dependents_at_first_observation(tmp_path, lookup):
+    import sqlite3
+    from contextlib import closing
+
+    from poc.memory.synthetic_store import MemoryRejected, ReviewedMemory
+    from poc.research.synthetic_invalidation_bridge import ResearchQueue
+
+    from .test_m11_synthetic_store import HISTORY, publish
+
+    queue, parent, _ = setup_queue(tmp_path)
+    store = queue.memory
+    day = timedelta(days=1)
+    expiry = NOW + day
+    other = publish(store, source="e" * 64, now=NOW, expires_at=NOW + 3 * day)
+    store.approve(other, now=NOW)
+    enqueue(queue, "other", other)
+    child = parent
+    for step, char in enumerate("cd", start=1):
+        end = HISTORY + 10 * step * day
+        child = publish(
+            store,
+            source=char * 64,
+            now=NOW,
+            expires_at=NOW + 3 * day,
+            start=end - day,
+            end=end,
+            visible_at=end,
+            parents=(child,),
+            readers=("A02",) if step == 2 else ("A00",),
+        )
+        store.approve(child, now=NOW)
+    enqueue(queue, "derived", child, actor="A02")
+    enqueue(queue, "done", parent)
+    queue.claim("task-done", now=NOW)
+    assert queue.execute("task-done", now=NOW, action=lambda: 1) == 1
+    queue.claim("task-1", now=NOW)
+    kwargs = {"actor": "A00", "scope": "STOCK", "research_at": HISTORY + day}
+    assert store.require(parent, **kwargs, now=expiry - timedelta(microseconds=1))
+    assert queue.state("task-1") == "CLAIMED"
+    for observed in (expiry, expiry + timedelta(seconds=5)):
+        if lookup == "search":
+            found = store.search(**kwargs, topic="PRICE", now=observed)
+            assert [item["memory_id"] for item in found] == [other]
+        else:
+            with pytest.raises(MemoryRejected):
+                store.require(parent, **kwargs, now=observed)
+        reopened = ResearchQueue(queue.database, ReviewedMemory(queue.database))
+        for name in ("1", "2", "derived"):
+            assert reopened.candidate_state(f"candidate-{name}") == "BLOCKED"
+            assert reopened.state(f"task-{name}") == "BLOCKED"
+        assert reopened.state("task-done") == "DONE"
+        assert reopened.state("task-other") == "PENDING"
+        assert reopened.candidate_state("candidate-other") == "ACTIVE"
+        with closing(sqlite3.connect(queue.database)) as conn:
+            assert conn.execute(
+                "SELECT blocked_at,reason FROM research_candidates WHERE candidate_id='candidate-2'"
+            ).fetchone() == (expiry.isoformat(timespec="microseconds"), "EXPIRED")
+    # A later scan can also reach the expired parent via a still-current descendant.
+    store.search(actor="A00", scope="STOCK", research_at=NOW, now=expiry, topic="PRICE")
+    with pytest.raises(ValueError):
+        enqueue(reopened, "backdated", parent, now=NOW)
+    assert store.require(parent, **kwargs, now=NOW)["memory_id"] == parent
+    assert reopened.state("task-1") == "BLOCKED"

@@ -222,7 +222,14 @@ def register_origin(
     )
 
 
-def origin_valid(conn: sqlite3.Connection, memory_id: str, now: datetime, source: str) -> bool:
+def origin_valid(
+    conn: sqlite3.Connection,
+    memory_id: str,
+    now: datetime,
+    source: str,
+    *,
+    historical: bool = False,
+) -> bool:
     """Verify every live edge against the sealed archive, including shared ancestors.
 
     Unlike historical inspection via reusable(), a revocation is final for live
@@ -275,11 +282,20 @@ def origin_valid(conn: sqlite3.Connection, memory_id: str, now: datetime, source
             if expiry[0] <= timestamp:
                 invalidate_node(conn, node, "EXPIRED", datetime.fromisoformat(expiry[0]))
                 return False
-            if conn.execute(
-                "SELECT 1 FROM synthetic_knowledge_invalidations WHERE node IN (?,?)",
+            for revoked, at, reason in conn.execute(
+                "SELECT node,invalidated_at,reason_ref FROM synthetic_knowledge_invalidations "
+                "WHERE node IN (?,?)",
                 (origin, node),
-            ).fetchone():
-                return False
+            ):
+                # A read before the sealed cutoff is historical. Never grant a new
+                # derivation or queue operation, or override an explicit revocation.
+                if not (
+                    historical
+                    and revoked == node
+                    and timestamp < at == expiry[0]
+                    and reason == research_node("R", "EXPIRED")
+                ):
+                    return False
             graph[key] = parents
             pending.extend(parents)
         # A repeated ancestor in a diamond is legal. A back edge is not.
