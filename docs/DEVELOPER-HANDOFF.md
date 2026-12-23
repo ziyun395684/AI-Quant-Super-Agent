@@ -1,5 +1,11 @@
 # AI Quant Super Agent — 开发接管检查点
 
+## 最新接管检查点（2026-12-24 T38-FIX1，离线 DEV 通过，待主审）
+
+已按 [dbc5541 主审](../artifacts/v33/REVIEW-dbc5541/REVIEW.md) 处理 F01–F03。M08 两表预留回读确认后才允许计算，G6 从授权窗口解析执行结果并校验完整副本，时区等价的收据使用同一权威摘要。故障解除后首次合法执行可用，已完成预留的失败和中断不重复曝光。
+
+实跑 313 项通过，另核验复用 174 项。[复验入口](../artifacts/v33/AUTO-T41/T38-FIX1/BATCH.md) · [独立内审](../artifacts/v33/T38/fix1-261224-0015/independent/REVIEW.md) · [收据](../artifacts/v33/T38/fix1-261224-0015/result.json)。仅合成临时测试库，正式 R 为空。B12 保留，T38 开发会话及签发修正额度均已满。停止等待主审，未启动后续任务。
+
 ## 最新接管检查点（2026-12-24 T38，离线 DEV 通过，待主审）
 
 基于 [T36 主审通过版本](../artifacts/v33/REVIEW-ecd5ff8/REVIEW.md) 扩展独立期货复核、回放及准入测试库。使用 `SyntheticRAdmissionAuthority.provision_futures` 配置本机临时库和分角色权限，`SyntheticAdmissionPipeline.open_futures` 重开同一冻结研究。先独立复核，再回放、校验门槛和单次曝光。重新核验逐关依据与审计否决。非盲项目只得到 INCONCLUSIVE 或 REJECT，完整合成链也无正式 R。

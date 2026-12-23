@@ -20,7 +20,12 @@ from poc.replay.lab_futures_replay import replay_deliveries
 from poc.research.stock_evidence import ISSUERS, PART, timestamp
 from poc.research.synthetic_admission import Finding, Gate, GateEvidence, prerequisite_digest
 from poc.research.synthetic_r_admission import AdmissionRejected
-from poc.security.blind_execution import BlindExecutionRejected, BlindExecutionService
+from poc.security.blind_execution import (
+    BlindExecutionRejected,
+    BlindExecutionService,
+    BlindResultRejected,
+    parse_blind_result,
+)
 from poc.security.futures_worker import (
     SCOPE,
     FuturesArtifact,
@@ -194,29 +199,41 @@ class _Session:
         return record, replay
 
     def exposure(self, artifact):
-        if not self.state["worker"]:
+        # Resolve the authoritative attempt by frozen scope. Never let
+        # the worker copy choose the row or the fields used for verification.
+        window = self.config["window"]
+        actual = self.conn.execute(
+            "SELECT * FROM execution.blind_attempt WHERE blind_scope_digest=?",
+            (window["blind_scope_digest"],),
+        ).fetchone()
+        if not actual or not actual["completed_at"]:
             raise AdmissionRejected("missing synthetic execution")
-        result = json.loads(self.state["worker"])
-        attempt = result["attempt_id"]
+        attempt = actual["attempt_id"]
+        result = {
+            key: actual[key]
+            for key in ("attempt_id", "status", "outcome", "failure_category", "evidence_digest")
+        }
+        try:
+            checked = parse_blind_result(
+                encode({"schema": 1, **result}), expected_attempt_id=attempt
+            )
+        except BlindResultRejected as exc:
+            raise AdmissionRejected("invalid execution result") from exc
+        # A canonical byte comparison also rejects partial, duplicate or
+        # additional keys, malformed JSON and values with the wrong type.
         expected = {
-            **self.config["window"],
-            **result,
+            **window,
+            **asdict(checked),
             "candidate_id": artifact.candidate,
             "submission_digest": digest(asdict(artifact)),
         }
-        actual = self.conn.execute(
-            "SELECT * FROM execution.blind_attempt WHERE attempt_id=?", (attempt,)
-        ).fetchone()
         if (
-            not actual
-            or not actual["completed_at"]
-            or result["status"] != "COMPLETED"
-            or result["outcome"] != "SUPPORTED_ON_FIXTURE"
-            or result["failure_category"] is not None
+            self.state["worker"] != encode(asdict(checked))
+            or checked.status != "COMPLETED"
+            or checked.outcome != "SUPPORTED_ON_FIXTURE"
             or any(actual[k] != v for k, v in expected.items())
         ):
             raise AdmissionRejected("missing or unsuccessful worker receipt")
-        window = self.config["window"]
         for table, key in (
             ("blind_attempt", "attempt_id"),
             ("synthetic_blind_exposure", "exposure_id"),
@@ -478,13 +495,18 @@ class FuturesLab:
                 target != SCOPE
                 or not op.state["issued"]
                 or type(bundle) is not FuturesBundle
-                or bundle != op.bundle(op.state["issued"])
+                or type(bundle.receipts) is not tuple
                 or any(
                     type(r) is not TestReceipt or type(r.gate) is not Gate for r in bundle.receipts
                 )
             ):
                 raise AdmissionRejected("unverified futures test evidence")
-            value = digest(asdict(bundle))
+            verified = op.bundle(op.state["issued"])
+            if bundle != verified:
+                raise AdmissionRejected("unverified futures test evidence")
+            # Equal instants may carry different offsets. Persist the very
+            # representation reconstructed by status(), not a caller's spelling.
+            value = digest(asdict(verified))
             if op.state["published"] not in (None, value):
                 raise AdmissionRejected("publication conflict")
             _write(op.conn, "UPDATE control SET published=?", value)

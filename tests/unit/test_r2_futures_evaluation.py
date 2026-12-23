@@ -751,3 +751,202 @@ def test_v33_t38_boundary_threshold_before_exposure(delivery38):
         lab.artifact(grants.worker, now=now)
     with closing(sqlite3.connect(lab.files[3])) as conn:
         assert conn.execute("SELECT count(*) FROM blind_attempt").fetchone() == (0,)
+
+
+def _reservation38(path):
+    import sqlite3
+    from contextlib import closing
+
+    with closing(sqlite3.connect(path)) as conn:
+        return (
+            conn.execute("SELECT status FROM blind_attempt").fetchall(),
+            conn.execute("SELECT kind FROM synthetic_blind_exposure").fetchall(),
+        )
+
+
+@pytest.mark.parametrize(
+    "fault",
+    ["attempt", "exposure", "both", "redirect", "erase_attempt", "rewrite_kind", "duplicate"],
+)
+def test_v33_t38_fix1_reserve_before_compute(delivery38, monkeypatch, fault):
+    import sqlite3
+    from contextlib import closing
+
+    from poc.security import futures_worker
+    from poc.security.blind_execution import BlindExecutionRejected
+
+    grants, reopen, _, artifact = _checked38(delivery38)
+    worker = reopen().files[3]
+    now = _time38()
+    seen = []
+    execute = futures_worker._execute_fixture
+
+    def observe(*args):
+        seen.append(_reservation38(worker))
+        return execute(*args)
+
+    monkeypatch.setattr(futures_worker, "_execute_fixture", observe)
+    effects = {
+        "redirect": "UPDATE blind_attempt SET candidate_id='SYNTH-OTHER'",
+        "erase_attempt": "DELETE FROM blind_attempt",
+        "rewrite_kind": "UPDATE synthetic_blind_exposure SET kind='feedback_used'",
+        "duplicate": """INSERT INTO synthetic_blind_exposure
+            SELECT 'SYNTH-OTHER',lineage_id,series_id,starts,stops,kind FROM synthetic_blind_exposure""",
+    }
+    with closing(sqlite3.connect(worker)) as conn, conn:
+        if fault in ("attempt", "both"):
+            conn.execute("""CREATE TRIGGER no_attempt BEFORE INSERT ON blind_attempt
+                BEGIN SELECT RAISE(IGNORE); END""")
+        if fault in ("exposure", "both"):
+            conn.execute("""CREATE TRIGGER no_exposure BEFORE INSERT ON synthetic_blind_exposure
+                BEGIN SELECT RAISE(IGNORE); END""")
+        if fault in effects:
+            conn.execute(f"""CREATE TRIGGER changed AFTER INSERT ON synthetic_blind_exposure
+                BEGIN {effects[fault]}; END""")
+
+    def run():
+        return reopen().worker(grants.worker, artifact, delivery38[3], now=now)
+
+    for _ in range(2):
+        with pytest.raises(BlindExecutionRejected):
+            run()
+        assert seen == [] and _reservation38(worker) == ([], [])
+    with closing(sqlite3.connect(worker)) as conn, conn:
+        for trigger in ("no_attempt", "no_exposure", "changed"):
+            conn.execute(f"DROP TRIGGER IF EXISTS {trigger}")
+    assert run().status == "COMPLETED"
+    with pytest.raises(BlindExecutionRejected):
+        run()
+    assert seen == [([("RESERVED",)], [("data_seen",)])]
+    assert _reservation38(worker) == ([("COMPLETED",)], [("data_seen",)])
+
+
+def test_v33_t38_fix1_interrupted_worker_consumes_once(delivery38, monkeypatch):
+    from poc.security import futures_worker
+    from poc.security.blind_execution import BlindExecutionRejected
+
+    grants, reopen, _, artifact = _checked38(delivery38)
+
+    class Interrupted(BaseException):
+        pass
+
+    def abort(*args):
+        raise Interrupted
+
+    with monkeypatch.context() as patch:
+        patch.setattr(futures_worker, "_execute_fixture", abort)
+        with pytest.raises(Interrupted):
+            reopen().worker(grants.worker, artifact, delivery38[3], now=_time38())
+    with pytest.raises(BlindExecutionRejected):
+        reopen().worker(grants.worker, artifact, delivery38[3], now=_time38())
+    assert _reservation38(reopen().files[3]) == ([("RESERVED",)], [("data_seen",)])
+
+
+@pytest.mark.parametrize("stage", ["issue", "publish", "read"])
+def test_v33_t38_fix1_required_g6_at_each_use(delivery38, stage):
+    import sqlite3
+    from contextlib import closing
+    from dataclasses import asdict
+
+    from poc.security.blind_execution import BlindExecutionRejected
+
+    grants, reopen, _, artifact = _checked38(delivery38)
+    now = _time38()
+    lab = reopen()
+    result = lab.worker(grants.worker, artifact, delivery38[3], now=now)
+    if stage != "issue":
+        bundle = lab.bundle(grants.issuer, now=now)
+        if stage == "read":
+            assert lab.publish(bundle, now=now)["complete"]
+    valid = asdict(result)
+    missing = [{k: v for k, v in valid.items() if k != name} for name in valid]
+
+    def raw(value):
+        return json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+
+    invalid = [raw(value) for value in missing] + [
+        raw(valid | {"evidence_digest": "0" * 64}),
+        raw(valid | {"evidence_digest": 42}),
+        raw(valid | {"failure_category": "TIMEOUT"}),
+        raw(valid | {"outcome": False}),
+        raw(valid | {"attempt_id": "SYNTH-OTHER"}),
+        raw(valid | {"candidate_id": artifact.candidate}),
+        raw(valid | {"schema": 1}),
+        b'{"status":"FAILED",' + raw(valid)[1:],
+        b"[]",
+        b"bad",
+    ]
+    with closing(sqlite3.connect(lab.files[1])) as conn:
+        for data in invalid:
+            with conn:
+                conn.execute("UPDATE control SET worker=?", (data,))
+            if stage == "issue":
+                with pytest.raises(ValueError):
+                    reopen().bundle(grants.issuer, now=now)
+                assert conn.execute("SELECT issued FROM control").fetchone() == (None,)
+            elif stage == "publish":
+                with pytest.raises(ValueError):
+                    reopen().publish(bundle, now=now)
+                assert conn.execute("SELECT published FROM control").fetchone() == (None,)
+            else:
+                state = reopen().status(now=now)
+                assert not state["complete"] and state["active_r"] is None
+    with pytest.raises(BlindExecutionRejected):
+        reopen().worker(grants.worker, artifact, delivery38[3], now=now)
+    assert _reservation38(lab.files[3]) == ([("COMPLETED",)], [("data_seen",)])
+
+
+def test_v33_t38_fix1_invalid_execution_digest_in_both_stores(delivery38):
+    import sqlite3
+    from contextlib import closing
+    from dataclasses import asdict
+
+    grants, reopen, _, artifact = _checked38(delivery38)
+    now = _time38()
+    lab = reopen()
+    result = lab.worker(grants.worker, artifact, delivery38[3], now=now)
+    bad = "z" * 64
+    with closing(sqlite3.connect(lab.files[3])) as conn, conn:
+        conn.execute("UPDATE blind_attempt SET evidence_digest=?", (bad,))
+    with closing(sqlite3.connect(lab.files[1])) as conn, conn:
+        conn.execute(
+            "UPDATE control SET worker=?",
+            (
+                json.dumps(
+                    asdict(result) | {"evidence_digest": bad}, sort_keys=True, separators=(",", ":")
+                ).encode(),
+            ),
+        )
+    with pytest.raises(ValueError):
+        lab.bundle(grants.issuer, now=now)
+
+
+def test_v33_t38_fix1_canonical_instant(delivery38):
+    from datetime import timezone
+
+    grants, reopen, _, artifact = _checked38(delivery38)
+    now = _time38() + timedelta(microseconds=123)
+    lab = reopen()
+    lab.worker(grants.worker, artifact, delivery38[3], now=now)
+    bundle = lab.bundle(grants.issuer, now=now)
+    east = timezone(timedelta(hours=5, minutes=45))
+    west = timezone(-timedelta(hours=7))
+    equivalent = replace(
+        bundle,
+        receipts=tuple(
+            replace(
+                r, issued_at=r.issued_at.astimezone(east), expires_at=r.expires_at.astimezone(west)
+            )
+            for r in bundle.receipts
+        ),
+    )
+    for field in ("issued_at", "expires_at"):
+        first, *others = equivalent.receipts
+        change = replace(first, **{field: getattr(first, field) + timedelta(microseconds=1)})
+        with pytest.raises(ValueError):
+            reopen().publish(replace(equivalent, receipts=(change, *others)), now=now)
+        assert not reopen().status(now=now)["complete"]
+    verified = lab.publish(equivalent, now=now)
+    assert verified["complete"] and not verified["formal_qualification"]
+    assert reopen().status(now=now) == verified
+    assert reopen().publish(bundle, now=now) == reopen().publish(equivalent, now=now) == verified

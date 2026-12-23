@@ -388,39 +388,60 @@ class BlindExecutionService:
                 conn.execute("BEGIN IMMEDIATE")
                 began = True
                 self._reject_consumed(conn, blind_set, scope_digest, authorization_id)
-                conn.execute(
+                scope = (
+                    blind_set.lineage_id,
+                    window.series_id,
+                    window.start.isoformat(),
+                    window.stop.isoformat(),
+                )
+                attempt = (
+                    attempt_id,
+                    blind_set.blind_set_id,
+                    authorization_id,
+                    scope_digest,
+                    *scope,
+                    blind_set.protocol_id,
+                    candidate_id,
+                    submission_digest,
+                    blind_set.sha256,
+                    "RESERVED",
+                    now,
+                )
+                exposure = (attempt_id, *scope, ExposureKind.DATA_SEEN.value)
+                written = conn.execute(
                     "INSERT INTO blind_attempt (attempt_id, blind_set_id, authorization_id, "
                     "blind_scope_digest, lineage_id, series_id, starts, stops, protocol_id, "
                     "candidate_id, submission_digest, blind_set_sha256, status, created_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'RESERVED', ?)",
-                    (
-                        attempt_id,
-                        blind_set.blind_set_id,
-                        authorization_id,
-                        scope_digest,
-                        blind_set.lineage_id,
-                        window.series_id,
-                        window.start.isoformat(),
-                        window.stop.isoformat(),
-                        blind_set.protocol_id,
-                        candidate_id,
-                        submission_digest,
-                        blind_set.sha256,
-                        now,
-                    ),
-                )
-                conn.execute(
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    attempt,
+                ).rowcount
+                logged = conn.execute(
                     "INSERT INTO synthetic_blind_exposure (exposure_id, lineage_id, series_id, "
                     "starts, stops, kind) VALUES (?, ?, ?, ?, ?, ?)",
-                    (
-                        attempt_id,
-                        blind_set.lineage_id,
-                        window.series_id,
-                        window.start.isoformat(),
-                        window.stop.isoformat(),
-                        ExposureKind.DATA_SEEN.value,
-                    ),
-                )
+                    exposure,
+                ).rowcount
+                # Check after BOTH inserts. A trigger on the second write can
+                # change or remove the first even when both row counts are one.
+                overlap = " WHERE lineage_id=? AND series_id=? AND stops>? AND starts<?"
+                attempts = conn.execute(
+                    "SELECT attempt_id, blind_set_id, authorization_id, blind_scope_digest, "
+                    "lineage_id, series_id, starts, stops, protocol_id, candidate_id, "
+                    "submission_digest, blind_set_sha256, status, created_at, outcome, "
+                    "failure_category, evidence_digest, completed_at FROM blind_attempt" + overlap,
+                    scope,
+                ).fetchall()
+                exposures = conn.execute(
+                    "SELECT exposure_id,lineage_id,series_id,starts,stops,kind "
+                    "FROM synthetic_blind_exposure" + overlap,
+                    scope,
+                ).fetchall()
+                if (
+                    written != 1
+                    or logged != 1
+                    or attempts != [(*attempt, None, None, None, None)]
+                    or exposures != [exposure]
+                ):
+                    raise BlindExecutionRejected("incomplete or inconsistent reservation")
                 conn.execute("COMMIT")
             except Exception:
                 if began:
