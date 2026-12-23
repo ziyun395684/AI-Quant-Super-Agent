@@ -5,14 +5,14 @@ enables live trading, or treats a synthetic PASS as a real independent R approva
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
-from datetime import UTC, datetime
-from hashlib import sha256
 import json
-from pathlib import Path
 import re
 import sqlite3
 from contextlib import closing
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from hashlib import sha256
+from pathlib import Path
 
 from poc.audit.synthetic_review import ReviewDecision, SyntheticReviewLedger
 
@@ -64,7 +64,8 @@ class SyntheticAssetRegistry:
     """Append-only synthetic candidate lifecycle with review and invalidation binding."""
 
     def __init__(self, database: Path, reviews: SyntheticReviewLedger) -> None:
-        self._database = str(database)
+        reviews.bind_research(database)
+        self._database = str(Path(database).resolve())
         self._reviews = reviews
         with closing(self._connect()) as conn, conn:
             conn.execute(
@@ -117,6 +118,11 @@ class SyntheticAssetRegistry:
                 (asset_id,),
             ).fetchone()
             if prior is None:
+                if conn.execute(
+                    "SELECT 1 FROM synthetic_veto_subjects WHERE subject IN (?, ?)",
+                    (asset_id, candidate_digest),
+                ).fetchone():
+                    raise AssetRejected("cannot register an asset with an audit veto")
                 conn.execute(
                     "INSERT INTO synthetic_assets(asset_id, candidate_digest, code_digest, state, updated_at) "
                     "VALUES(?, ?, ?, ?, ?)",
@@ -133,12 +139,14 @@ class SyntheticAssetRegistry:
                       now: datetime) -> AssetSnapshot:
         _id(asset_id); _id(review_id); now = _utc(now)
         review = self._reviews.get(review_id)
-        if review.decision is not ReviewDecision.PASS or self._reviews.has_veto(review):
-            raise AssetRejected("only a passing synthetic review without a veto can mark an asset reviewed")
         review_manifest = review.manifest()
         review_digest = sha256(review_manifest).hexdigest()
         with closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
+            if review.decision is not ReviewDecision.PASS or self._reviews.has_veto(review):
+                raise AssetRejected(
+                    "only a passing synthetic review without a veto can mark an asset reviewed"
+                )
             row = conn.execute(
                 "SELECT candidate_digest, code_digest, state, review_id, review_digest "
                 "FROM synthetic_assets WHERE asset_id=?", (asset_id,)
@@ -169,7 +177,8 @@ class SyntheticAssetRegistry:
         with closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
-                "SELECT state FROM synthetic_assets WHERE asset_id=?", (asset_id,)
+                "SELECT state,candidate_digest,review_id FROM synthetic_assets WHERE asset_id=?",
+                (asset_id,),
             ).fetchone()
             if row is None:
                 raise AssetRejected("asset does not exist")
@@ -186,6 +195,12 @@ class SyntheticAssetRegistry:
                 "UPDATE synthetic_assets SET state=?, invalidation_reason=?, updated_at=? WHERE asset_id=?",
                 (AssetState.INVALIDATED, reason, now.isoformat(timespec="microseconds"), asset_id),
             )
+            from poc.research.audit_invalidation import block_sources
+
+            subjects = {asset_id, row[1]}
+            if row[2]:
+                subjects.add(self._reviews.get(row[2]).submission_digest)
+            block_sources(conn, subjects, reason, event_id, now)
             conn.commit()
         return self.get(asset_id)
 
@@ -259,7 +274,14 @@ class SyntheticAssetRegistry:
                     raise AssetConflict("review binding changed in event history")
                 projection[2], projection[3], projection[4] = AssetState.REVIEWED, payload["review_id"], payload["review_digest"]
             elif event_type == "INVALIDATED":
-                if projection[0] is None or projection[2] == AssetState.INVALIDATED or set(payload) != {"reason"}:
+                if (
+                    projection[0] is None
+                    or projection[2] == AssetState.INVALIDATED
+                    or (
+                        set(payload) != {"reason"}
+                        and payload != {"reason": "AUDIT_VETO", "event_id": event_id}
+                    )
+                ):
                     raise AssetConflict("invalid invalidation event ordering")
                 projection[2], projection[5] = AssetState.INVALIDATED, payload["reason"]
             elif event_type == "ARCHIVED":

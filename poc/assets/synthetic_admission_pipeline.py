@@ -2,9 +2,9 @@
 from datetime import datetime
 from hashlib import sha256
 
+from poc.assets.synthetic_registry import AssetSnapshot, SyntheticAssetRegistry
 from poc.audit.synthetic_review import ReviewDecision, ReviewRecord
 from poc.audit.synthetic_review_service import SyntheticAuditCoordinator
-from poc.assets.synthetic_registry import SyntheticAssetRegistry, AssetSnapshot
 
 
 class AdmissionPipelineRejected(ValueError):
@@ -25,7 +25,7 @@ class SyntheticAdmissionPipeline:
             raise AdmissionPipelineRejected('frozen submission code does not match candidate asset')
         record = self._reviews.review(now=now, **review_args)
         if record.decision is not ReviewDecision.PASS:
-            return record, asset
+            return record, self._assets.get(asset_id)
         try:
             updated = self._assets.attach_review(asset_id, record.review_id, event_id=event_id, now=now)
         except (ValueError, KeyError) as exc:

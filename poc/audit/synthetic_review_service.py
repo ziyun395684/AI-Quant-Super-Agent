@@ -7,10 +7,13 @@ authenticate a real reviewer, grant a research qualification, or replace an inde
 from __future__ import annotations
 
 import json
+import sqlite3
+from dataclasses import replace
 from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
 
+from poc.audit.frozen_stock import frozen_inputs
 from poc.audit.synthetic_review import (
     ReviewDecision,
     ReviewRecord,
@@ -19,6 +22,7 @@ from poc.audit.synthetic_review import (
 from poc.replay.synthetic_replay_clock import ReplayConflict
 from poc.replay.synthetic_runtime import SyntheticReplayRuntime
 from poc.research.synthetic_admission import Finding, Gate, GateEvidence, _index
+from poc.scheduler.agent_roster import AgentId
 from poc.security.synthetic_audit_submission import (
     SubmissionArtifacts,
     SyntheticAuditSubmissions,
@@ -155,3 +159,79 @@ class SyntheticAuditCoordinator:
         )
         self._reviews.append(record)
         return record
+
+
+class StockReviewService:
+    """Trusted LAB host binding. A typed local A06 role conveys no external authority."""
+
+    def __init__(self, reviews: SyntheticReviewLedger, *, reviewer: AgentId) -> None:
+        if reviewer is not AgentId.A06:
+            raise PermissionError("A06 nonblind review required")
+        self._reviews = reviews
+
+    def _publish(self, candidate, submission, report, now, failure=None):
+        report.update(
+            reviewer="SYNTH-A06",
+            candidate=candidate,
+            submission=submission,
+            g6="NOT_RUN",
+            promotion_allowed=False,
+            failure=failure,
+        )
+        payload = json.dumps(
+            report, sort_keys=True, separators=(",", ":"), allow_nan=False
+        ).encode()
+        digest = sha256(payload).hexdigest()
+        record = ReviewRecord(
+            review_id="SYNTH-STOCK-" + digest[:40].upper(),
+            candidate_id=candidate,
+            reviewer_id="SYNTH-A06",
+            submission_digest=submission,
+            evidence_digest=digest,
+            decision=ReviewDecision.REJECT if failure else ReviewDecision.INCONCLUSIVE,
+            hard_failures=(failure,) if failure else (),
+            reason_code=failure or "BLIND_REVIEW_NOT_RUN",
+            created_at=now,
+        )
+        try:
+            cached = self._reviews.get(record.review_id)
+        except KeyError:
+            self._reviews.append(record, report=payload)
+        else:
+            if (
+                self._reviews.report(record.review_id) != payload
+                or replace(record, created_at=cached.created_at) != cached
+            ):
+                raise AuditCoordinationRejected("stock report binding mismatch")
+            record = cached
+        if not failure:
+            return self._reviews.veto(record) or record
+        return record
+
+    def review_study(self, assessment, *, ledger_path, execution_path, now):
+        """Audit an immutable T22 report without reserving or scoring new T21 trials."""
+        from poc.audit.study_review import check_study
+
+        pid = assessment["protocol_id"]
+        if (
+            not isinstance(pid, str)
+            or len(pid) != 64
+            or any(c not in "0123456789abcdef" for c in pid)
+        ):
+            raise AuditCoordinationRejected("missing study identity")
+        raw = json.dumps(assessment, sort_keys=True, allow_nan=False, separators=(",", ":"))
+        submission = sha256(raw.encode()).hexdigest()
+        report = {"schema": "StockStudyAudit.v1", "protocol": pid, "scope": "STOCK_LAB_NONBLIND"}
+        failure = None
+        try:
+            with frozen_inputs(self._reviews, ledger_path, execution_path) as (ledger, execution):
+                try:
+                    check_study(json.loads(raw), ledger, execution, report)
+                except (LookupError, ValueError, TypeError, ArithmeticError, sqlite3.Error):
+                    failure = "STUDY_EVIDENCE_MISMATCH"
+                else:
+                    if report["historical_status"] == "HARD_LINE_FAILED":
+                        failure = "A07_VETO"
+        except (FileNotFoundError, sqlite3.Error):
+            failure = "STUDY_INPUT_UNAVAILABLE"
+        return self._publish("SYNTH-LAB-" + pid[:32].upper(), submission, report, now, failure)

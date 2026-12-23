@@ -326,7 +326,15 @@ def invalidate_node(conn: sqlite3.Connection, node: str, reason: str, now: datet
 def _block_dependents(conn: sqlite3.Connection, node: str, reason: str, timestamp: str) -> None:
     if conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='research_candidates'"
-    ).fetchone():
+    ).fetchone() or (
+        # A06 can revoke through an attached, host-bound research database.
+        conn.execute("SELECT 1 FROM pragma_database_list WHERE name='research'").fetchone()
+        and conn.execute(
+            "SELECT 1 FROM main.synthetic_review_scope "
+            "JOIN research.synthetic_veto_scope USING(identity) "
+            "CROSS JOIN research.sqlite_master WHERE type='table' AND name='research_candidates'"
+        ).fetchone()
+    ):
         conn.execute(
             """
             WITH RECURSIVE affected(id) AS (

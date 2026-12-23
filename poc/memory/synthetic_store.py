@@ -135,6 +135,16 @@ class SyntheticMemoryStore:
                 "created_at TEXT NOT NULL, FOREIGN KEY(memory_id) REFERENCES synthetic_memories(memory_id))"
             )
 
+            # Legacy co-located reviews can predate the first memory or queue.
+            # Bind and project that history before accepting the first source.
+            local_reviews = conn.execute(
+                "SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='synthetic_reviews'"
+            ).fetchone()
+        if local_reviews:
+            from poc.audit.synthetic_review import SyntheticReviewLedger
+
+            SyntheticReviewLedger(database, research_database=database)
+
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self._database, timeout=10, isolation_level=None)
         conn.execute("PRAGMA foreign_keys=ON")
@@ -198,6 +208,16 @@ class SyntheticMemoryStore:
         with closing(self._connect()) if connection is None else nullcontext(connection) as conn:
             if connection is None:
                 conn.execute("BEGIN IMMEDIATE")
+            if (
+                conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='synthetic_veto_subjects'"
+                ).fetchone()
+                and conn.execute(
+                    "SELECT 1 FROM synthetic_veto_subjects WHERE subject IN (?,?)",
+                    (source_digest, experiment_digest),
+                ).fetchone()
+            ):
+                raise MemoryRejected("audit veto prevents reusing this source")
             prior = conn.execute(
                 "SELECT memory_type, owner_agent, visibility, content, source_digest, experiment_digest, "
                 "created_at, confidence FROM synthetic_memories WHERE memory_id=?",

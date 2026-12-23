@@ -112,8 +112,9 @@ class SyntheticReviewLedger:
 
     GENESIS = "0" * 64
 
-    def __init__(self, database: Path) -> None:
-        self._database = str(database)
+    def __init__(self, database: Path, *, research_database: Path | None = None) -> None:
+        self._database = str(Path(database).resolve())
+        self._research = Path(self._database)
         with closing(self._connect()) as conn, conn:
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS synthetic_reviews ("
@@ -126,44 +127,146 @@ class SyntheticReviewLedger:
                 "FOREIGN KEY(review_id) REFERENCES synthetic_reviews(review_id))"
             )
 
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS synthetic_review_reports ("
+                "review_id TEXT PRIMARY KEY REFERENCES synthetic_reviews, report BLOB NOT NULL)"
+            )
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS synthetic_review_scope ("
+                "id INTEGER PRIMARY KEY CHECK(id=1), identity TEXT NOT NULL)"
+            )
+            # Legacy M11 may share the ledger without ever constructing M10.
+            # Detect this after schema creation so either constructor order binds.
+            if (
+                research_database is None
+                and conn.execute(
+                    "SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='synthetic_memories'"
+                ).fetchone()
+            ):
+                research_database = Path(self._database)
+        if research_database is not None:
+            self.bind_research(research_database)
+
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self._database, timeout=10, isolation_level=None)
+        conn = sqlite3.connect(self._database, timeout=10, isolation_level=None, uri=True)
         conn.execute("PRAGMA foreign_keys=ON")
         return conn
 
-    def append(self, record: ReviewRecord) -> str:
+    def _begin(self, conn, research: Path, *, bind=False) -> bool:
+        """Lock both stores before checking authority. Never open paths from a review."""
+        identity = sha256(repr((self._database, str(research))).encode()).hexdigest()
+        split = research != Path(self._database)
+        if split:
+            # Check before ATTACH so an invalid rebinding cannot even create a
+            # new file. Repeat under both locks to exclude a concurrent binder.
+            known = conn.execute("SELECT identity FROM synthetic_review_scope").fetchone()
+            if known and known != (identity,):
+                raise ReviewRejected("research authority changed")
+            if research.exists() and research.samefile(self._database):
+                raise ReviewRejected("audit and research path alias")
+            mode = "rwc" if bind and not known else "rw"
+            conn.execute("ATTACH DATABASE ? AS research", (research.as_uri() + "?mode=" + mode,))
+        conn.execute("BEGIN IMMEDIATE")
+        prior = conn.execute("SELECT identity FROM synthetic_review_scope").fetchone()
+        if prior is None and not bind:
+            return False
+        if prior and prior != (identity,):
+            raise ReviewRejected("research authority changed or missing on reopen")
+        if (
+            split
+            and conn.execute(
+                "SELECT 1 FROM main.sqlite_master WHERE name IN ("
+                "'synthetic_memories','synthetic_assets','synthetic_veto_scope',"
+                "'synthetic_veto_subjects','synthetic_memory_events','synthetic_asset_events',"
+                "'synthetic_asset_memory_links','research_queue','research_candidates',"
+                "'synthetic_knowledge_nodes','synthetic_knowledge_edges','synthetic_knowledge_invalidations')"
+            ).fetchone()
+        ):
+            raise ReviewRejected("ambiguous research authority")
+        schema = "research" if split else "main"
+        conn.execute(
+            f"CREATE TABLE IF NOT EXISTS {schema}.synthetic_veto_scope ("
+            "id INTEGER PRIMARY KEY CHECK(id=1), identity TEXT NOT NULL)"
+        )
+        other = conn.execute("SELECT identity FROM synthetic_veto_scope").fetchone()
+        if prior != other:
+            raise ReviewRejected("research store belongs to a different audit authority")
+        if not prior:
+            conn.execute("INSERT INTO synthetic_review_scope VALUES(1, ?)", (identity,))
+            conn.execute("INSERT INTO synthetic_veto_scope VALUES(1, ?)", (identity,))
+            conn.execute(
+                f"CREATE TABLE {schema}.synthetic_veto_subjects ("
+                "subject TEXT PRIMARY KEY, review_id TEXT NOT NULL)"
+            )
+        return prior is None
+
+    def bind_research(self, database: Path) -> None:
+        """Pin the trusted M10/M11 database. Apply any veto predating the binding."""
+        from poc.research.audit_invalidation import apply_veto
+
+        research = Path(database).resolve()
+        with closing(self._connect()) as conn, conn:
+            initial = self._begin(conn, research, bind=True)
+            self._verify_conn(conn)
+            if initial:
+                for (manifest,) in conn.execute(
+                    "SELECT manifest FROM synthetic_reviews WHERE "
+                    "json_extract(manifest, '$.decision')='REJECT' ORDER BY rowid"
+                ):
+                    apply_veto(conn, self._decode(manifest))
+        self._research = research
+
+    @staticmethod
+    def _entry(previous: str, manifest: bytes, report: bytes | None) -> str:
+        # Old reference-only entries retain their digest. A report-backed
+        # entry cannot be downgraded to one by deleting the report.
+        suffix = b"" if report is None else b"\\0report:" + sha256(report).digest()
+        return sha256(bytes.fromhex(previous) + manifest + suffix).hexdigest()
+
+    @staticmethod
+    def _veto(conn, record):
+        return conn.execute(
+            "SELECT manifest FROM synthetic_reviews WHERE "
+            "json_extract(manifest, '$.decision')='REJECT' AND ("
+            "json_extract(manifest, '$.candidate_id')=? OR "
+            "json_extract(manifest, '$.submission_digest')=?) ORDER BY rowid DESC LIMIT 1",
+            (record.candidate_id, record.submission_digest),
+        ).fetchone()
+
+    def append(self, record: ReviewRecord, *, report: bytes | None = None) -> str:
         if type(record) is not ReviewRecord:
             raise ReviewRejected("typed synthetic review record required")
+        if report is not None and (
+            type(report) is not bytes
+            or not report
+            or sha256(report).hexdigest() != record.evidence_digest
+        ):
+            raise ReviewRejected("review report does not match frozen evidence")
         manifest = record.manifest()
         with closing(self._connect()) as conn:
-            conn.execute("BEGIN IMMEDIATE")
+            self._begin(conn, self._research)
             self._verify_conn(conn)
+            if record.decision is ReviewDecision.PASS and self._veto(conn, record):
+                raise ReviewRejected("immutable submission has an audit veto")
             prior = conn.execute(
-                "SELECT manifest, entry_hash FROM synthetic_reviews WHERE review_id=?",
+                "SELECT manifest, entry_hash, report FROM synthetic_reviews "
+                "LEFT JOIN synthetic_review_reports USING(review_id) WHERE review_id=?",
                 (record.review_id,),
             ).fetchone()
             if prior is not None:
                 conn.rollback()
-                if prior[0] == manifest:
+                if prior[0] == manifest and prior[2] == report:
                     return prior[1]
                 raise ReviewRejected("review ID already exists with different content")
-            if record.decision is ReviewDecision.PASS:
-                if record.candidate_id.startswith(("SYNTH-LAB-", "SYNTH-FUTURES-")):
-                    raise ReviewRejected("LAB nonblind review cannot pass independent audit")
-                veto = conn.execute(
-                    "SELECT 1 FROM synthetic_reviews WHERE "
-                    "json_extract(manifest, '$.candidate_id')=? AND "
-                    "json_extract(manifest, '$.submission_digest')=? AND "
-                    "json_extract(manifest, '$.decision')='REJECT' LIMIT 1",
-                    (record.candidate_id, record.submission_digest),
-                ).fetchone()
-                if veto:
-                    raise ReviewRejected("immutable submission has an audit veto")
+            if record.decision is ReviewDecision.PASS and record.candidate_id.startswith(
+                ("SYNTH-LAB-", "SYNTH-FUTURES-")
+            ):
+                raise ReviewRejected("LAB nonblind review cannot pass independent audit")
             previous = conn.execute(
                 "SELECT entry_hash FROM synthetic_review_chain ORDER BY sequence DESC LIMIT 1"
             ).fetchone()
             previous_hash = self.GENESIS if previous is None else previous[0]
-            entry_hash = sha256(bytes.fromhex(previous_hash) + manifest).hexdigest()
+            entry_hash = self._entry(previous_hash, manifest, report)
             conn.execute(
                 "INSERT INTO synthetic_reviews(review_id, manifest, entry_hash) VALUES(?, ?, ?)",
                 (record.review_id, manifest, entry_hash),
@@ -172,19 +275,48 @@ class SyntheticReviewLedger:
                 "INSERT INTO synthetic_review_chain(review_id, previous_hash, entry_hash) VALUES(?, ?, ?)",
                 (record.review_id, previous_hash, entry_hash),
             )
+            if report is not None:
+                conn.execute(
+                    "INSERT INTO synthetic_review_reports VALUES(?, ?)",
+                    (record.review_id, report),
+                )
+            if (
+                record.decision is ReviewDecision.REJECT
+                and conn.execute("SELECT 1 FROM synthetic_review_scope").fetchone()
+            ):
+                from poc.research.audit_invalidation import apply_veto
+
+                apply_veto(conn, record)
             conn.commit()
         return entry_hash
+
+    def report(self, review_id: str) -> bytes:
+        _id(review_id)
+        with closing(self._connect()) as conn:
+            conn.execute("BEGIN")
+            self._verify_conn(conn)
+            row = conn.execute(
+                "SELECT report FROM synthetic_review_reports WHERE review_id=?", (review_id,)
+            ).fetchone()
+        if row is None:
+            raise KeyError(review_id)
+        return row[0]
 
     def get(self, review_id: str) -> ReviewRecord:
         _id(review_id)
         with closing(self._connect()) as conn:
+            conn.execute("BEGIN")
             self._verify_conn(conn)
             row = conn.execute(
                 "SELECT manifest FROM synthetic_reviews WHERE review_id=?", (review_id,)
             ).fetchone()
         if row is None:
             raise KeyError(review_id)
-        data = json.loads(row[0])
+        return self._decode(row[0])
+
+    @staticmethod
+    def _decode(manifest) -> ReviewRecord:
+        data = json.loads(manifest)
         return ReviewRecord(
             review_id=data["review_id"],
             candidate_id=data["candidate_id"],
@@ -197,53 +329,66 @@ class SyntheticReviewLedger:
             created_at=datetime.fromisoformat(data["created_at"]),
         )
 
-    def has_veto(self, record: ReviewRecord) -> bool:
+    def veto(self, record: ReviewRecord) -> ReviewRecord | None:
         with closing(self._connect()) as conn:
+            conn.execute("BEGIN")
             self._verify_conn(conn)
-            return (
-                conn.execute(
-                    "SELECT 1 FROM synthetic_reviews WHERE "
-                    "json_extract(manifest, '$.candidate_id')=? AND "
-                    "json_extract(manifest, '$.submission_digest')=? AND "
-                    "json_extract(manifest, '$.decision')='REJECT' LIMIT 1",
-                    (record.candidate_id, record.submission_digest),
-                ).fetchone()
-                is not None
-            )
+            row = self._veto(conn, record)
+        return self._decode(row[0]) if row else None
+
+    def has_veto(self, record: ReviewRecord) -> bool:
+        return self.veto(record) is not None
 
     def verify(self) -> int:
         with closing(self._connect()) as conn:
+            conn.execute("BEGIN")
             return self._verify_conn(conn)
 
     @classmethod
     def _verify_conn(cls, conn: sqlite3.Connection) -> int:
         rows = conn.execute(
-            "SELECT c.sequence, c.review_id, c.previous_hash, c.entry_hash, r.manifest, r.entry_hash "
+            "SELECT c.sequence, c.review_id, c.previous_hash, c.entry_hash, r.manifest, r.entry_hash, p.report "
             "FROM synthetic_review_chain c JOIN synthetic_reviews r USING(review_id) "
-            "ORDER BY c.sequence"
+            "LEFT JOIN synthetic_review_reports p USING(review_id) ORDER BY c.sequence"
         ).fetchall()
         previous = cls.GENESIS
-        for expected, (sequence, review_id, prior, entry_hash, manifest, stored_hash) in enumerate(
-            rows, 1
-        ):
+        for expected, (
+            sequence,
+            review_id,
+            prior,
+            entry_hash,
+            manifest,
+            stored_hash,
+            report,
+        ) in enumerate(rows, 1):
             if sequence != expected or prior != previous:
                 raise ReviewIntegrityError(
                     "synthetic review chain sequence or predecessor mismatch"
                 )
             if (
                 stored_hash != entry_hash
-                or sha256(bytes.fromhex(previous) + manifest).hexdigest() != entry_hash
+                or (report is not None and type(report) is not bytes)
+                or cls._entry(previous, manifest, report) != entry_hash
             ):
                 raise ReviewIntegrityError("synthetic review entry hash mismatch")
             data = json.loads(manifest)
             if (
                 data.get("review_id") != review_id
+                or (report is not None and sha256(report).hexdigest() != data["evidence_digest"])
                 or json.dumps(data, sort_keys=True, separators=(",", ":")).encode("ascii")
                 != manifest
             ):
                 raise ReviewIntegrityError("synthetic review manifest is noncanonical")
             previous = entry_hash
         count = conn.execute("SELECT COUNT(*) FROM synthetic_reviews").fetchone()[0]
-        if count != len(rows):
-            raise ReviewIntegrityError("orphan review records detected")
+        last = conn.execute(
+            "SELECT seq FROM sqlite_sequence WHERE name='synthetic_review_chain'"
+        ).fetchone()
+        if (
+            count != len(rows)
+            or (last or (0,))[0] != count
+            or conn.execute("SELECT COUNT(*) FROM synthetic_review_reports").fetchone()[0]
+            != sum(row[-1] is not None for row in rows)
+        ):
+            raise ReviewIntegrityError("missing or orphan review records detected")
         return len(rows)

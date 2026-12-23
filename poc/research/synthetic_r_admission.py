@@ -343,7 +343,7 @@ class SyntheticRAdmissionAuthority:
         )
 
     def pass_for_review(self, review_id: str) -> RAdmissionRecord | None:
-        """Return the single passing admission for a review, or None if never admitted."""
+        """Return only a currently usable pass. Historical records remain available via get."""
         if (
             not isinstance(review_id, str)
             or re.fullmatch(r"SYNTH-[A-Z0-9-]{1,48}", review_id) is None
@@ -361,6 +361,8 @@ class SyntheticRAdmissionAuthority:
                 matches.append(self._decode(data))
         if len(matches) > 1:
             raise AdmissionIntegrityError("multiple passing R admissions for one review")
+        if matches and self._reviews.has_veto(self._reviews.get(review_id)):
+            return None
         return matches[0] if matches else None
 
     def verify(self) -> int:

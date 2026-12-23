@@ -41,3 +41,6 @@
 
 - [x] 9.1 PASS_SLICE（LAB_OFFLINE 固定合成 worker 容器；2026-12-20，B13 解除）：P2-06.2 / G6。机制 `poc/security/blind_execution.py`（一次性盲台账/原子预留/受控结果解析）、`poc/security/blind_worker.py`（固定只读 worker 与研究探针）、`infrastructure/blind-worker/Dockerfile`、`scripts/r209_blind_domain_probe.py`、`tests/unit/test_r209_blind_domain.py`。实机 `python scripts/r209_blind_domain_probe.py` exit 0 / PASS（镜像 `aqs-poc-blind-worker:r209` = sha256:a43152ed362ebab06cd57c8baf665b11c430a28b9b22b53c6ba78ebf9d8ad3e1），证据 [evidence.json](../../../artifacts/r209-blind-domain/run-93d4gti7/evidence.json)：worker 只读盲库/受限挂载/资源与网络限制/受控输出 + 同镜像 research 六项隔离全真 + **容器内失败仅类别**（篡改输入→NOT_EVALUATED/DATA_REJECTED、无原始数据泄漏）+ 原子拒重复（换标签二次预留被拒、台账一条尝试）；无容器泄漏。8 项单测 1.90s exit 0（[JUnit](../../../artifacts/phase2-r209-unit.xml)），Ruff check 通过，OpenSpec 2.4.0 strict valid。修复 Docker 29.6.2 省略可写挂载 `ReadOnly=false` 的校验误报及失败前容器泄漏（均在探针脚本，不改生产 worker 语义）。**边界**：固定合成 worker 的 LAB 实机隔离，不是正式盲测/受保护部署，不等于 G6/AT05 通过；正式身份/谱系/审计否决不可绕过与生产隔离仍 NOT_RUN，由任务 2.1/2.2 在 M17-V 补验。
 
+## 10. V3.3 独立复核
+
+- [x] T24 共同错误与否决穿透 独立复算冻结股票试验并传播审计否决。仅 DEV 待主审。[复验收据](../../../artifacts/v33/T24/dev-261223-1020/result.json)

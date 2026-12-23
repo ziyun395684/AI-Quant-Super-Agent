@@ -83,6 +83,8 @@ class SyntheticInvalidationBridge:
             raise PropagationRejected("cannot link memory to an inactive asset")
         with closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
+            if self._assets.get(asset_id).state in (AssetState.INVALIDATED, AssetState.ARCHIVED):
+                raise PropagationRejected("cannot link memory to an inactive asset")
             if conn.execute(
                 "SELECT 1 FROM synthetic_invalidation_outbox WHERE asset_id=?", (asset_id,)
             ).fetchone():
