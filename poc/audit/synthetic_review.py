@@ -319,8 +319,11 @@ class SyntheticReviewLedger:
             prior_veto = (
                 self._veto(conn, record) if record.decision is not ReviewDecision.REJECT else None
             )
+            nonblind = record.candidate_id.startswith(("SYNTH-LAB-", "SYNTH-FUTURES-"))
+            restriction = "LAB nonblind review cannot pass independent audit"
             if record.decision is ReviewDecision.PASS and prior_veto:
-                raise ReviewRejected("immutable submission has an audit veto")
+                reason = "immutable submission has an audit veto"
+                raise ReviewRejected(f"{reason}. {restriction}" if nonblind else reason)
             prior = conn.execute(
                 "SELECT manifest, entry_hash, report FROM synthetic_reviews "
                 "LEFT JOIN synthetic_review_reports USING(review_id) WHERE review_id=?",
@@ -333,10 +336,8 @@ class SyntheticReviewLedger:
                 raise ReviewRejected("review ID already exists with different content")
             if prior_veto and prior_veto[0] is None:
                 raise ReviewRejected("immutable submission has an asset withdrawal veto")
-            if record.decision is ReviewDecision.PASS and record.candidate_id.startswith(
-                ("SYNTH-LAB-", "SYNTH-FUTURES-")
-            ):
-                raise ReviewRejected("LAB nonblind review cannot pass independent audit")
+            if record.decision is ReviewDecision.PASS and nonblind:
+                raise ReviewRejected(restriction)
             previous = conn.execute(
                 "SELECT entry_hash FROM synthetic_review_chain ORDER BY sequence DESC LIMIT 1"
             ).fetchone()
