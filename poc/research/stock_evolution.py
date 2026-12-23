@@ -119,6 +119,26 @@ class StockEvolutionLab:
             )
             self._current(conn)
 
+    def _observe(self, conn):
+        """Advance the execution watermark on every read in the current transaction."""
+        now = self._clock()
+        stamp = _time(now)
+        prior = conn.execute("SELECT observed FROM stock_clock WHERE id=1").fetchone()
+        if prior and prior[0] > stamp:
+            raise EvolutionRejected("execution clock regressed")
+        written = conn.execute("INSERT OR REPLACE INTO stock_clock VALUES(1,?)", (stamp,))
+        if written.rowcount != 1 or conn.execute(
+            "SELECT observed FROM stock_clock WHERE id=1"
+        ).fetchone() != (stamp,):
+            raise EvolutionRejected("execution clock was not stored")
+        return now
+
+    def _revalidate(self, conn, pid, package):
+        """Observe completion before expiry propagation or accepting a result."""
+        finished = self._observe(conn)
+        self._live(conn, pid, package, finished)
+        return finished
+
     @contextmanager
     def _transaction(self, credential, action):
         _offline()
@@ -126,16 +146,7 @@ class StockEvolutionLab:
         with self._reviews.research_transaction(self.database) as conn:
             self._queue._require_sync(conn)
             self._current(conn)
-            now = self._clock()
-            stamp = _time(now)
-            prior = conn.execute("SELECT observed FROM stock_clock WHERE id=1").fetchone()
-            if prior and prior[0] > stamp:
-                raise EvolutionRejected("execution clock regressed")
-            written = conn.execute("INSERT OR REPLACE INTO stock_clock VALUES(1,?)", (stamp,))
-            if written.rowcount != 1 or conn.execute(
-                "SELECT observed FROM stock_clock WHERE id=1"
-            ).fetchone() != (stamp,):
-                raise EvolutionRejected("execution clock was not stored")
+            now = self._observe(conn)
             denial = None
             try:
                 yield conn, actor, now
@@ -409,7 +420,7 @@ class StockEvolutionLab:
             if {p.name for p in trial.root.iterdir()} != {"plan.json", "frozen.json"}:
                 raise EvolutionRejected("shadow already started")
             report = trial.run()
-            self._live(conn, pid, package, self._clock())
+            now = self._revalidate(conn, pid, package)
             body = {"experiment": report["experiment"], "panel": _digest(report)}
             self._append(conn, pid, steps, "TESTED", actor, now, body)
             return body
@@ -428,7 +439,7 @@ class StockEvolutionLab:
             package, steps = self._ready(conn, pid, now, 1)
             _independent(actor, package["author"], steps["TESTED"]["actor"])
             verdict = self._replay(pid, package, steps)
-            self._live(conn, pid, package, self._clock())
+            now = self._revalidate(conn, pid, package)
             self._append(conn, pid, steps, "JUDGED", actor, now, verdict)
             return verdict
 
@@ -448,7 +459,7 @@ class StockEvolutionLab:
             package, steps = self._ready(conn, pid, now, 2)
             _independent(actor, package["author"])
             review, test = self._approved(pid, package, steps)
-            self._live(conn, pid, package, self._clock())
+            now = self._revalidate(conn, pid, package)
             target = _manifest(package)
             evidence = SyntheticReleaseEvidence(
                 package["base_revision"], target.digest, review, test
@@ -528,5 +539,5 @@ class StockEvolutionLab:
                 plan, experiment, "main", block, arm, series["main"][block]["train"], history
             )
             if pid:
-                self._live(conn, pid, package, self._clock())
+                self._revalidate(conn, pid, package)
             return propose(**context)

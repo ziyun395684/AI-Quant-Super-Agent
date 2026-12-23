@@ -71,3 +71,8 @@ The offline LAB SHALL restrict proposals to bounded research methods, freeze the
 - **WHEN** the active predecessor loses its evidence after a successor freezes against it, even if the successor uses a different valid observation
 - **THEN** the LAB SHALL persist the predecessor dependency, require revalidation of frozen, tested and judged successors, and prevent a new trial or further transition
 - **AND** authorized rollback SHALL preserve the option to submit the independent observation against the restored baseline.
+
+#### Scenario: Execution time advances during a long operation
+- **WHEN** a shadow trial, judgment, publication or active recommendation samples the execution clock again
+- **THEN** the LAB SHALL accept equal or advancing observations only, recheck live evidence at completion and atomically retain that time with success or confirmed invalidation
+- **AND** a regressing clock, failed write or ordinary failure SHALL roll back the operation without an accepted step, version change or recommendation. Reopening SHALL respect the committed observation.

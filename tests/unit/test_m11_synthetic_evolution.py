@@ -538,3 +538,110 @@ def test_v33_t33_fix1_expiry_transaction(tmp_path, upstream, fault):
     assert list(root.iterdir()) == [lab.benchmark(pid).root]
     clock[0] = expiry
     assert lab.status("model", pid) == "RECHECK"
+
+
+def _clock_snapshot(lab):
+    import json
+
+    with closing(sqlite3.connect(lab.database)) as db:
+        return {
+            "clock": db.execute("SELECT observed FROM stock_clock WHERE id=1").fetchone()[0],
+            "steps": [
+                (stage, json.loads(raw)["at"])
+                for stage, raw in db.execute(
+                    "SELECT stage,document FROM stock_steps ORDER BY rowid"
+                )
+            ],
+            "versions": db.execute(
+                "SELECT revision,digest FROM synthetic_evolution_releases ORDER BY revision"
+            ).fetchall(),
+            "packages": db.execute("SELECT invalidated_at,reason FROM stock_packages").fetchall(),
+            "queue": db.execute("SELECT status FROM research_queue").fetchall(),
+            "invalid": db.execute("SELECT * FROM synthetic_knowledge_invalidations").fetchall(),
+            "decisions": db.execute("SELECT * FROM reviewed_memory_decisions").fetchall(),
+        }
+
+
+@pytest.mark.parametrize("action", ["shadow", "judge", "publish", "recommend"])
+@pytest.mark.parametrize("case", ["forward", "rewind", "expiry", "lost"])
+def test_v33_t33_fix2_finish_time(tmp_path, action, case):
+    from datetime import timedelta
+
+    from poc.research.research_benchmark import Benchmark
+    from poc.research.stock_evolution import StockEvolutionLab, stock_plan
+    from poc.research.synthetic_invalidation_bridge import ResearchQueue
+
+    from .test_m11_synthetic_store import NOW
+    from .test_v33_t20_invalidation import enqueue
+
+    start = NOW + timedelta(minutes=1)
+    expiry = NOW + timedelta(minutes=10)
+    lab, key, _ = _seed(tmp_path, expires_at=expiry)
+    other = _other_lesson(lab)
+    queue = ResearchQueue(lab.database, lab.memory)
+    enqueue(queue, "active", key)
+    queue.claim("task-active", now=NOW)
+    pid = _freeze(lab, key)
+    # Prepare each phase through the public API, including equal-time reads.
+    if action != "shadow":
+        lab.shadow("test", pid)
+    if action in ("publish", "recommend"):
+        assert lab.judge("audit", pid)["eligible"]
+    if action == "recommend":
+        assert lab.publish("release", pid).revision == 1
+        panel = Benchmark(lab.reference, stock_plan())
+        panel.freeze()
+        panel.run()
+    finish = {"rewind": NOW, "expiry": expiry, "lost": expiry}.get(
+        case, start + timedelta(minutes=1)
+    )
+    stamp = finish.isoformat(timespec="microseconds")
+    before = _clock_snapshot(lab)
+    assert before["clock"] == NOW.isoformat(timespec="microseconds")
+    samples = []
+
+    def clock():
+        moment = finish if samples else start
+        samples.append(moment)
+        return moment
+
+    if case == "lost":
+        with closing(sqlite3.connect(lab.database)) as db, db:
+            db.execute(f"""CREATE TRIGGER lose_finish BEFORE INSERT ON stock_clock
+                WHEN NEW.observed='{stamp}' BEGIN SELECT RAISE(IGNORE); END""")
+
+    live = StockEvolutionLab(lab.database, _authority(), clock=clock)
+    invoke = {
+        "shadow": lambda: live.shadow("test", pid),
+        "judge": lambda: live.judge("audit", pid),
+        "publish": lambda: live.publish("release", pid),
+        "recommend": lambda: live.recommend("model", scope="STOCK", block=1),
+    }[action]
+    if case == "forward":
+        assert invoke()
+    else:
+        with pytest.raises(EvolutionRejected):
+            invoke()
+    assert samples[0] == start and samples[-1] == finish
+    after = _clock_snapshot(lab)
+    if case in ("rewind", "lost"):
+        assert after == before
+        return
+    assert after["clock"] == stamp
+    if case == "expiry":
+        assert after["packages"] == [(stamp, "EXPIRED")]
+        assert after["queue"] == [("BLOCKED",)]
+        assert after["steps"] == before["steps"] and after["versions"] == before["versions"]
+    else:
+        stages = {"shadow": "TESTED", "judge": "JUDGED", "publish": "RELEASED"}
+        expected = [(stages[action], stamp)] if action in stages else []
+        assert after["steps"] == before["steps"] + expected
+        assert len(after["versions"]) == len(before["versions"]) + int(action == "publish")
+        assert after["queue"] == [("CLAIMED",)]
+    stale = _lab(lab.database, [finish - timedelta(microseconds=1)])
+    with pytest.raises(EvolutionRejected, match="clock regressed"):
+        stale.status("model", pid)
+    fresh = _lab(lab.database, [finish])
+    if fresh.journal.current().revision:
+        assert fresh.rollback("release", revision=1).revision == 2
+    assert fresh.status("model", _freeze(fresh, other)) == "PENDING"
