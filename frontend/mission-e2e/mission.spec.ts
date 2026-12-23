@@ -155,3 +155,124 @@ test('guided direction and missing feed leave the independent stop gate usable',
   expect(cli('guided','worker','--ticks','1').executed).toBe(0);
   await expect(page.getByRole('heading',{name:'停止已确认'})).toBeVisible();
 });
+
+test('F01 queued approval expires before the worker runs, without a revision change', async ({page,context,request}) => {
+  cli('expiry','init','--mode','APPROVAL');
+  const url = await serve('expiry');
+  const api = async () => (await request.get(url+path)).json();
+  const heading = page.locator('.mc-control h2');
+  const click = (name:string) => page.getByRole('button',{name,exact:true}).click();
+  const posts:string[] = [];
+  page.on('request', r => { if (r.method()==='POST') posts.push(r.url()); });
+  await page.goto(url+'/#missions');
+  await click('生成提案');
+  await click('批准本轮');
+  await expect(heading).toHaveText('窗口已排队');
+  const queued = await api();
+  expect(queued.reason).toBe('WINDOW_QUEUED');
+  await expect.poll(async () => (await api()).reason,{timeout:82000,intervals:[1500]}).toBe('APPROVAL_EXPIRED');
+  const expired = await api();
+  expect(expired.revision).toBe(queued.revision);
+  expect(expired.queued).toBe(true);
+  expect(expired.actions).toEqual(['STOP']);
+  await expect(heading).toHaveText('批准已过期');
+  await context.setOffline(true);
+  await expect(page.locator('.mc-stream')).toHaveText('连接中断');
+  await context.setOffline(false);
+  await expect(page.locator('.mc-stream')).toHaveText('已同步');
+  await expect(heading).toHaveText('批准已过期');
+  const fresh = page.waitForResponse(url+path);
+  await click('刷新');
+  await fresh;
+  await expect(page.locator('.mc-stream')).toHaveText('已同步');
+  await expect(heading).toHaveText('批准已过期');
+  await expect(page.locator('[data-event]').filter({hasText:'窗口已排队'})).toHaveCount(1);
+  await expect(page.locator('[data-action]')).toHaveText(['全局停止']);
+  expect(posts).toEqual([url+path+'/actions',url+path+'/actions']);
+  expect(cli('expiry','worker','--ticks','1').executed).toBe(0);
+  const after = await api();
+  expect(after.budget).toEqual(queued.budget);
+  expect(after.evidence).toEqual([]);
+});
+
+test('F02 reconnect and manual refresh independently recover the optional archive', async ({page,context}) => {
+  cli('optional','init');
+  const url=await serve('optional');
+  const ref=url+'/api/v1/research/stock-reference';
+  const warning=page.getByText('独立股票档案无法核验',{exact:true});
+  const stream=page.locator('.mc-stream');
+  const refresh=page.getByRole('button',{name:'刷新',exact:true});
+  let reads=0, writes=0;
+  page.on('request',r=>{ if(r.url()===ref) reads++; if(r.method()==='POST') writes++; });
+  const interrupt = () => page.route(ref,route=>route.abort('internetdisconnected'),{times:1});
+  await interrupt();
+  await page.goto(url+'/#missions');
+  await expect(warning).toBeVisible();
+  await context.setOffline(true);
+  await expect(stream).toHaveText('连接中断');
+  await context.setOffline(false);
+  await expect(stream).toHaveText('已同步');
+  await expect.poll(()=>reads).toBe(2);
+  await expect(warning).toHaveCount(0);
+  await interrupt();
+  await refresh.click();
+  await expect(warning).toBeVisible();
+  const response=page.waitForResponse(ref);
+  await refresh.click();
+  const missing=await response;
+  expect(missing.status()).toBe(404);
+  expect(await missing.json()).toEqual({detail:'NO_REFERENCE'});
+  await expect(warning).toHaveCount(0);
+  await expect(page.getByRole('heading',{name:/独立股票档案/})).toHaveCount(0);
+  expect(reads).toBe(4);
+  expect(writes).toBe(0);
+});
+
+test('F02 delayed valid reference cannot supersede a newer failed verification', async ({page}) => {
+  cli('verified','init');
+  const archive=resolve(home,'verified/reference');
+  execFileSync(py,['-B','-m','scripts.run_autonomous_research','--stock-e2e','fees','--workspace',archive],
+    {cwd:root,env,windowsHide:true,timeout:95000});
+  const url=await serve('verified');
+  const ref=url+'/api/v1/research/stock-reference';
+  const evidence=page.getByRole('heading',{name:'独立股票档案 · v33-stock-fees'});
+  const warning=page.getByText('独立股票档案无法核验',{exact:true});
+  const refresh=page.getByRole('button',{name:'刷新',exact:true});
+  let held=false,release!:()=>void;
+  const gate=new Promise<void>(resolve=>{release=resolve;});
+  const first=new Promise<void>((done,reject)=>{
+    void page.route(ref,async route=>{
+      try {
+        const response=await route.fetch();
+        expect(response.status()).toBe(200);
+        held=true;
+        await gate;
+        await route.fulfill({response});
+        done();
+      } catch (err) { reject(err); }
+    },{times:1});
+  });
+  await page.goto(url+'/#missions');
+  await expect.poll(()=>held,{timeout:20000}).toBe(true);
+  const policy=resolve(archive,'evaluation.json');
+  renameSync(policy,policy+'.absent');
+  const failed=page.waitForResponse(ref);
+  await refresh.click();
+  expect((await failed).status()).toBe(503);
+  await expect(warning).toBeVisible();
+  release();
+  await first;
+  await expect(warning).toBeVisible();
+  await expect(evidence).toHaveCount(0);
+  renameSync(policy+'.absent',policy);
+  await refresh.click();
+  await expect(evidence).toBeVisible({timeout:15000});
+  await expect(warning).toHaveCount(0);
+  await expect(page.locator('[data-digest]')).toHaveCount(0);
+  await page.screenshot({path:resolve(home,'reference.png'),fullPage:true});
+  renameSync(policy,policy+'.unavailable');
+  await refresh.click();
+  await expect(warning).toBeVisible();
+  await expect(evidence).toHaveCount(0);
+  expect(cli('verified','status').rounds).toBe(0);
+});

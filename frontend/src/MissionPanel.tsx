@@ -28,8 +28,12 @@ function nextStep(m:Mission) {
   if (m.control.status === 'STOPPING') return '等待停止回执 · ' + m.control.pending.join('、');
   if (m.control.status === 'STOPPED') return '停止已确认';
   if (m.data !== 'READY') return translate(m.data);
-  if (m.pausing) return translate('PAUSE_AFTER_ROUND');
-  if (m.state === 'WAITING' && m.queued) return translate('WINDOW_QUEUED');
+  // A queued grant is historical. Only infer queue status for an unrestricted wait.
+  if (m.state === 'WAITING' && m.queued &&
+      (!m.reason || m.reason === 'WAIT_NEW_DATA' || m.reason === 'MANUAL_RESUME')) {
+    return translate('WINDOW_QUEUED');
+  }
+  if (m.pausing && (!m.reason || m.reason === 'RECONCILE_BEFORE_RETRY')) return translate('PAUSE_AFTER_ROUND');
   return translate(m.reason || m.state);
 }
 
@@ -100,7 +104,7 @@ function Meter({label,used,limit}:{label:string;used:number;limit:number}) {
   </div>;
 }
 
-function Evidence({m}:{m:Mission}) {
+function Evidence({m,referenceSession}:{m:Mission;referenceSession?:number}) {
   const current = m.evidence.at(-1);
   return <div className="mc-grid">
     <div className="mc-stack">
@@ -126,7 +130,7 @@ function Evidence({m}:{m:Mission}) {
               <div key={k}><dt>{k}</dt><dd>{v || '—'}</dd></div>)}</dl>
         </details>)}
       </article>
-      <StockReference/>
+      {referenceSession !== undefined && <StockReference key={referenceSession}/>}
     </div>
     <div className="mc-stack">
       <article>
@@ -152,13 +156,14 @@ function StockReference() {
   const [error,setError] = useState(false);
   useEffect(()=>{
     const controller = new AbortController();
-    fetch(stockReferencePath,{signal:controller.signal}).then(async res=>{
-      if (res.status === 404) return;
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]);
+    fetch(stockReferencePath,{signal,cache:'no-store'}).then(async res=>{
+      if (res.status === 404 && (await res.json()).detail === 'NO_REFERENCE') return;
       if (!res.ok) throw new Error();
       const value: Reference = await res.json();
       if (typeof value.id!=='string' || !Array.isArray(value.rounds) || !value.rounds.every((r,i)=>
         r.round===i+1 && [r.graph,r.decision,r.method].every(s=>typeof s==='string'))) throw new Error();
-      setData(value);
+      if (!controller.signal.aborted) setData(value);
     }).catch(()=>{if(!controller.signal.aborted) setError(true);});
     return ()=>controller.abort();
   },[]);
@@ -172,7 +177,7 @@ function StockReference() {
 }
 
 export function MissionPanel() {
-  const {mission:m,ids,status,select,refresh} = useMission();
+  const {mission:m,ids,status,select,refresh,referenceSession} = useMission();
   return <section className="mc" aria-labelledby="mc-title">
     <div className="mc-row">
       <div><p className="eyebrow">LAB_OFFLINE　/　STOCK</p><h1 id="mc-title">研究任务</h1></div>
@@ -194,7 +199,7 @@ export function MissionPanel() {
         <div>资产资格<b>{m.qualification==='INELIGIBLE'?'不具备':'未知'}</b></div>
       </div>
       <Controls key={m.id} m={m} ready={status==='ready'} refresh={refresh}/>
-      <Evidence m={m}/>
+      <Evidence m={m} referenceSession={referenceSession}/>
     </>}
   </section>;
 }

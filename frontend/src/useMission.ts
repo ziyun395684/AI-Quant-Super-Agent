@@ -8,6 +8,8 @@ export function useMission() {
   const [selected, select] = useState('');
   const [version, reload] = useState(0);
   const [mission,setMission] = useState<Mission>();
+  const [referenceSession, setReferenceSession] = useState<number>();
+  const sessionCounter = useRef(0);
   const last = useRef<Mission | undefined>(undefined);
   const [status,setStatus] = useState<Status>('loading');
 
@@ -19,6 +21,7 @@ export function useMission() {
     const stale = (seq: number) => !running || seq !== generation;
     const clear = () => {
       ++generation;
+      if (running) setReferenceSession(undefined);
       clearTimeout(timer);
       socket?.close();
       socket = undefined;
@@ -64,6 +67,8 @@ export function useMission() {
         const path = missionsPath + '/' + encodeURIComponent(mid);
         const ws = new WebSocket('ws://' + location.host + path + '/events');
         socket = ws;
+        // A new connection revalidates the optional archive even at the same revision.
+        const session = ++sessionCounter.current;
         timer = window.setTimeout(retry, 8000);
         ws.onclose = event => {
           if (ws === socket && running) event.code === 1008 ? deny() : retry();
@@ -86,6 +91,7 @@ export function useMission() {
             known = last.current = next;
             retries = 0;
             setMission(next);
+            setReferenceSession(session);
             setStatus('ready');
           } catch {
             if (!stale(ticket)) retry();
@@ -107,5 +113,5 @@ export function useMission() {
       window.removeEventListener('online',connect);
     };
   }, [selected,version]);
-  return {mission,ids,select,status,refresh: () => reload(n => n+1)};
+  return {mission,ids,select,status,referenceSession,refresh: () => reload(n => n+1)};
 }
