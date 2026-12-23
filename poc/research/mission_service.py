@@ -37,6 +37,7 @@ from poc.security.authz import Action, ServerAuthorizer
 from poc.security.control import OperationBlocked, SafetyControl, operation_mode
 
 if TYPE_CHECKING:
+    from poc.research.futures_mission import FuturesHost
     from poc.research.stock_graph import StockGraphHost
 
 
@@ -122,6 +123,7 @@ class LabHostScope:
     explore: bool = False
     reviewed_memory: Path | None = None
     graph: StockGraphHost | None = None
+    futures: FuturesHost | None = None
 
     def search_enabled(self, limits) -> bool:
         return self.explore or len(self.symbols) > min(3, limits.candidate_count)
@@ -150,6 +152,8 @@ class LabHostScope:
             str(self.memory_database.resolve()) if self.memory_database else None,
             freeze_evaluation_policy(self.evaluation_config) if self.evaluation_config else None,
         ]
+        if self.futures is not None:
+            value.append(self.futures.identity)
         if self.explore:
             value.append("StockScreening.v1")
         if self.reviewed_memory is not None:
@@ -268,6 +272,13 @@ class MissionService:
         scope = next((item for item in self._scopes if item.refs == refs), None)
         if scope is None:
             raise MissionServiceError("unregistered host scope")
+        if scope.futures is not None:
+            from poc.research.futures_mission import FuturesHost
+
+            if type(scope.futures) is not FuturesHost:
+                raise MissionServiceError("invalid futures host")
+            scope.futures.validate(scope, spec)
+            return scope
         if (
             not scope.symbols
             or len(set(scope.symbols)) != len(scope.symbols)
@@ -292,6 +303,8 @@ class MissionService:
         return result
 
     def _plan(self, spec, scope, offset=0, *, reservation=False):
+        if scope.futures is not None:
+            return scope.futures.plan(self, spec, offset)
         limits = spec.limits
         windows = self._windows(spec, scope, offset)
         if self._worker_guard is None:
@@ -463,6 +476,10 @@ class MissionService:
             raise MissionServiceError("mission ID already binds another pipeline")
 
     def _provision(self, scope, spec=None):
+        if scope.futures is not None:
+            if self._pipeline != "LAB_V1" or self._worker_guard is not None or spec is None:
+                raise MissionServiceError("native LAB futures host required")
+            return scope.futures.provision(scope, spec)
         autonomous = self._pipeline == "AUTONOMOUS_V2"
         if (
             scope.journal is None
@@ -634,7 +651,12 @@ class MissionService:
                 plan = self._plan(spec, scope, offset, reservation=reserve is not None)
                 if plan["state"] == "BLOCKED":
                     raise MissionServiceError(plan["reason"])
-                end = self._windows(spec, scope, offset)[-1][1][-1].astimezone(UTC).isoformat()
+                final = (
+                    scope.calendar[-1]
+                    if scope.futures is not None
+                    else self._windows(spec, scope, offset)[-1][1][-1]
+                )
+                end = final.astimezone(UTC).isoformat()
                 conn.execute(
                     text(f"""INSERT INTO {_TABLE}(mission,spec,digest,scope,pool,end_session,offset,fence,mode_revision,started,pipeline,worker_bound)
                     VALUES(:id,:spec,:digest,:scope,:pool,:end,:offset,:fence,:revision,:started,:pipeline,:worker)"""),
@@ -664,7 +686,7 @@ class MissionService:
         if self._resolve(spec).graph is not None:
             raise MissionServiceError("restricted graph requires open_graph")
         scope,row,already_bound=self._bind(spec)
-        if row.paused or row.busy or row.reason:
+        if scope.futures is not None or row.paused or row.busy or row.reason:
             return self.status(spec.mission_id)
         if (
             already_bound
@@ -744,6 +766,10 @@ class MissionService:
             result.update(state="BLOCKED", reason="INDEPENDENT_CONTROL_CHANGED")
         elif not row.started <= time() < row.started + spec.limits.wall_seconds:
             result.update(state="BLOCKED", reason="MISSION_DEADLINE")
+        elif scope.futures is not None:
+            from poc.research.futures_mission import report
+
+            return report(self, spec, scope, row)
         else:
             with scope.journal.engine.connect() as conn:
                 initialized = inspect(conn).has_table(
@@ -759,6 +785,9 @@ class MissionService:
                     result.update(state="BLOCKED", reason="MISSION_NOT_STARTED")
             else:
                 result.update(state="BLOCKED", reason="MISSION_NOT_STARTED")
+        if scope.futures is not None:
+            result.update(market="FUTURES", rounds=[])
+            return result
         result["usage"]["dispatch_ticks"] = row.ticks
         with scope.journal.engine.connect() as conn:
             if inspect(conn).has_table("aqs_lab_model_calls"):
@@ -859,6 +888,14 @@ class MissionService:
     def _tick(self, mission_id: str, *, stock: bool) -> dict:
         self._require(Action.ASSIGN_RESEARCH_TASK)
         spec, scope, row = self._load(mission_id)
+        if scope.futures is not None:
+            from poc.research.futures_mission import advance
+
+            if stock:
+                raise MissionServiceError("stock dispatch cannot own a futures mission")
+            self._require(Action.VIEW_AUTHORIZED_PROGRESS)
+            advance(self, spec, scope, row, single=True)
+            return self.status(mission_id)
         with scope.journal.engine.begin() as conn:
             conn.exec_driver_sql("BEGIN IMMEDIATE")
             row = self._row(conn, mission_id)
@@ -947,7 +984,28 @@ class MissionService:
         self._require(Action.VIEW_AUTHORIZED_PROGRESS)
         return stock_report(self, mission_id)
 
+    def futures_report(self, mission_id: str) -> dict:
+        result = self.archive(mission_id)
+        if result.get("market") != "FUTURES":
+            raise MissionServiceError("expected a futures Mission")
+        return result
+
+    def run_futures(self, spec: MissionSpec) -> dict:
+        """Run the bounded offline delivery route through the same Mission binding."""
+        from poc.research.futures_mission import advance
+
+        if spec.market != "FUTURES" or self._resolve(spec).futures is None:
+            raise MissionServiceError("registered futures host required")
+        self._require(Action.ASSIGN_RESEARCH_TASK)
+        self._require(Action.VIEW_AUTHORIZED_PROGRESS)
+        scope, row, _ = self._bind(spec)
+        if not (row.paused or row.busy or row.reason):
+            advance(self, spec, scope, row)
+        return self.futures_report(spec.mission_id)
+
     def run(self, spec: MissionSpec) -> dict:
+        if spec.market == "FUTURES":
+            return self.run_futures(spec)
         if self._worker_guard is not None:
             raise MissionServiceError("worker requires one leased tick per wakeup")
         self.start(spec)
