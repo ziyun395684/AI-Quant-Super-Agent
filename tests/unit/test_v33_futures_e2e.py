@@ -358,3 +358,167 @@ def test_v33_t39_partial_charge_is_durable(tmp_path, monkeypatch):
         before = snapshot(tmp_path)
         assert report == svc.run(spec)
         assert before == snapshot(tmp_path)
+
+
+def _reopen(svc, scope):
+    return MissionService((scope,), svc._authorizer, svc._credential)
+
+
+def _advance_to(svc, spec, ticks):
+    svc.start(spec)
+    for _ in range(ticks):
+        svc.tick(spec.mission_id)
+
+
+@pytest.mark.parametrize(
+    "ticks,archived,computes", [(7, 0, 5), (9, 1, 5), (16, 1, 10), (20, 2, 10)]
+)
+def test_v33_t39_pause_preserves_confirmed_work(tmp_path, ticks, archived, computes):
+    with case(tmp_path) as (svc, spec, scope):
+        mid = spec.mission_id
+        _advance_to(svc, spec, ticks)
+        ready = svc.futures_report(mid)
+        paused = svc.pause(mid)
+        before = snapshot(tmp_path)
+        again = _reopen(svc, scope)
+        assert paused["state"] == "PAUSED" and paused["reason"] == "OPERATOR_PAUSE"
+        assert paused["usage"] == ready["usage"] and paused["usage"]["compute_runs"] == computes
+        assert paused["usage"]["statistical_trials"] == computes * 2 // 5
+        assert paused["usage"]["dispatch_ticks"] == ticks
+        report = again.archive(mid)
+        assert report == again.futures_report(mid) == again.run(spec)
+        assert len(report["archives"]) == archived and report["archives"] == ready["archives"]
+        assert {k: v for k, v in report.items() if k != "archives"} == paused == again.status(mid)
+        with pytest.raises((ValueError, RuntimeError, PermissionError)):
+            again.tick(mid)
+        assert snapshot(tmp_path) == before
+        again.resume(mid)
+        done = again.run(spec)
+        assert done["state"] == "COMPLETED" and done["usage"]["compute_runs"] == 10
+        assert done["archives"][:archived] == report["archives"]
+        with closing(sqlite3.connect(tmp_path / "futures-trials.db")) as db:
+            assert db.execute("SELECT COUNT(*) FROM trial_attempts").fetchone() == (12,)
+
+
+@pytest.mark.parametrize("gate", ["pause", "stop", "deadline", "pause_then_stop"])
+def test_v33_t39_controlled_read_without_dispatch_or_repairs(tmp_path, monkeypatch, gate):
+    from poc.audit.futures_frozen import FrozenDelivery
+    from poc.research import futures_mission, futures_round, mission_service
+    from poc.scheduler.graph_journal import GraphJournal
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("query tried to run an executor or initialize evidence")
+
+    with case(tmp_path) as (svc, spec, scope):
+        mid = spec.mission_id
+        prior = svc.run(spec)
+        if "pause" in gate:
+            svc.pause(mid)
+        if "stop" in gate:
+            svc.stop(mid)
+        if gate == "deadline":
+            later = mission_service.time() + spec.limits.wall_seconds + 2
+            monkeypatch.setattr(mission_service, "time", lambda: later)
+            monkeypatch.setattr(futures_mission, "clock", lambda: later)
+        expected = {"deadline": "MISSION_DEADLINE", "pause": "OPERATOR_PAUSE"}.get(
+            gate, "INDEPENDENT_CONTROL_CHANGED"
+        )
+        before = snapshot(tmp_path)
+        op = _reopen(svc, scope)
+        with pytest.raises(PermissionError):
+            MissionService((scope,)).futures_report(mid)
+        with monkeypatch.context() as patch:
+            for obj, name in (
+                (GraphJournal, "step"),
+                (GraphJournal, "__init__"),
+                (futures_round.SyntheticReviewLedger, "__init__"),
+                (futures_round, "review_deliveries"),
+                (futures_round, "replay_deliveries"),
+                (FrozenDelivery, "verify"),
+                (futures_round.experiment, "evaluate_futures"),
+            ):
+                patch.setattr(obj, name, forbidden)
+            result = op.futures_report(mid)
+            assert result == op.archive(mid) == svc.futures_report(mid)
+            assert result["state"] == ("PAUSED" if gate == "pause" else "BLOCKED")
+            assert result["reason"] == expected
+            assert result == {**prior, "state": result["state"], "reason": expected}
+        with pytest.raises((ValueError, PermissionError, RuntimeError)):
+            op.tick(mid)
+        assert snapshot(tmp_path) == before
+
+
+@pytest.mark.parametrize(
+    "file,statement",
+    [
+        ("futures-graph-1.db", "DROP TABLE graph_outbox"),
+        ("futures-audit.db", "DROP TABLE synthetic_review_reports"),
+        ("futures-history-2.db", "DELETE FROM delivery_ticks WHERE seq=2"),
+        ("futures-trials.db", "DELETE FROM trial_outcomes"),
+    ],
+)
+def test_v33_t39_stop_first_then_reject_broken_archive(tmp_path, file, statement):
+    with case(tmp_path) as (svc, spec, scope):
+        svc.run(spec)
+        with closing(sqlite3.connect(tmp_path / file)) as c, c:
+            c.execute(statement)
+        mid = spec.mission_id
+        assert svc.stop(mid)["state"] == "BLOCKED"
+        assert scope.control.snapshot().status != "RUNNING"
+        before = snapshot(tmp_path)
+        with pytest.raises((ValueError, RuntimeError)):
+            _reopen(svc, scope).archive(mid)
+        assert before == snapshot(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "multiplier,fee,expected", [(8, 400, "STOPPED"), (5, 400, "COMPLETED"), (8, 10, "FAILED")]
+)
+def test_v33_t39_new_delivery_terms_do_not_hide_first_window(
+    tmp_path, monkeypatch, multiplier, fee, expected
+):
+    from datetime import date
+
+    from poc.research import futures_mission
+
+    with case(tmp_path, "control" if fee == 10 else "roll") as (svc, spec, scope):
+        one, two = scope.futures.panels
+        (contract,) = two.deliveries
+        new = replace(
+            contract,
+            spec=replace(contract.spec, contract="SYN_T2605", multiplier=multiplier),
+            expiry=date(2026, 5, 29),
+        )
+        two = replace(
+            two,
+            deliveries=(new,),
+            bars=tuple(replace(bar, contract=new.spec.contract) for bar in two.bars),
+        )
+        scope = replace(scope, futures=scope.futures.freeze("SYN_T", (one, two)))
+        op = _reopen(svc, scope)
+        if multiplier != 5:
+            monkeypatch.setattr(
+                futures_mission,
+                "read_lesson",
+                lambda *a, **kw: pytest.fail("incomparable experience requested"),
+            )
+        assert op.plan(spec)["state"] == "PLANNED"
+        result = op.run(spec)
+        assert result["state"] == expected
+        if expected == "STOPPED":
+            assert result["reason"] == "INCOMPARABLE_DELIVERY_TERMS"
+            assert (
+                result["usage"]["compute_runs"] == 5 and result["usage"]["statistical_trials"] == 2
+            )
+            assert (
+                len(result["archives"]) == 1
+                and result["memory_index"][0]["archive"] == result["round_refs"][0]
+            )
+            assert not (tmp_path / "futures-graph-2.db").exists()
+        else:
+            assert len(result["rounds"]) == 2 and result["usage"]["compute_runs"] == 10
+            assert bool(result["rounds"][1]["hypothesis"]["memory_ref"]) == (fee == 400)
+        before = snapshot(tmp_path)
+        again = _reopen(svc, scope)
+        assert again.futures_report(spec.mission_id) == again.run(spec) == result
+        assert before == snapshot(tmp_path)

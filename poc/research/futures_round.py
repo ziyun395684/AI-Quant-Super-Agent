@@ -14,6 +14,7 @@ from poc.audit.synthetic_review import ReviewDecision, SyntheticReviewLedger
 from poc.backtest import futures_experiment as experiment
 from poc.data.local_daily import SHANGHAI
 from poc.replay.lab_futures_replay import replay_deliveries
+from poc.research.futures_evidence import saved_replay, saved_review
 from poc.research.futures_strategy import compile_pair, intraday_rule
 from poc.research.trial_ledger import _identity
 
@@ -78,7 +79,8 @@ def _reconcile(root, number, study, write):
 class DeliveryRound:
     """Rebuild payloads for reads. Only a leased dispatch may create evidence."""
 
-    def __init__(self, spec, scope, number, previous, memory):
+    def __init__(self, spec, scope, number, previous, memory, *, reading=False):
+        self.reading = reading
         self.spec = spec
         self.scope = scope
         self.root = scope.root
@@ -171,14 +173,17 @@ class DeliveryRound:
         path = self.root / "futures-audit.db"
         if not write and not path.is_file():
             raise ValueError("missing delivery audit")
-        ledger = SyntheticReviewLedger(path)
         stamp = datetime.combine(study.tape.days[-1], time(15), SHANGHAI)
-        record, body = review_deliveries(study, now=stamp)
-        if write:
-            ledger.append(record, report=body)
-        if ledger.get(record.review_id) != record or ledger.report(record.review_id) != body:
-            raise ValueError("audit evidence changed")
-        failed = record.decision != ReviewDecision.INCONCLUSIVE or ledger.has_veto(record)
+        if self.reading:
+            record, failed = saved_review(path, study, stamp)
+        else:
+            ledger = SyntheticReviewLedger(path)
+            record, body = review_deliveries(study, now=stamp)
+            if write:
+                ledger.append(record, report=body)
+            if ledger.get(record.review_id) != record or ledger.report(record.review_id) != body:
+                raise ValueError("audit evidence changed")
+            failed = record.decision != ReviewDecision.INCONCLUSIVE or ledger.has_veto(record)
         return _receipt(
             {
                 "review_id": record.review_id,
@@ -196,16 +201,20 @@ class DeliveryRound:
         study = self._study()
         if self._review(study, False)["status"] != "PASS":
             raise ValueError("audit blocks replay")
-        replay = _reconcile(self.root, self.number, study, write)
+        if self.reading:
+            events, cursor = saved_replay(self.root, self.number, study)
+        else:
+            replay = _reconcile(self.root, self.number, study, write)
+            events, cursor = replay.events, replay.cursor.snapshot_id
         return _receipt(
             {
                 "candidate": study.identity,
                 "source": "LAB_NONBLIND",
                 "authority": False,
                 "executor": "A08",
-                "evidence": digest(replay.events),
-                "events": len(replay.events),
-                "cursor": replay.cursor.snapshot_id,
+                "evidence": digest(events),
+                "events": len(events),
+                "cursor": cursor,
                 "version": self.details["evaluate"]["version"],
                 "status": "RECONCILED",
             }
@@ -242,6 +251,8 @@ class DeliveryRound:
         return facts
 
     def payload(self, name, reason, *, write=False):
+        if self.reading and write:
+            raise ValueError("cannot dispatch from a delivery report")
         if name == "pool":
             if not self.panel:
                 return _receipt(
@@ -320,7 +331,7 @@ class DeliveryRound:
         if name == "archive":
             # Failed routes go directly to A09. Independently validate the
             # recorded loss before allowing it to become research experience.
-            if reason in ("ROLL_COST_EROSION", "NO_NET_EDGE"):
+            if not self.reading and reason in ("ROLL_COST_EROSION", "NO_NET_EDGE"):
                 self._study().verify()
             last = self.number == self.spec.limits.rounds
             if reason == "ROLL_COST_EROSION" and not last:

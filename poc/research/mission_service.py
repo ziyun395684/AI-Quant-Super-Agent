@@ -750,6 +750,10 @@ class MissionService:
 
     def _status(self, mission_id):
         spec, scope, row = self._load(mission_id)
+        if scope.futures is not None:
+            from poc.research.futures_mission import report
+
+            return report(self, spec, scope, row)
         result = self._output(spec, "READY")
         result["archives"] = []
         if row.reason or row.paused or row.busy:
@@ -766,10 +770,6 @@ class MissionService:
             result.update(state="BLOCKED", reason="INDEPENDENT_CONTROL_CHANGED")
         elif not row.started <= time() < row.started + spec.limits.wall_seconds:
             result.update(state="BLOCKED", reason="MISSION_DEADLINE")
-        elif scope.futures is not None:
-            from poc.research.futures_mission import report
-
-            return report(self, spec, scope, row)
         else:
             with scope.journal.engine.connect() as conn:
                 initialized = inspect(conn).has_table(
@@ -785,9 +785,6 @@ class MissionService:
                     result.update(state="BLOCKED", reason="MISSION_NOT_STARTED")
             else:
                 result.update(state="BLOCKED", reason="MISSION_NOT_STARTED")
-        if scope.futures is not None:
-            result.update(market="FUTURES", rounds=[])
-            return result
         result["usage"]["dispatch_ticks"] = row.ticks
         with scope.journal.engine.connect() as conn:
             if inspect(conn).has_table("aqs_lab_model_calls"):

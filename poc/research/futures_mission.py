@@ -13,6 +13,7 @@ from poc.audit.futures_account import digest, same
 from poc.backtest.futures_experiment import FuturesTrialLedger, _prepare
 from poc.data.futures_panel import FuturesPanel
 from poc.data.local_daily import SHANGHAI
+from poc.research.futures_evidence import EvidenceGraph
 from poc.research.mission_service import _TABLE, MissionServiceError, _ModeBoundControl
 from poc.scheduler.graph_journal import GraphJournal
 from poc.scheduler.mission_graph import mission_graph
@@ -129,7 +130,7 @@ class FuturesHost:
                     if number in windows or not graph.is_file():
                         raise MissionServiceError("unregistered delivery window")
                     windows.add(number)
-                    state = GraphJournal(graph).read(spec.mission_id)
+                    state = EvidenceGraph(graph).read(spec.mission_id)
                     receipt = state["outputs"].get("build")
                     if (
                         state["round_no"] != number
@@ -183,6 +184,17 @@ def _regime(host, number):
     return digest([host.product, "DELIVERY_NEXT_CLOSE_1D", spec])
 
 
+def _incomparable(host, rounds):
+    # Only a requested transfer requires comparable per-lot economics.
+    # The first archive and its original decision remain immutable.
+    return (
+        len(rounds) == 1
+        and rounds[0]["decision"] == "CHANGE_HYPOTHESIS"
+        and rounds[0]["memory"] is not None
+        and _regime(host, 1) != _regime(host, 2)
+    )
+
+
 def _index(spec, scope, number, archive):
     host = scope.futures
     facts = {
@@ -222,7 +234,7 @@ def read_lesson(index, spec, scope, number, load):
     path = scope.root / "futures-graph-1.db"
     if not path.is_file():
         raise MissionServiceError("missing source for experience")
-    record = GraphJournal(path).read(spec.mission_id)["outputs"]["archive"]
+    record = EvidenceGraph(path).read(spec.mission_id)["outputs"]["archive"]
     if record["digest"] != index["archive"] or record["payload"]["status"] != "PASS":
         raise MissionServiceError("unbound experience")
     entry = load()
@@ -244,13 +256,15 @@ def _now():
     return int(clock())
 
 
-def _round(spec, scope, number, prior):
+def _round(spec, scope, number, prior, *, reading):
     from poc.research.futures_round import DeliveryRound
 
     lesson = None
     if prior and prior["memory"]:
         lesson = read_lesson(prior["memory"], spec, scope, number, lambda: prior["entry"])
-    return DeliveryRound(spec, scope, number, prior["archive_digest"] if prior else None, lesson)
+    return DeliveryRound(
+        spec, scope, number, prior["archive_digest"] if prior else None, lesson, reading=reading
+    )
 
 
 def _interrupted(state):
@@ -304,9 +318,11 @@ def _restore(run, state, graph):
         run.details[key] = observed["detail"]
         if observed["status"] != "PASS":
             reason = observed["detail"]["reason"]
-    if state["current"] is not None:
+    # A09 may have committed while the final decision is still pending.
+    if state["current"] not in (None, "decide"):
         return None
-    if "archive" not in run.details or state["status"] not in ("COMPLETED", "FAILED"):
+    expected_states = ("RUNNING",) if state["current"] == "decide" else ("COMPLETED", "FAILED")
+    if "archive" not in run.details or state["status"] not in expected_states:
         raise MissionServiceError("unconfirmed terminal custody")
     archive = run.details["archive"]
     ref = state["outputs"]["archive"]["digest"]
@@ -342,14 +358,14 @@ def _walk(spec, scope, row, *, create=False):
     count = 0
     for n in range(1, spec.limits.rounds + 1):
         path = scope.root / f"futures-graph-{n}.db"
-        run = _round(spec, scope, n, rounds[-1] if rounds else None)
         if not path.exists():
             if row.ticks > count:
                 raise MissionServiceError("missing delivery graph")
             if not create:
                 break
-        graph = GraphJournal(path, clock=_now)
+        run = _round(spec, scope, n, rounds[-1] if rounds else None, reading=not create)
         if create:
+            graph = GraphJournal(path, clock=_now)
             state = graph.register(
                 spec.mission_id,
                 mode="CANDIDATE",
@@ -359,15 +375,18 @@ def _walk(spec, scope, row, *, create=False):
                 binding=run.binding,
             )
         else:
+            graph = EvidenceGraph(path)
             state = graph.read(spec.mission_id)
         count += len(state["outputs"])
         complete = _restore(run, state, graph)
-        if not complete:
+        if state["current"] is not None:
+            if complete and not create:
+                rounds.append(complete)
             if row.ticks > count:
                 raise MissionServiceError("lost delivery progress")
             return rounds, (run, graph, state, count)
         rounds.append(complete)
-        if complete["decision"] == "STOP":
+        if complete["decision"] == "STOP" or _incomparable(scope.futures, rounds):
             break
     if row.ticks > count:
         raise MissionServiceError("lost delivery custody")
@@ -432,12 +451,17 @@ def advance(service, spec, scope, row, *, single=False):
 
 
 def report(service, spec, scope, row):
+    from poc.research import mission_service
+
     service._provision(scope, spec)
     with scope.journal.engine.connect() as conn:
         current = service._row(conn, spec.mission_id)
+        service._match(current, spec, scope)
         rounds, pending = _walk(spec, scope, current)
     result = service._output(spec, "READY")
-    if rounds and rounds[-1]["decision"] == "STOP":
+    if _incomparable(scope.futures, rounds):
+        result.update(state="STOPPED", reason="INCOMPARABLE_DELIVERY_TERMS")
+    elif not pending and rounds and rounds[-1]["decision"] == "STOP":
         reason = rounds[-1]["reason"]
         result.update(
             state="STOPPED" if reason == "NO_DATA" else rounds[-1]["status"], reason=reason or ""
@@ -455,7 +479,8 @@ def report(service, spec, scope, row):
     charges = [x["evaluation"] or x["interruption"] for x in rounds]
     if pending:
         active, _, _, _ = pending
-        charges.append(active.details.get("evaluate") or active.interruption("evaluate"))
+        if active.number > len(rounds):
+            charges.append(active.details.get("evaluate") or active.interruption("evaluate"))
     result["usage"].update(
         dispatch_ticks=current.ticks,
         model_calls=0,
@@ -466,4 +491,19 @@ def report(service, spec, scope, row):
     )
     if any(x["replay"] for x in rounds):
         result["gate_states"]["G7"] = "RECONCILED_NONBLIND"
+    # Control gates govern execution. Read access has already been authorized
+    # and must retain the verified history and charges, even during shutdown.
+    control = scope.control.snapshot()
+    if (
+        control.status != "RUNNING"
+        or control.fencing_token != row.fence
+        or scope.control.operation_mode().revision != row.mode_revision
+    ):
+        result.update(state="BLOCKED", reason="INDEPENDENT_CONTROL_CHANGED")
+    elif not row.started <= mission_service.time() < row.started + spec.limits.wall_seconds:
+        result.update(state="BLOCKED", reason="MISSION_DEADLINE")
+    elif current.reason or current.busy:
+        result.update(state="BLOCKED", reason=current.reason or "INTERRUPTED_OR_ACTIVE_TICK")
+    elif current.paused:
+        result.update(state="PAUSED", reason="OPERATOR_PAUSE")
     return result
