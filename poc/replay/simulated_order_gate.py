@@ -73,9 +73,20 @@ class ApprovalGatedSimulatedOrderJournal:
         if type(intent) is not SyntheticOrderIntent:
             raise TypeError("only a validated synthetic order intent may be recorded")
         mode = self._control.operation_mode().mode
-        if mode == "APPROVAL":
+        if self.requires_approval(mode, approval_id):
             self._approved(approval_id, intent, now or datetime.now(UTC))
         return self._journal.record(intent, fencing_token=fencing_token)
+
+    @staticmethod
+    def requires_approval(mode: str, approval_id: str | None) -> bool:
+        """Never treat an unrecognized control mode as permission to proceed."""
+        if mode in ("AUTONOMOUS", "GUIDED"):
+            return False
+        if mode != "APPROVAL":
+            raise SimulatedOrderRejected("unknown operation mode")
+        if not approval_id:
+            raise SimulatedOrderRejected("approval mode requires a bound human approval")
+        return True
 
     def _approved(
         self, approval_id: str | None, intent: SyntheticOrderIntent, moment: datetime

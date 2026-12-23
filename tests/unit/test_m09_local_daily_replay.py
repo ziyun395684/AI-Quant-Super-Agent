@@ -18,6 +18,10 @@ from poc.research.synthetic_admission import (
     prerequisite_digest,
 )
 
+from . import test_r1_lab_mission as stock
+
+lab = stock.lab
+
 SHANGHAI = timezone(timedelta(hours=8))
 RUN = "SYNTH-LOCAL-REPLAY"
 ACCOUNT = "SYNTH-LOCAL-ACCOUNT"
@@ -289,3 +293,344 @@ def test_local_replay_digest_satisfies_g7a_evidence(tmp_path: Path) -> None:
         records
     )
     assert next(r.artifact for r in records if r.gate is Gate.G7_A) == digest
+
+
+@pytest.fixture
+def stock_case(lab, tmp_path, request):
+    from poc.data.synthetic_ohlcv import FrozenOHLCVStore
+    from poc.scheduler.agent_roster import AgentId
+
+    def mock(req, messages):
+        if req.role is AgentId.A02:
+            return stock.response({"ref": req.refs[0], "method": "MOMENTUM"})
+        if req.role is AgentId.A04:
+            return stock.response({"operator": "MOMENTUM", "window": 2})
+        return stock.picker("000001")(req, messages)
+
+    prices, volume = getattr(request, "param", ((10, 10.5, 11), 100))
+    dates = tuple(day + timedelta(days=7) for day in lab[3])
+    with (tmp_path / "data/000001.csv").open("a", encoding="utf8") as out:
+        for day, p, lots in zip(dates, prices, (100, 100, volume), strict=True):
+            out.write(f"{day.date()},000001,{p},{p},{p},{p},{lots}\n")
+    runner = lab[2]("r105", mock, oos_sessions=dates)
+    runner.start()
+    for _ in range(5):
+        state = runner.tick()
+    assert state.status == "BACKTESTED"
+    journal, control, _, _ = lab
+    return (
+        journal,
+        FrozenOHLCVStore(tmp_path / "bars.db"),
+        tmp_path / "events.db",
+        state.task_id,
+    ), control
+
+
+def _read_replay(path, sql):
+    with closing(sqlite3.connect(path)) as db:
+        return db.execute(sql).fetchall()
+
+
+def test_v33_t25_account_clock_and_pit(stock_case, monkeypatch):
+    from poc.replay import lab_stock_replay as event
+    from poc.research.synthetic_experiment_register import SyntheticExperimentRegister
+
+    args, _ = stock_case
+    source = Path(args[0].engine.url.database)
+    before = [p.read_bytes() for p in (source, args[1].path)]
+    decisions = []
+    target, read = event.target_units, SyntheticExperimentRegister.evidence
+    result_ref = args[0].load(args[3]).result
+
+    def signal(code, bars, *, decision_time, **kw):
+        assert bars[0].available_at < bars[1].available_at == decision_time
+        decisions.append(decision_time)
+        return target(code, bars, decision_time=decision_time, **kw)
+
+    def evidence(register, digest):
+        if digest == result_ref:
+            assert len(set(decisions)) == 2
+        return read(register, digest)
+
+    monkeypatch.setattr(event, "target_units", signal)
+    monkeypatch.setattr(SyntheticExperimentRegister, "evidence", evidence)
+    data = event.replay_stock_fixture(*args)["replay"]
+    assert data["comparison"] == {
+        "status": "EXACT",
+        "tolerance_ticks": 0,
+        "reason": "SAME_NEXT_CLOSE_INTEGER_TICKS",
+    }
+    assert data["g7a"] == "NOT_RUN" and data["admission"] == "INELIGIBLE"
+    assert data["events"][1]["pending"]["ordinal"] == 2
+    assert data["events"][2]["lots"][0]["price"] == 1100
+    assert data["window"]["rows"][-1]["cash"] == 8893
+    assert _read_replay(args[2], "SELECT consumed FROM synthetic_replay_clock") == [(3,)]
+    assert _read_replay(args[2], "SELECT quantity FROM synthetic_positions") == [(1,)]
+    assert _read_replay(args[2], "SELECT status FROM m02_synthetic_order_state") == [("MATCHED",)]
+    assert before == [p.read_bytes() for p in (source, args[1].path)]
+
+
+@pytest.mark.parametrize(
+    "stock_case,reason",
+    [(((10, 10.5, 12), 100), "LIMIT_UP")],
+    indirect=["stock_case"],
+)
+def test_v33_t25_no_phantom_fee_on_rejection(stock_case, reason):
+    from poc.replay.lab_stock_replay import replay_stock_fixture
+
+    args, _ = stock_case
+    replay = replay_stock_fixture(*args)["replay"]
+    assert replay["window"]["fees"] == 0
+    assert replay["events"][-1]["rejection"] == reason
+    assert _read_replay(args[2], "SELECT status,reason_code FROM m02_synthetic_order_state") == [
+        ("REJECTED", reason)
+    ]
+    assert _read_replay(args[2], "SELECT count(*) FROM synthetic_fills") == [(0,)]
+
+
+def test_v33_t25_suspension_at_the_execution_boundary(stock_case, tmp_path):
+    """The upstream scan excludes zero volume. Exercise the executor on its own clock."""
+    from dataclasses import replace
+
+    from poc.replay.lab_stock_replay import StockReplay, target_units
+    from poc.replay.stock_events import apply_day, project_day
+    from poc.replay.stock_gate import StockGate
+
+    args, _ = stock_case
+    run = StockReplay(*args)
+    plan = run.plan
+    run.close()
+    original = plan.snapshots[-1]
+    halted = replace(original, bar=replace(original.bar, volume_lots=0))
+    snaps = (*plan.snapshots[:2], halted)
+    db = tmp_path / "halt.db"
+    runtime = SyntheticReplayRuntime(db)
+    gate = StockGate(args[0].engine, db)
+    last = previous = None
+    with gate.transaction(gate.fence()) as tx:
+        runtime.freeze_stock(tx.conn, RUN, ACCOUNT, 10000, snaps)
+        for sequence, item in enumerate(snaps, 1):
+            event, fill = project_day(
+                plan.rules, sequence, previous, item, last, target_units, final=sequence == 3
+            )
+            apply_day(tx, runtime, RUN, ACCOUNT, item, last, event, fill)
+            last, previous = event, item.bar
+    gate.close()
+    assert last["rejection"] == "SUSPENDED"
+    assert last["row"]["fee"] == last["row"]["fill_units"] == 0
+    assert _read_replay(db, "SELECT status,reason_code FROM m02_synthetic_order_state") == [
+        ("REJECTED", "SUSPENDED")
+    ]
+    assert not _read_replay(db, "SELECT * FROM synthetic_fills")
+    assert runtime.ledger.snapshot(ACCOUNT).cash == 10000
+
+
+def test_v33_t25_stop_blocks_existing_path(stock_case):
+    from poc.replay.lab_stock_replay import replay_stock_fixture
+    from poc.security.control import OperationBlocked
+
+    args, control = stock_case
+    control.stop(actor="test", reason="stop before replay")
+    with pytest.raises(OperationBlocked):
+        replay_stock_fixture(*args)
+
+
+@pytest.mark.parametrize("boundary", [1, 2, 3])
+def test_v33_t25_restart_before_after_fill_and_stop(stock_case, boundary):
+    from poc.replay.lab_stock_replay import StockReplay, replay_stock_fixture
+    from poc.security.control import OperationBlocked
+
+    args, control = stock_case
+    journal, store, db, task = args
+    clean = replay_stock_fixture(journal, store, db.with_name("clean.db"), task)
+    run = StockReplay(*args)
+    old = run.claim()
+    with pytest.raises(ValueError, match="lease"):
+        run.claim()
+    for n in range(1, boundary + 1):
+        assert run.step(old, n)
+    assert not run.step(old, boundary)
+    with pytest.raises(ValueError):
+        run.step(old, boundary + 2)
+    before = db.read_bytes()
+    stop = control.stop(actor="test", reason="interrupt replay")
+    with pytest.raises(OperationBlocked):
+        run.step(old, min(3, boundary + 1))
+    with pytest.raises(OperationBlocked):
+        replay_stock_fixture(*args)
+    assert before == db.read_bytes()
+    run.close()
+    control.acknowledge_stopped(service_id="scheduler", fencing_token=stop.fencing_token)
+    control.recover(actor="test", reason="resume test", human_confirmed=True)
+    resumed = StockReplay(*args)
+    with pytest.raises(OperationBlocked):
+        resumed.claim(fencing_token=old.fence)
+    new = resumed.claim()
+    with pytest.raises(OperationBlocked):
+        resumed.step(old, 1)
+    for n in range(boundary + 1, 4):
+        assert resumed.step(new, n)
+    assert resumed.finish(new) == clean
+    resumed.release(new)
+    resumed.close()
+    assert replay_stock_fixture(*args) == clean
+    assert _read_replay(db, "SELECT count(*) FROM synthetic_fills") == [(1,)]
+    assert _read_replay(db, "SELECT count(*) FROM m02_synthetic_order_intent") == [(1,)]
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "UPDATE lab_stock_checkpoint SET digest='bad'",
+        "UPDATE lab_stock_events SET payload=X'7B7D' WHERE sequence=2",
+        "UPDATE synthetic_accounts SET cash='0'",
+        "DELETE FROM synthetic_ledger_entries",
+        "UPDATE m02_synthetic_order_state SET status='RECORDED'",
+        "UPDATE synthetic_replay_clock SET consumed=1",
+        "DELETE FROM lab_stock_checkpoint",
+        "DELETE FROM lab_stock_replays",
+    ],
+)
+def test_v33_t25_corrupt_progress_not_repaired(stock_case, sql):
+    from poc.replay.lab_stock_replay import replay_stock_fixture
+
+    args, _ = stock_case
+    replay_stock_fixture(*args)
+    with closing(sqlite3.connect(args[2])) as db, db:
+        assert db.execute(sql).rowcount == 1
+    before = args[2].read_bytes()
+    with pytest.raises(ValueError):
+        replay_stock_fixture(*args)
+    assert args[2].read_bytes() == before
+
+
+def test_v33_t25_stale_lease_and_mid_fill_rollback(stock_case, monkeypatch):
+    from poc.replay import lab_stock_replay as event
+
+    args, _ = stock_case
+    run = event.StockReplay(*args)
+    now = datetime.now(UTC)
+    monkeypatch.setattr(event, "_now", lambda: now)
+    old = run.claim(ttl=timedelta(seconds=1))
+    run.step(old, 1)
+    run.step(old, 2)
+    now += timedelta(seconds=2)
+    with pytest.raises(ValueError, match="lease"):
+        run.step(old, 3)
+    lease = run.claim()
+    with pytest.raises(ValueError, match="lease"):
+        run.step(old, 3)
+    with pytest.raises(ValueError):
+        run.finish(lease)
+    with monkeypatch.context() as patch:
+        advance = SyntheticReplayRuntime.advance_stock
+
+        def interrupted(*args, **kw):
+            assert advance(*args, **kw)
+            raise RuntimeError("interrupted")
+
+        patch.setattr(SyntheticReplayRuntime, "advance_stock", interrupted)
+        with pytest.raises(RuntimeError, match="interrupted"):
+            run.step(lease, 3)
+    assert _read_replay(args[2], "SELECT consumed FROM synthetic_replay_clock") == [(2,)]
+    assert _read_replay(args[2], "SELECT status FROM m02_synthetic_order_state") == [("RECORDED",)]
+    assert not _read_replay(args[2], "SELECT * FROM synthetic_fills")
+    assert run.step(lease, 3)
+    assert run.finish(lease)["replay"]["window"]["fees"] == 7
+    run.release(lease)
+    run.close()
+
+
+def test_v33_t25_common_ledger_error_cannot_match_itself(stock_case, monkeypatch):
+    from poc.replay.lab_stock_replay import StockReplay
+
+    args, _ = stock_case
+    apply = SyntheticReplayRuntime._apply_fill
+
+    def miss_fee(conn, account_id, fill, **kw):
+        apply(conn, account_id, fill, **kw)
+        conn.execute(
+            "UPDATE synthetic_accounts SET cash='8900.00000000' WHERE account_id=?", (account_id,)
+        )
+
+    with closing(StockReplay(*args)) as run:
+        lease = run.claim()
+        run.step(lease, 1)
+        run.step(lease, 2)
+        monkeypatch.setattr(SyntheticReplayRuntime, "_apply_fill", staticmethod(miss_fee))
+        with pytest.raises(ValueError, match="cash"):
+            run.step(lease, 3)
+    assert _read_replay(args[2], "SELECT consumed FROM synthetic_replay_clock") == [(2,)]
+    assert not _read_replay(args[2], "SELECT * FROM synthetic_fills")
+
+
+def test_v33_t25_pinned_code_invalidated_before_order(stock_case):
+    from poc.replay.lab_stock_replay import StockReplay
+
+    args, _ = stock_case
+    with closing(StockReplay(*args)) as run:
+        lease = run.claim()
+        run.step(lease, 1)
+        with closing(sqlite3.connect(args[0].engine.url.database)) as db, db:
+            assert (
+                db.execute("UPDATE local_strategy_versions SET message=?", ("0" * 64,)).rowcount
+                == 1
+            )
+        with pytest.raises(ValueError, match="version"):
+            run.step(lease, 2)
+    assert not _read_replay(args[2], "SELECT * FROM m02_synthetic_order_intent")
+
+
+def test_v33_t25_explain_incompatible_trade(stock_case, monkeypatch):
+    from poc.replay import lab_stock_replay as event
+
+    args, _ = stock_case
+    monkeypatch.setattr(event, "target_units", lambda *a, **kw: 0)
+    with pytest.raises(ValueError, match="at 2: next_target, tolerance=0"):
+        event.replay_stock_fixture(*args)
+    assert not _read_replay(args[2], "SELECT * FROM lab_stock_replays")
+    assert not _read_replay(args[2], "SELECT * FROM synthetic_fills")
+
+
+def test_v33_t25_live_stop_after_audit_freeze(lab, tmp_path, monkeypatch):
+    from poc.audit import lab_stock_review
+    from poc.audit.synthetic_review import SyntheticReviewLedger
+    from poc.data.synthetic_ohlcv import FrozenOHLCVStore
+    from poc.research.local_strategy_registry import LocalStrategyRegistry
+    from poc.research.synthetic_experiment_register import SyntheticExperimentRegister
+    from poc.security.control import OperationBlocked
+
+    env = stock._f1_setup(lab, tmp_path)
+    archive = stock._f1_runner(lab, env, "frozenstop", stock._t03_mock).run()["archives"][0]
+    journal, control, _, _ = lab
+    source = tmp_path / "tasks.db"
+    reviews = SyntheticReviewLedger(tmp_path / "review.db")
+    replay = lab_stock_review.replay_stock_fixture
+    counts = []
+
+    def interrupt(*args, **kw):
+        control.stop(actor="test", reason="stop after frozen copy")
+        try:
+            return replay(*args, **kw)
+        finally:
+            path = args[2]
+            for table in ("m02_synthetic_order_intent", "synthetic_fills"):
+                rows = []
+                if path.exists() and _read_replay(
+                    path, f"SELECT name FROM sqlite_master WHERE name='{table}'"
+                ):
+                    rows = _read_replay(path, f"SELECT * FROM {table}")
+                counts.append(len(rows))
+
+    monkeypatch.setattr(lab_stock_review, "replay_stock_fixture", interrupt)
+    with pytest.raises(OperationBlocked):
+        lab_stock_review.review_stock_archive(
+            journal,
+            SyntheticExperimentRegister(source),
+            LocalStrategyRegistry(source),
+            FrozenOHLCVStore(tmp_path / "bars.db"),
+            reviews,
+            archive,
+            now=datetime.now(UTC),
+        )
+    assert counts == [0, 0] and reviews.verify() == 0

@@ -6,9 +6,11 @@ import sqlite3
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime
+from decimal import Decimal
 from hashlib import sha256
 from pathlib import Path
 
+from poc.data.synthetic_ohlcv import FrozenOHLCV
 from poc.data.synthetic_snapshot_store import SyntheticSnapshotStore
 
 
@@ -71,10 +73,40 @@ class SyntheticReplayClock:
                 raise ReplayConflict("replay plan was already frozen with different inputs")
         return digest
 
+    @staticmethod
+    def _stock_plan(run_id: str, snapshots: tuple[FrozenOHLCV, ...]) -> tuple[bytes, str]:
+        """Bind stock ticks to their own event times, not the batch manifest cutoff."""
+        _validate_run_id(run_id)
+        if type(snapshots) is not tuple or not 1 <= len(snapshots) <= 256:
+            raise ReplayConflict("a bounded stock plan is required")
+        plan = []
+        prior = None
+        for item in snapshots:
+            if type(item) is not FrozenOHLCV:
+                raise ReplayConflict("frozen OHLCV required")
+            at = item.bar.event_time
+            if (
+                item.ingested_at != at
+                or item.bar.available_at != at
+                or item.dataset_version != snapshots[0].dataset_version
+                or item.bar.instrument != snapshots[0].bar.instrument
+                or item.tick_size != Decimal("0.01")
+                or (prior is not None and at <= prior)
+            ):
+                raise ReplayConflict("stock replay time, version or instrument mismatch")
+            plan.append((item.snapshot_id, at.isoformat(timespec="microseconds")))
+            prior = at
+        # The third field prevents the original M05 clock and G7-A digest
+        # path from accepting or advancing a stock account.
+        payload = json.dumps(
+            [snapshots[0].dataset_version, plan, "STOCK_CLOSE_V1"], separators=(",", ":")
+        ).encode("ascii")
+        return payload, sha256(payload).hexdigest()
+
     def cursor(self, run_id: str) -> ReplayCursor:
         _validate_run_id(run_id)
         with closing(sqlite3.connect(self._database)) as conn:
-            _, plan, consumed, _ = self._read(conn, run_id)
+            _, plan, consumed, _ = self._read(conn, run_id, stock=None)
         if not consumed:
             return ReplayCursor(0, None, None)
         snapshot, instant = plan[consumed - 1]
@@ -128,11 +160,17 @@ class SyntheticReplayClock:
         return row
 
     @classmethod
-    def _read(cls, conn: sqlite3.Connection, run_id: str) -> tuple[int, list, int, str]:
+    def _read(
+        cls, conn: sqlite3.Connection, run_id: str, *, stock: bool | None = False
+    ) -> tuple[int, list, int, str]:
         payload, digest, consumed = cls._row(conn, run_id)
         if type(payload) is not bytes or sha256(payload).hexdigest() != digest:
             raise ReplayConflict("frozen replay plan failed integrity check")
-        version, plan = json.loads(payload)
+        version, plan, *tag = json.loads(payload)
+        if tag and tag != ["STOCK_CLOSE_V1"]:
+            raise ReplayConflict("unknown clock plan")
+        if stock is not None and stock != bool(tag):
+            raise ReplayConflict("replay plan belongs to a different runtime")
         if type(consumed) is not int or not 0 <= consumed <= len(plan):
             raise ReplayConflict("invalid replay cursor")
         return version, plan, consumed, digest

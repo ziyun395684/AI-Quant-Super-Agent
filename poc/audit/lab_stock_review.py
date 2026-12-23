@@ -75,6 +75,7 @@ def review_stock_archive(
                     FrozenOHLCVStore(bars),
                     archive,
                     report,
+                    live_journal=journal,
                 )
             except StockMismatch as exc:
                 failure = exc.code
@@ -116,7 +117,7 @@ def _registered(register, parent):
     return inventory
 
 
-def _audit(journal, register, registry, store, archive, evidence):
+def _audit(journal, register, registry, store, archive, evidence, *, live_journal):
     protocol_id = archive["protocol_id"]
     with journal.engine.connect() as conn:
         stored = conn.exec_driver_sql(
@@ -247,10 +248,14 @@ def _audit(journal, register, registry, store, archive, evidence):
         mission=archive["mission_id"],
         round_no=archive["round_no"],
     )
-    # Only this scratch copy may be opened by the legacy replay reader. No event
-    # report is accepted from the submitting researcher.
+    # Freeze the evidence, never the authority. The replay reopens the registered
+    # version read-only while the live scheduler fences each atomic close.
     replay = replay_stock_fixture(
-        journal, store, Path(journal.engine.url.database).with_name("event.sqlite"), task.task_id
+        live_journal,
+        store,
+        Path(journal.engine.url.database).with_name("event.sqlite"),
+        task.task_id,
+        expected_identity=(protocol_id, protocol.parameters_ref, strategy_digest, task.result),
     )
     event = replay["replay"]
     if (

@@ -5,14 +5,13 @@ margin engine, broker adapter, or real-money trading interface.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation, ROUND_HALF_EVEN
-from hashlib import sha256
 import json
-from pathlib import Path
 import re
 import sqlite3
 from contextlib import closing
+from dataclasses import dataclass
+from decimal import ROUND_HALF_EVEN, Decimal, InvalidOperation
+from pathlib import Path
 
 
 class LedgerRejected(ValueError):
@@ -72,37 +71,58 @@ class SyntheticAccountLedger:
     def __init__(self, database: Path) -> None:
         self._database = str(database)
         with closing(self._connect()) as conn, conn:
-            conn.execute(
-                "CREATE TABLE IF NOT EXISTS synthetic_accounts ("
-                "account_id TEXT PRIMARY KEY, initial_cash TEXT NOT NULL, "
-                "cash TEXT NOT NULL, realized_pnl TEXT NOT NULL)"
-            )
-            conn.execute(
-                "CREATE TABLE IF NOT EXISTS synthetic_positions ("
-                "account_id TEXT NOT NULL, instrument TEXT NOT NULL, "
-                "quantity INTEGER NOT NULL CHECK(quantity >= 0), average_cost TEXT NOT NULL, "
-                "PRIMARY KEY(account_id, instrument), "
-                "FOREIGN KEY(account_id) REFERENCES synthetic_accounts(account_id))"
-            )
-            conn.execute(
-                "CREATE TABLE IF NOT EXISTS synthetic_fills ("
-                "fill_id TEXT PRIMARY KEY, account_id TEXT NOT NULL, payload TEXT NOT NULL, "
-                "FOREIGN KEY(account_id) REFERENCES synthetic_accounts(account_id))"
-            )
-            conn.execute(
-                "CREATE TABLE IF NOT EXISTS synthetic_ledger_entries ("
-                "sequence INTEGER PRIMARY KEY AUTOINCREMENT, fill_id TEXT NOT NULL UNIQUE, "
-                "account_id TEXT NOT NULL, instrument TEXT NOT NULL, side TEXT NOT NULL, "
-                "quantity INTEGER NOT NULL, price TEXT NOT NULL, fee TEXT NOT NULL, "
-                "cash_delta TEXT NOT NULL, realized_delta TEXT NOT NULL, "
-                "FOREIGN KEY(fill_id) REFERENCES synthetic_fills(fill_id), "
-                "FOREIGN KEY(account_id) REFERENCES synthetic_accounts(account_id))"
-            )
+            self._initialize(conn)
 
-            conn.execute(
-                "CREATE TABLE IF NOT EXISTS synthetic_account_cost_policy ("
-                "account_id TEXT PRIMARY KEY, policy TEXT NOT NULL)"
-            )
+    @staticmethod
+    def _initialize(conn: sqlite3.Connection) -> None:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS synthetic_accounts ("
+            "account_id TEXT PRIMARY KEY, initial_cash TEXT NOT NULL, "
+            "cash TEXT NOT NULL, realized_pnl TEXT NOT NULL)"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS synthetic_positions ("
+            "account_id TEXT NOT NULL, instrument TEXT NOT NULL, "
+            "quantity INTEGER NOT NULL CHECK(quantity >= 0), average_cost TEXT NOT NULL, "
+            "PRIMARY KEY(account_id, instrument), "
+            "FOREIGN KEY(account_id) REFERENCES synthetic_accounts(account_id))"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS synthetic_fills ("
+            "fill_id TEXT PRIMARY KEY, account_id TEXT NOT NULL, payload TEXT NOT NULL, "
+            "FOREIGN KEY(account_id) REFERENCES synthetic_accounts(account_id))"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS synthetic_ledger_entries ("
+            "sequence INTEGER PRIMARY KEY AUTOINCREMENT, fill_id TEXT NOT NULL UNIQUE, "
+            "account_id TEXT NOT NULL, instrument TEXT NOT NULL, side TEXT NOT NULL, "
+            "quantity INTEGER NOT NULL, price TEXT NOT NULL, fee TEXT NOT NULL, "
+            "cash_delta TEXT NOT NULL, realized_delta TEXT NOT NULL, "
+            "FOREIGN KEY(fill_id) REFERENCES synthetic_fills(fill_id), "
+            "FOREIGN KEY(account_id) REFERENCES synthetic_accounts(account_id))"
+        )
+
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS synthetic_account_cost_policy ("
+            "account_id TEXT PRIMARY KEY, policy TEXT NOT NULL)"
+        )
+
+    @staticmethod
+    def _new_stock_account(conn: sqlite3.Connection, account_id: str, initial_cash: int) -> None:
+        # These balances are integer ticks. Ordinary fills denominated in currency
+        # must never enter a replay account, even before its first fill.
+        _account_id(account_id)
+        if type(initial_cash) is not int or initial_cash <= 0:
+            raise LedgerRejected("positive initial cash in ticks required")
+        cash = str(_money(initial_cash, "initial_cash"))
+        conn.execute(
+            "INSERT INTO synthetic_accounts VALUES(?, ?, ?, '0.00000000')",
+            (account_id, cash, cash),
+        )
+        conn.execute(
+            "INSERT INTO synthetic_account_cost_policy VALUES(?, 'STOCK_TICKS_NET_V2')",
+            (account_id,),
+        )
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self._database, timeout=10, isolation_level=None)
@@ -141,7 +161,9 @@ class SyntheticAccountLedger:
             return result
 
     @staticmethod
-    def _apply_fill(conn: sqlite3.Connection, account_id: str, fill) -> bool:
+    def _apply_fill(
+        conn: sqlite3.Connection, account_id: str, fill, *, stock_ticks: bool = False
+    ) -> bool:
         """Shared accounting implementation; caller owns transaction."""
         _account_id(account_id)
         from poc.replay.synthetic_matching import SyntheticFill
@@ -171,6 +193,11 @@ class SyntheticAccountLedger:
         ).fetchone()
         if account is None:
             raise LedgerRejected("account does not exist")
+        policy = conn.execute(
+            "SELECT policy FROM synthetic_account_cost_policy WHERE account_id=?", (account_id,)
+        ).fetchone()
+        if policy != ("STOCK_TICKS_NET_V2" if stock_ticks else "NET_V2",):
+            raise LedgerRejected("legacy account requires explicit accounting migration")
         prior = conn.execute(
             "SELECT account_id, payload FROM synthetic_fills WHERE fill_id=?",
             (fill.fill_id,),
@@ -179,17 +206,14 @@ class SyntheticAccountLedger:
             if prior == (account_id, payload):
                 return False
             raise LedgerConflict("fill identity was previously used with different content")
-        policy = conn.execute("SELECT policy FROM synthetic_account_cost_policy WHERE account_id=?", (account_id,)).fetchone()
-        if policy != ("NET_V2",):
-            raise LedgerRejected("legacy account requires explicit accounting migration")
         cash = _money(account[0], "cash")
         position = conn.execute(
             "SELECT quantity, average_cost FROM synthetic_positions "
             "WHERE account_id=? AND instrument=?",
             (account_id, fill.instrument),
         ).fetchone()
-        old_qty, old_avg = (0, Decimal("0")) if position is None else (position[0], _money(position[1], "average_cost"))
-        realized_delta = Decimal("0")
+        old_qty, old_avg = (0, Decimal(0)) if position is None else (position[0], _money(position[1], "average_cost"))
+        realized_delta = Decimal(0)
         if fill.side == "BUY":
             if cash + cash_delta < 0:
                 raise LedgerRejected("insufficient synthetic cash")
@@ -200,7 +224,7 @@ class SyntheticAccountLedger:
                 raise LedgerRejected("sell quantity exceeds available long position")
             new_qty = old_qty - qty
             realized_delta = _money((price - old_avg) * qty - fee, "realized_delta")
-            new_avg = old_avg if new_qty else Decimal("0")
+            new_avg = old_avg if new_qty else Decimal(0)
         new_cash = _money(cash + cash_delta, "cash")
         new_realized = _money(_money(account[1], "realized_pnl") + realized_delta, "realized_pnl")
         conn.execute(
@@ -259,8 +283,8 @@ class SyntheticAccountLedger:
         active = {instrument: (qty, avg) for instrument, qty, avg in snapshot.positions if qty}
         if type(marks) is not dict or set(marks) != set(active):
             raise LedgerRejected("marks must cover exactly the open positions")
-        market_value = Decimal("0")
-        cost = Decimal("0")
+        market_value = Decimal(0)
+        cost = Decimal(0)
         for instrument, (qty, avg) in active.items():
             mark = _money(marks[instrument], "mark")
             if mark <= 0:
