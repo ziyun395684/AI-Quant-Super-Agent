@@ -16,7 +16,7 @@ from poc.backtest.local_cost_stress import (
 )
 from poc.backtest.outer_window import ENGINE
 from poc.backtest.stock_metric_dictionary import VERSION as METRIC_VERSION
-from poc.data.research_windows import outer_windows
+from poc.data.research_windows import STOCK_SESSION_BASIS, outer_windows, stock_close
 from poc.research.feedback_semantics import normalize_feedback
 from poc.research.provisional_evaluation_defaults import stock_assessment_policy
 from poc.research.synthetic_experiment_register import TrialLedger
@@ -108,17 +108,22 @@ def _plan(spec):
         raise ValueError("invalid or misaligned synthetic close study")
     if len(windows) < 3:
         return windows, None
+
+    def bounds(days):
+        return [stock_close(d).date().isoformat() for d in (days[0], days[-1])]
+
     manifest = {
-        "schema": "LAB_OUTER_1",
+        "schema": "LAB_OUTER_2",
+        "session_basis": STOCK_SESSION_BASIS,
         "market": "STOCK",
         "symbol": spec.symbol,
         "frequency": "1d",
         "family_id": sha256(b"LAB_OFFLINE/STOCK/1d/close-momentum").hexdigest(),
         "feature": "SINGLE_CLOSE_CHANGE_BPS",
         "regime": "SYNTHETIC_NEXT_CLOSE_ONLY",
-        "calendar_digest": _digest([d.isoformat() for d in spec.calendar]),
+        "calendar_digest": _digest([stock_close(d).isoformat() for d in spec.calendar]),
         "data_digest": _digest(_inputs(spec)),
-        "cutoff": spec.days[-1].isoformat(),
+        "cutoff": stock_close(spec.days[-1]).isoformat(),
         "holding": spec.holding,
         "embargo": spec.embargo,
         "cost_bps": spec.cost_bps,
@@ -131,7 +136,7 @@ def _plan(spec):
         "stop": "STOP_ON_ERROR_OR_LIMIT_NO_REUSE",
         "purpose": "OUTER",
         "ranges": {
-            key: [dates[0].date().isoformat(), dates[-1].date().isoformat()]
+            key: bounds(dates)
             for key, dates in (
                 ("development", spec.days),
                 ("comparison", spec.comparison),
@@ -140,13 +145,7 @@ def _plan(spec):
             if dates
         },
         "search_bps": list(spec.search_bps),
-        "folds": [
-            {
-                role: [part[0].date().isoformat(), part[-1].date().isoformat()]
-                for role, part in w.items()
-            }
-            for w in windows
-        ],
+        "folds": [{role: bounds(part) for role, part in w.items()} for w in windows],
     }
     if spec.assessment:
         manifest["assessment"] = stock_assessment_policy(

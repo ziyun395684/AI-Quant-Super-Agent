@@ -4,9 +4,11 @@ import json
 import re
 import sqlite3
 from contextlib import closing, contextmanager
-from datetime import date
+from datetime import date, datetime
 from hashlib import sha256
 from pathlib import Path
+
+from poc.data.research_windows import STOCK_SESSION_BASIS, stock_close
 
 
 def _encode(value: object) -> str:
@@ -20,6 +22,49 @@ def _identity(*fields: object) -> str:
 def _digest(value: str):
     if not isinstance(value, str) or not re.fullmatch("[0-9a-f]{64}", value):
         raise ValueError("invalid digest")
+
+
+def _validate_sessions(manifest: dict):
+    # Standalone, date-only registers cannot be mixed with host-timestamp protocols.
+    if manifest["schema"] == "v1" and "ranges" not in manifest and "session_basis" not in manifest:
+        return
+    if (
+        manifest["schema"] != "LAB_OUTER_2"
+        or manifest.get("session_basis") != STOCK_SESSION_BASIS
+        or manifest["frequency"] != "1d"
+    ):
+        raise ValueError("unverified stock session basis")
+    ranges = manifest.get("ranges")
+    if (
+        not isinstance(ranges, dict)
+        or "development" not in ranges
+        or ranges.keys() - {"development", "comparison", "g6"}
+    ):
+        raise ValueError("missing or unknown stock session ranges")
+    previous = ""
+    for purpose in ("development", "comparison", "g6"):
+        if purpose not in ranges:
+            continue
+        interval = ranges[purpose]
+        if (
+            not isinstance(interval, list)
+            or len(interval) != 2
+            or not all(
+                isinstance(d, str) and date.fromisoformat(d).isoformat() == d for d in interval
+            )
+            or not previous < interval[0] <= interval[1]
+        ):
+            raise ValueError("invalid stock session range")
+        previous = interval[1]
+    start, end = ranges["development"]
+    cutoff = stock_close(datetime.fromisoformat(manifest["cutoff"]))
+    if (
+        start != manifest["folds"][0]["train"][0]
+        or end < manifest["folds"][-1]["outer"][1]
+        or end != cutoff.date().isoformat()
+        or cutoff.isoformat() != manifest["cutoff"]
+    ):
+        raise ValueError("stock sessions do not match development bounds")
 
 
 def _validate(manifest: dict):
@@ -67,6 +112,7 @@ def _validate(manifest: dict):
             if not previous < start <= end:
                 raise ValueError("overlapping dates")
             previous = end
+    _validate_sessions(manifest)
 
 
 def _check_lineage(rows, stage, version, parent, window, outer):
@@ -164,6 +210,7 @@ class TrialLedger:
             manifest = json.loads(raw)
             if _identity(mission, manifest) != pid:
                 raise ValueError("protocol digest mismatch")
+            _validate(manifest)
             protocols[pid] = (mission, manifest)
         return protocols
 
@@ -186,10 +233,10 @@ class TrialLedger:
             start = manifest["folds"][0]["train"][0]
             end = manifest["folds"][-1]["outer"][1]
             for _, other in protocols.values():
+                if other.get("session_basis") != manifest.get("session_basis"):
+                    raise ValueError("incompatible stock session basis")
                 # A later Mission cannot drop or relabel prior reservations.
-                for purpose, (a, b) in manifest.get(
-                    "ranges", {"development": (start, end)}
-                ).items():
+                for a, b in manifest.get("ranges", {"development": (start, end)}).values():
                     prior = other.get(
                         "ranges",
                         {
@@ -199,10 +246,7 @@ class TrialLedger:
                             )
                         },
                     )
-                    if any(
-                        a <= hi and b >= lo and (purpose != kind or kind == "development")
-                        for kind, (lo, hi) in prior.items()
-                    ):
+                    if any(a <= hi and b >= lo for lo, hi in prior.values()):
                         raise ValueError("overlapping stock windows or reserved block")
                 if other["family_id"] == manifest["family_id"] and any(
                     manifest[k] != other[k] for k in ("trial_limit", "compute_limit")

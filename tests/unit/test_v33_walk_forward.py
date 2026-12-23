@@ -3,7 +3,7 @@
 import sqlite3
 from contextlib import closing
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from fractions import Fraction
 
 import pytest
@@ -191,3 +191,78 @@ def test_v33_t21_reserved_dates_survive_renaming_and_restart(tmp_path, purpose):
     walk.run_outer_study(replace(study(), **{purpose: later.days}), **paths)
     with pytest.raises(ValueError):
         walk.run_outer_study(later, **paths)
+
+
+def _west_close(spec):
+    zone = timezone(timedelta(hours=-10))
+    days = tuple(day.astimezone(zone) for day in spec.days)
+    return replace(spec, calendar=days, days=days, visible_at=days)
+
+
+@pytest.mark.parametrize(
+    "prior,subsequent",
+    [
+        ("outer", "train"),
+        ("development", "train"),
+        ("g6", "train"),
+        ("comparison", "train"),
+        ("g6", "outer"),
+        ("comparison", "outer"),
+        ("g6", "comparison"),
+        ("comparison", "g6"),
+    ],
+)
+def test_v33_t21_session_identity_rejects_relabelled_boundary(
+    tmp_path, monkeypatch, prior, subsequent
+):
+    # Exactly three windows consume 76 sessions. The 90-day fixture also has
+    # a development tail that was registered but never entered the final score.
+    paths = stores(tmp_path)
+    first = study(n=76 if prior == "outer" else 90)
+    if subsequent == "train":
+        first = _west_close(first)
+        old_boundary = first.days[-1]
+        if prior in ("g6", "comparison"):
+            exclusion = _west_close(study(shift=100, n=11)).days
+            first = replace(first, **{prior: exclusion})
+            old_boundary = exclusion[-1]
+        shift = (old_boundary - first.days[0]).days
+        second = study(shift=shift, mission="RENAMED")
+        new_boundary = second.days[0]
+    else:
+        exclusion = study(shift=210, n=11).days
+        old_boundary = exclusion[0]
+        first = replace(first, **{prior: exclusion})
+        if subsequent == "outer":
+            second = _west_close(study(shift=210 - 75, n=76, mission="RENAMED"))
+            new_boundary = second.days[-1]
+        else:
+            second = _west_close(study(shift=100, mission="RENAMED"))
+            later_exclusion = _west_close(study(shift=200, n=11)).days
+            second = replace(second, **{subsequent: later_exclusion})
+            new_boundary = later_exclusion[-1]
+    assert first.symbol == second.symbol and first.mission != second.mission
+    assert old_boundary == new_boundary and old_boundary.date() != new_boundary.date()
+    original = walk.run_outer_study(first, **paths)
+    before = [path.read_bytes() for path in paths.values()]
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("overlap reached a new computation")
+
+    monkeypatch.setattr(walk, "score_window", forbidden)
+    with pytest.raises(ValueError):
+        walk.run_outer_study(second, **paths)
+    assert before == [path.read_bytes() for path in paths.values()]
+    assert walk.reconcile_study(original["protocol_id"], **paths) == original
+
+
+def test_v33_t21_session_identity_allows_next_distinct_session(tmp_path):
+    paths = stores(tmp_path)
+    first = _west_close(study())
+    reserved = _west_close(study(shift=100, n=11)).days
+    walk.run_outer_study(replace(first, g6=reserved), **paths)
+    second = study(shift=111, mission="NEXT")
+    assert second.days[0] - reserved[-1] == timedelta(days=1)
+    result = walk.run_outer_study(second, **paths)
+    assert result["status"] == "EVALUATED"
+    assert (result["statistical_trials"], result["compute_runs"]) == (9, 18)

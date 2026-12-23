@@ -232,3 +232,53 @@ def test_v33_t21_exposure_blocks_retroactive_search_and_stale_frozen_plan(db):
     with pytest.raises(ValueError, match="past"):
         db.begin(previous, stage="FIT", version=digest("b"))
     assert db.export(previous)["attempts"] == []
+
+
+def test_v33_t21_legacy_outer_protocol_lacks_reliable_session_basis(db, tmp_path):
+    import json
+
+    from poc.backtest.outer_study import _plan
+    from poc.research.trial_ledger import _identity
+
+    from .test_v33_walk_forward import study
+
+    _, manifest = _plan(study())
+    old = dict(manifest, schema="LAB_OUTER_1")
+    old.pop("session_basis", None)
+    pid = _identity("old", old)
+    with closing(sqlite3.connect(tmp_path / "trials.sqlite")) as conn, conn:
+        conn.execute("INSERT INTO trial_protocols VALUES (?,?,?)", (pid, "old", json.dumps(old)))
+    _, later = _plan(study(shift=100))
+    with pytest.raises(ValueError):
+        db.freeze(mission="next", manifest=later)
+    with closing(sqlite3.connect(tmp_path / "trials.sqlite")) as conn:
+        assert conn.execute("SELECT protocol_id FROM trial_protocols").fetchall() == [(pid,)]
+        assert conn.execute("SELECT COUNT(*) FROM trial_attempts").fetchone() == (0,)
+
+
+def test_v33_t21_host_market_session_basis_and_ranges_are_bound(db):
+    from dataclasses import replace
+    from datetime import timedelta, timezone
+
+    from poc.backtest.outer_study import _plan
+
+    from .test_v33_walk_forward import study
+
+    raw = study()
+    other = tuple(d.astimezone(timezone(-timedelta(hours=10))) for d in raw.days)
+    _, local = _plan(raw)
+    _, converted = _plan(replace(raw, days=other, calendar=other, visible_at=other))
+    for key in ("ranges", "folds", "calendar_digest", "cutoff"):
+        assert local[key] == converted[key]
+    for change in (
+        {"session_basis": "UNKNOWN"},
+        {"ranges": {}},
+        {"ranges": {"development": local["folds"][0]["train"]}},
+        {"ranges": local["ranges"] | {"g6": local["ranges"]["development"]}},
+    ):
+        with pytest.raises(ValueError):
+            db.freeze(mission="invalid", manifest=local | change)
+    delayed = tuple(d + timedelta(hours=1) for d in raw.days)
+    with pytest.raises(ValueError):
+        _plan(replace(raw, days=delayed, calendar=delayed, visible_at=delayed))
+    assert not db.protocol_ids()

@@ -1,7 +1,21 @@
 """Validate ordered historical research windows against a trusted session calendar."""
 
-from datetime import datetime
+from datetime import datetime, time
 from itertools import pairwise
+
+from poc.data.local_daily import SHANGHAI
+
+STOCK_SESSION_BASIS = "STOCK/1d/UTC+08:00/15:00"
+
+
+def stock_close(value: datetime) -> datetime:
+    """Bind every host session and exclusion to the same A-share close."""
+    if type(value) is not datetime or value.utcoffset() is None:
+        raise ValueError("stock session must be timezone-aware")
+    close = value.astimezone(SHANGHAI)
+    if close.time() != time(15):
+        raise ValueError("expected a stock close at 15:00 UTC+08:00")
+    return close
 
 
 def outer_windows(
@@ -36,6 +50,7 @@ def outer_windows(
         for day in block:
             if type(day) is not datetime or day.utcoffset() is None:
                 raise ValueError("daily close must be timezone-aware")
+            stock_close(day)
             if prior is not None and (
                 day.tzinfo != prior.tzinfo
                 or day.time() != prior.time()
