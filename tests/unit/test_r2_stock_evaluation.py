@@ -1148,3 +1148,93 @@ def test_v33_t22_diagnostic_failure_cannot_be_evidence(tmp_path, monkeypatch):
     assert last["evidence"]["feedback"]["evidence_refs"] == [last["attempt_id"]]
     with pytest.raises(ValueError):
         api.read_stock_assessment(pid, **paths)
+
+
+@pytest.mark.parametrize(
+    "trial_limit,compute_limit,full", [(36, 156, False), (18, 156, True), (36, 78, True)]
+)
+def test_v33_t22_frozen_family_report_survives_append(tmp_path, trial_limit, compute_limit, full):
+    from dataclasses import replace
+
+    from poc.backtest import lab_stock_evaluation as api
+    from poc.research.trial_ledger import TrialLedger
+
+    paths = assessment_stores(tmp_path)
+
+    def run(shift):
+        spec = replace(
+            evaluation_fixture(shift=shift), trial_limit=trial_limit, compute_limit=compute_limit
+        )
+        return api.run_stock_assessment(spec, **paths)
+
+    first = run(0)
+    pid = first["protocol_id"]
+    assert first["status"] == "EXPLORATORY_PASS" and not first["stop"]
+    assert (first["family_statistical_trials"], first["family_compute_runs"]) == (9, 39)
+    second = run(100)
+    assert second["protocol_id"] != pid and second["family_id"] == first["family_id"]
+    assert second["limit_reached"] is full
+    assert second["status"] == ("STOP_LIMIT" if full else "EXPLORATORY_PASS")
+    assert (second["family_statistical_trials"], second["family_compute_runs"]) == (18, 78)
+    before = [p.read_bytes() for p in paths.values()]
+    live = TrialLedger(paths["ledger_path"]).export(pid)
+    assert (live["family_statistical_trials"], live["family_compute_runs"]) == (18, 78)
+    if full:
+        blocked = run(200)
+        assert blocked["status"] == "STOP_LIMIT" and blocked["protocol_id"] is None
+        assert blocked["statistical_trials"] == blocked["compute_runs"] == 0
+    reread = api.read_stock_assessment(pid, **paths)
+    assert api.read_stock_assessment(second["protocol_id"], **paths) == second
+    assert before == [p.read_bytes() for p in paths.values()]
+    assert reread == first
+
+
+@pytest.mark.parametrize("damage", ["charge", "missing_execution"])
+def test_v33_t22_frozen_family_report_still_checks_both_stores(tmp_path, damage):
+    import sqlite3
+    from contextlib import closing
+
+    from poc.backtest import lab_stock_evaluation as api
+
+    paths = assessment_stores(tmp_path)
+    first = api.run_stock_assessment(evaluation_fixture(), **paths)
+    later = api.run_stock_assessment(evaluation_fixture(shift=100), **paths)
+    pid = first["protocol_id"]
+    if damage == "charge":
+        with closing(sqlite3.connect(paths["ledger_path"])) as conn, conn:
+            changed = conn.execute(
+                "UPDATE trial_attempts SET compute_runs=0 WHERE attempt_id=?",
+                (first["folds"][0]["outer_id"],),
+            )
+    else:
+        with closing(sqlite3.connect(paths["execution_path"])) as conn, conn:
+            changed = conn.execute(
+                "DELETE FROM outer_execution WHERE attempt_id=?",
+                (later["folds"][-1]["outer_id"],),
+            )
+    assert changed.rowcount == 1
+    before = [p.read_bytes() for p in paths.values()]
+    with pytest.raises(ValueError):
+        api.read_stock_assessment(pid, **paths)
+    assert before == [p.read_bytes() for p in paths.values()]
+
+
+def test_v33_t22_frozen_family_binds_order_across_protocols(tmp_path):
+    import sqlite3
+    from contextlib import closing
+
+    from poc.backtest import lab_stock_evaluation as api
+
+    paths = assessment_stores(tmp_path)
+    first = api.run_stock_assessment(evaluation_fixture(), **paths)
+    later = api.run_stock_assessment(evaluation_fixture(shift=100), **paths)
+    # Leave every individual protocol, attempt ID, and outcome intact, but move
+    # the later family consumption ahead of the first protocol's terminal score.
+    with closing(sqlite3.connect(paths["ledger_path"])) as conn, conn:
+        changed = conn.execute(
+            "UPDATE trial_attempts SET rowid=rowid-1000 WHERE protocol_id=?",
+            (later["protocol_id"],),
+        )
+        assert changed.rowcount > 0
+    with pytest.raises(ValueError):
+        api.read_stock_assessment(first["protocol_id"], **paths)

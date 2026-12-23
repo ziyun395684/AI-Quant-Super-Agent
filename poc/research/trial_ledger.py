@@ -420,6 +420,38 @@ class TrialLedger:
             raise ValueError("family limit exceeded")
         return report
 
+    def scoring_usage(self, protocol_id: str, attempt_id: str) -> dict:
+        """Rebuild the family reservation prefix at the final outer score.
+
+        Each attempt ID binds its protocol and charges. Subsequent reservations
+        still count in export() and begin(), never in this historical prefix.
+        """
+        with self._transaction() as conn:
+            protocols = self._protocols(conn)
+            manifest = protocols[protocol_id][1]
+            trials = runs = 0
+            prefix = []
+            for row in self._rows(conn):
+                if protocols[row["protocol_id"]][1]["family_id"] != manifest["family_id"]:
+                    continue
+                prefix.append(row["attempt_id"])
+                trials += row["statistical_trials"]
+                runs += row["compute_runs"]
+                if row["attempt_id"] == attempt_id:
+                    if (
+                        row["protocol_id"] != protocol_id
+                        or row["stage"] != "OUTER"
+                        or row["fold"] != len(manifest["folds"]) - 1
+                    ):
+                        break
+                    return {
+                        "through": attempt_id,
+                        "reservation_digest": _identity(prefix),
+                        "family_statistical_trials": trials,
+                        "family_compute_runs": runs,
+                    }
+            raise ValueError("final outer reservation unavailable")
+
     def export(self, protocol_id: str) -> dict:
         with self._transaction() as conn:
             return self._export(conn, protocol_id)

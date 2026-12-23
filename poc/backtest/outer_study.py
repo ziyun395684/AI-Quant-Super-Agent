@@ -320,6 +320,8 @@ def execute_study(spec: OuterStudy, *, ledger_path: Path, execution_path: Path, 
                     evidence["result"] = score(
                         prices, threshold=threshold, holding=spec.holding, cost_bps=spec.cost_bps
                     )
+                if role == "OUTER" and i == len(windows) - 1:
+                    evidence["family_at_score"] = ledger.scoring_usage(pid, aid)
                 if guard is not None:
                     guard()
                 state = "COMPLETED"
@@ -389,6 +391,8 @@ def reconcile_study(protocol_id: str, *, ledger_path: Path, execution_path: Path
                 ):
                     raise ValueError("wrong scoring inputs")
                 evidence["result"] = result
+            if role == "OUTER" and i == len(windows) - 1:
+                evidence["family_at_score"] = ledger.scoring_usage(protocol_id, aid)
             expected = _event(
                 protocol_id, aid, i, role, version, parent, bounds, "COMPLETED", evidence
             )
@@ -399,6 +403,11 @@ def reconcile_study(protocol_id: str, *, ledger_path: Path, execution_path: Path
         folds = _drive(spec, windows, manifest, record)
         if next(events, None) is not None:
             raise ValueError("unexpected attempts")
+        # The two stores and all attempts (including later protocols) have been
+        # checked. Only the report uses the verified, score-time family totals.
+        usage = book["attempts"][-1]["evidence"]["family_at_score"]
+        for key in ("family_statistical_trials", "family_compute_runs"):
+            book[key] = usage[key]
         return dict(status="EVALUATED", folds=folds, **book)
 
 
