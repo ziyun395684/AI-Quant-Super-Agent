@@ -1,6 +1,12 @@
 # AI Quant Super Agent — 开发接管检查点
 
-## 最新接管检查点（2026-12-24 T41，离线 DEV 内部通过，待主审）
+## 最新接管检查点（2026-12-24 T41-FIX1，离线 DEV 内部通过，待主审）
+
+[主审 F01](../artifacts/v33/REVIEW-8892bd3/REVIEW.md) 已按受控输入清单和内容双重核验修复。原样复现 3 通过、1 失败。开发独立副本 13 个修改和 8 个删除均拒绝，恢复后通过。最终提交验收入口见[本轮交接](../artifacts/v33/AUTO-T41/T41-FIX1/BATCH.md)、[新收据](../artifacts/v33/T41/fix1-261224-0216/result.json)及[操作手册](AUTONOMOUS-RESEARCH-RUNBOOK.md)。须使用完整干净检出及配套本地证据。
+
+本轮实跑 81 项，复用 3,358 项，阶段合计 3,439 项。B12、历史失败和限额保留。F01 修正与开发会话已用尽，完整范围 PARTIAL。无外部访问及真实验收授权，等主审。
+
+## 历史接管检查点（2026-12-24 T41，离线 DEV 内部通过，待主审）
 
 基于 [T39-FIX1 主审结论](../artifacts/v33/REVIEW-848be4e/REVIEW.md) 完成 T41。按[操作手册](AUTONOMOUS-RESEARCH-RUNBOOK.md) 从同一交付版本重放。收据留在本地忽略目录，缺失或不一致时不可推断通过。核对[本次收据](../artifacts/v33/T41/dev-261224-0137/result.json)、[独审](../artifacts/v33/T41/dev-261224-0137/independent/REVIEW.md)和[提交版交接](../artifacts/v33/AUTO-T41/T41/BATCH.md)。验收脚本不修改任务状态。
 

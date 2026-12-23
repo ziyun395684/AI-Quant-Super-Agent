@@ -230,3 +230,103 @@ def test_v33_t41_reject_mismatched_engineering(tmp_path):
     (folder / "proof").write_bytes(b"changed")
     with pytest.raises(ValueError):
         reporting.checks(tmp_path, pin)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "infrastructure/app/requirements.txt",
+        "infrastructure/app/Dockerfile",
+        "infrastructure/blind-worker/Dockerfile",
+        "infrastructure/compose.app.yaml",
+        "infrastructure/compose.poc.yaml",
+        "infrastructure/release-candidates/redis-zlib/Dockerfile.base-packages",
+        "infrastructure/sandbox-probe/resources/.dockerignore",
+        "infrastructure/sandbox-probe/resources/run.ps1",
+        ".dockerignore",
+        ".github/workflows/dev-controller.yml",
+        ".github/workflows/ci.yml",
+        ".tools/openspec/package.json",
+        ".tools/openspec/package-lock.json",
+        "uv.lock",
+        ".python-version",
+        ".env.example",
+        "frontend/test/fixture-server.mjs",
+        "frontend/index.html",
+        "frontend/package-lock.json",
+        "frontend/src/MissionPanel.tsx",
+        "frontend/mission-e2e/mission.spec.ts",
+        "openspec/config.yaml",
+        "openspec/changes/phase2-autonomous-research/.openspec.yaml",
+        "docs/DATA-SOURCES.md",
+        "poc/model_gateway/candidate/litellm-requirements.in",
+        "poc/model_gateway/candidate/litellm-requirements.lock",
+        "tests/unit/test_app_container_packaging.py",
+        "scripts/validate_security_scan.py",
+    ],
+)
+def test_v33_t41_controlled_input_change_delete_restore(tmp_path, name):
+    assert (ROOT / name).is_file()
+    item = tmp_path / name
+    item.parent.mkdir(parents=True, exist_ok=True)
+    item.write_bytes(b"original\n")
+    before = acceptance.source_digest(tmp_path)
+    item.write_bytes(b"changed\n")
+    assert acceptance.source_digest(tmp_path) != before
+    item.unlink()
+    assert acceptance.source_digest(tmp_path) != before
+    item.write_bytes(b"original\r\n")
+    assert acceptance.source_digest(tmp_path) == before
+
+
+def test_v33_t41_inventory_mismatch_before_open(tmp_path, monkeypatch):
+    stage = tmp_path / "infrastructure"
+    stage.mkdir()
+    target = stage / "Dockerfile"
+    target.write_bytes(b"original")
+    names = acceptance.source_paths(tmp_path)
+    assert names == ["infrastructure/Dockerfile"]
+    pin = acceptance.digest(names)
+    before = acceptance.source_digest(tmp_path, inventory=pin)
+    extra = stage / "Dockerfile.extra"
+    extra.write_bytes(b"additional")
+    read = Path.read_bytes
+
+    def checked(path):
+        assert path != extra
+        return read(path)
+
+    monkeypatch.setattr(Path, "read_bytes", checked)
+    with pytest.raises(ValueError):
+        acceptance.source_digest(tmp_path, inventory=pin)
+    extra.unlink()
+    assert acceptance.source_digest(tmp_path, inventory=pin) == before
+    target.unlink()
+    with pytest.raises(ValueError):
+        acceptance.source_digest(tmp_path, inventory=pin)
+
+
+def test_v33_t41_excludes_caches_and_self_without_relaxing_references(tmp_path):
+    before = acceptance.source_digest(tmp_path)
+    for key in (
+        acceptance.INPUTS,
+        "frontend/node_modules/lib/index.js",
+        "frontend/dist/index.html",
+        "tests/__pycache__/test.pyc",
+        "artifacts/v33/output/report.json",
+    ):
+        path = tmp_path / key
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"generated")
+    assert before == acceptance.source_digest(tmp_path)
+    for name in (
+        ".env.example",
+        ".github/workflows/ci.yml",
+        ".gitignore",
+        ".git/config",
+        ".env",
+        ".aws/config",
+        "../input",
+    ):
+        with pytest.raises(ValueError):
+            acceptance.file(tmp_path, name)

@@ -3,6 +3,7 @@
 import hashlib
 import json
 import re
+import stat
 
 from tools.aqs_v33.check_plan import LEGACY, TASKS, parse
 from tools.aqs_v33.verification_replay import require
@@ -59,88 +60,140 @@ def file(base, relative):
             "invalid component",
         )
         path = path / part
-        info = path.lstat()
-        require(
-            not path.is_symlink() and not getattr(info, "st_file_attributes", 0) & 1024,
-            "redirected path",
-        )
+        _direct(path)
     require(path.is_file() and path.stat().st_nlink == 1, "missing or linked evidence")
     return path
 
 
-def source_digest(root):
-    # Count new/deleted inputs too. Ignore checkout line endings, caches and generated evidence.
-    paths = set()
-    for folder in (
-        "poc",
+# Freeze the names before opening any content. Source archives need no Git metadata.
+# Root-level status and handover documents change after acceptance. The plan and
+# the receipt index are checked separately; neither may hash its own result here.
+_TREES = frozenset(
+    [
+        ".agents",
+        ".github",
         "adapters",
-        "scripts",
-        "tools/aqs_v33",
-        "tests",
-        "fixtures",
         "config",
-        "frontend/src",
-        "frontend/mission-e2e",
-        "frontend/test",
-        "openspec/changes",
-        "openspec/specs",
-    ):
-        for path in (root / folder).rglob("*"):
-            if path.suffix.lower() in {
-                ".py",
-                ".ts",
-                ".tsx",
-                ".css",
-                ".js",
-                ".cjs",
-                ".html",
-                ".json",
-                ".yaml",
-                ".yml",
-                ".sql",
-                ".ini",
-                ".txt",
-                ".toml",
-                ".csv",
-                ".md",
-            }:
-                name = path.relative_to(root).as_posix()
-                if (
-                    name != INPUTS
-                    and not path.name.startswith(".")
-                    and "__pycache__" not in path.parts
-                ):
-                    paths.add(name)
-    paths.update(
-        path.relative_to(root).as_posix()
-        for path in (root / "frontend").glob("*")
-        if path.suffix in {".ts", ".html", ".json"}
-    )
-    for name in (
+        "docs",
+        "fixtures",
+        "frontend",
+        "infrastructure",
+        "openspec",
+        "openspec-bootstrap",
+        "poc",
+        "prototypes",
+        "scripts",
+        "tests",
+        "third_party",
+        "tools",
+    ]
+)
+_ROOT_FILES = frozenset(
+    [
+        ".dockerignore",
+        ".env.example",
+        ".gitignore",
+        ".python-version",
+        "ACCEPTANCE_CRITERIA.md",
+        "AGENTS.md",
+        "AQS_OSS_REUSE_V3_2.zip",
+        "BLOCKERS.md",
+        "MASTER_TODO_V3_2.md",
+        "OSS_INTEGRATION_PLAN_V1.md",
+        "OSS_SOURCE_RESEARCH_V1.md",
+        "README.md",
+        "TECHNICAL_DECISIONS.md",
         "pyproject.toml",
         "requirements-test.txt",
-        "AGENTS.md",
-        "ACCEPTANCE_CRITERIA.md",
-        "docs/PRD.md",
-        "docs/PRD-REQUIREMENT-EVIDENCE-AUDIT.md",
-        "docs/PRD-REQUIREMENT-TRACE-INDEX.md",
-        "docs/AUTONOMOUS-RESEARCH-RUNBOOK.md",
-        "BLOCKERS.md",
-    ):
-        if (root / name).is_file():
-            paths.add(name)
+        "uv.lock",
+        "pytest.ini",
+        "conftest.py",
+        "setup.cfg",
+        "tox.ini",
+        "ruff.toml",
+        ".ruff.toml",
+    ]
+)
+_GENERATED = frozenset(
+    {
+        "frontend/node_modules",
+        "frontend/dist",
+        "frontend/playwright-report",
+        "frontend/test-results",
+        "docs/DEVELOPER-HANDOFF.md",
+        INPUTS,
+    }
+)
+_TOOL_FILES = (".tools/openspec/package.json", ".tools/openspec/package-lock.json")
+
+
+def _direct(path):
+    info = path.lstat()
+    require(
+        not path.is_symlink() and not getattr(info, "st_file_attributes", 0) & 1024,
+        "redirected path",
+    )
+    return info
+
+
+def source_paths(root):
+    """List the controlled tree, including extensionless and hidden build inputs."""
+    names = []
+
+    def walk(directory):
+        for path in directory.iterdir():
+            if directory == root and path.name not in _TREES and path.name not in _ROOT_FILES:
+                continue
+            if path.name in {"__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache"}:
+                continue
+            name = path.relative_to(root).as_posix()
+            if name in _GENERATED:
+                continue
+            require(
+                path.name.casefold() not in {".git", ".secrets", ".ssh", ".aws"}, "private tree"
+            )
+            info = _direct(path)
+            if stat.S_ISDIR(info.st_mode):
+                walk(path)
+            else:
+                require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, "invalid input")
+                names.append(name)
+
+    walk(root)
+    # Never traverse installed packages, local tool caches or private settings.
+    for name in _TOOL_FILES:
+        path = root
+        for part in name.split("/"):
+            path = path / part
+            try:
+                info = _direct(path)
+            except FileNotFoundError:
+                break
+        else:
+            require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, "invalid tool input")
+            names.append(name)
+    return sorted(names)
+
+
+def source_digest(root, *, inventory=None):
+    names = source_paths(root)
+    if inventory is not None:
+        require(inventory == digest(names), "source inventory changed")
     manifest = {}
-    workflows = root / ".github"
-    if workflows.is_dir():
-        require(workflows.resolve() == workflows, "indirect workflow path")
-        paths.add(".github/workflows/ci.yml")
-    for name in sorted(paths):
-        path = (
-            file(workflows, "workflows/ci.yml")
-            if name == ".github/workflows/ci.yml"
-            else file(root, name)
-        )
-        body = path.read_bytes().replace(b"\r\n", b"\n")
+    for name in names:
+        path = root / name
+        # Only the repository's public template can be an environment file.
+        if name != ".env.example":
+            require(
+                not any(
+                    part.lower().startswith((".env", ".aws", ".secrets", ".ssh"))
+                    for part in path.relative_to(root).parts
+                ),
+                "private input",
+            )
+        body = path.read_bytes()
+        if b"\x00" not in body:
+            body = body.replace(b"\r\n", b"\n")
         manifest[name] = hashlib.sha256(body).hexdigest()
     return digest(manifest)
 

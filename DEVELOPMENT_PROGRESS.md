@@ -1,3 +1,9 @@
+## 2026-12-24 · T41-FIX1 · 工程输入变化后拒绝旧凭据 · 离线 DEV 内部通过，待主审
+
+按 [8892bd3 主审](artifacts/v33/REVIEW-8892bd3/REVIEW.md) 复现 F01，原 4 项中 1 失败。审核版本逐件核实 891 份受控输入。文件集合有缺失或新增时先拒绝，内容变化时旧工程证据失效。保留路径约束、任务表实时检查和自收据隔离。新增 30 项边界测试，累计定向 54 项通过，实跑回归 27 项，核证复用 3,358 项，阶段去重 3,439 项。独审另证 9 项拒绝及恢复。
+
+[新收据](artifacts/v33/T41/fix1-261224-0216/result.json) · [独立复核](artifacts/v33/T41/fix1-261224-0216/independent/REVIEW.md) · [交接](artifacts/v33/AUTO-T41/T41-FIX1/BATCH.md)。完整范围 PARTIAL，B12 保持。F01 差异修正和会话均已达 2/2，停止待主审。
+
 ## 2026-12-24 · T41 · 双市场离线验收工具 · DEV 内部通过，待主审
 
 [操作手册](docs/AUTONOMOUS-RESEARCH-RUNBOOK.md) · [收据](artifacts/v33/T41/dev-261224-0137/result.json) · [交接](artifacts/v33/AUTO-T41/T41/BATCH.md)。[T39-FIX1 主审](artifacts/v33/REVIEW-848be4e/REVIEW.md) 已通过。

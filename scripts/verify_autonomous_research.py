@@ -59,7 +59,8 @@ def collect(root, store, out, markets, strict, *, mission=None):
     try:
         pins = audit.load(audit.file(root, audit.INPUTS))
         table, _, _ = parse(audit.file(root, "MASTER_TODO_V3_3.md").read_text(encoding="utf8"))
-        source = audit.source_digest(root)
+        lab.require(isinstance(pins["inventory"], str), "missing input inventory")
+        source = audit.source_digest(root, inventory=pins["inventory"])
         report["source"] = source
         lab.require(
             pins["schema"] == "AQS.T41.Baseline.1" and pins["source"] == source,
