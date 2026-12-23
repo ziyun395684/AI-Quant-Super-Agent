@@ -3,6 +3,7 @@
 import json
 import os
 import stat
+from dataclasses import replace
 from pathlib import Path
 
 from sqlalchemy import URL, create_engine, inspect
@@ -82,7 +83,7 @@ def stop_workspace(root: Path) -> str:
         engine.dispose()
 
 
-def _project(root, index, journal, control, limits, initialize):
+def _project(root, index, journal, control, limits, initialize, console_mode):
     mid = _PROJECTS[index]
     symbol = _V2_SYMBOLS[index]
     base = root / mid
@@ -97,7 +98,7 @@ def _project(root, index, journal, control, limits, initialize):
             for i, day in enumerate(_V2_CALENDAR):
                 p = 10 + i + index
                 stream.write(f"{day.date()},{symbol},{p},{p},{p},{p},100\n")
-    elif not csv.is_file():
+    elif not csv.is_file() and not console_mode:
         raise ValueError("MISSING_SYNTHETIC_INPUT")
     refs = {**_V2_REFS, "pool_ref": f"fixture-stock-t31-{mid}"}
     spec = MissionSpec(
@@ -126,11 +127,11 @@ def _project(root, index, journal, control, limits, initialize):
         memory_database=_database(base / "memory.db"),
         v2_mock=_v2_mock,
     )
-    return spec, scope
+    return replace(spec, mode=console_mode) if console_mode else spec, scope
 
 
 def prepare(
-    root: Path, *, initialize=False, projects=1, rounds=4, wall_seconds=864000
+    root: Path, *, initialize=False, projects=1, rounds=4, wall_seconds=864000, console_mode=None
 ) -> tuple[MissionService, tuple[tuple[MissionSpec, LabHostScope], ...]]:
     """Create only in a fresh workspace. Reopening cannot grant or renew permission."""
     root = _workspace(root)
@@ -140,7 +141,10 @@ def prepare(
         if initialize is not False or not manifest.is_file() or manifest.stat().st_size > 256:
             raise ValueError("T31_WORKSPACE_REQUIRED")
         config = json.loads(manifest.read_bytes())
-        if type(config) is not dict or set(config) != {"projects", "rounds", "wall_seconds"}:
+        if type(config) is not dict:
+            raise ValueError("INVALID_FIXTURE_CONFIG")
+        console_mode = config.pop("console_mode", None)
+        if set(config) != {"projects", "rounds", "wall_seconds"}:
             raise ValueError("INVALID_FIXTURE_CONFIG")
         projects, rounds, wall_seconds = (
             config["projects"],
@@ -148,7 +152,8 @@ def prepare(
             config["wall_seconds"],
         )
     if (
-        type(projects) is not int
+        console_mode not in (None, "AUTONOMOUS", "GUIDED", "APPROVAL")
+        or type(projects) is not int
         or not 1 <= projects <= len(_PROJECTS)
         or type(rounds) is not int
         or not 1 <= rounds <= len(_V2_CALENDAR) // 8
@@ -184,13 +189,14 @@ def prepare(
             )
             reason = "private offline synthetic stock worker"
             control.recover(actor=_ACTOR, reason=reason, human_confirmed=True)
-            control.set_operation_mode(
-                "AUTONOMOUS", actor=_ACTOR, reason=reason, human_confirmed=True
+            SafetyControlApplication(control, _authorizer()).switch_global_mode(
+                _ACTOR, mode=console_mode or "AUTONOMOUS", reason=reason, confirmed=True
             )
         else:
             control.snapshot()
         entries = tuple(
-            _project(root, i, journal, control, limits, initialize) for i in range(projects)
+            _project(root, i, journal, control, limits, initialize, console_mode)
+            for i in range(projects)
         )
         service = MissionService(
             tuple(scope for _, scope in entries),
@@ -201,7 +207,9 @@ def prepare(
         if initialize:
             with manifest.open("x", encoding="utf-8") as stream:
                 json.dump(
-                    {"projects": projects, "rounds": rounds, "wall_seconds": wall_seconds}, stream
+                    {"projects": projects, "rounds": rounds, "wall_seconds": wall_seconds}
+                    | ({"console_mode": console_mode} if console_mode else {}),
+                    stream,
                 )
         return service, entries
     except Exception:

@@ -13,10 +13,11 @@ import { useReplay } from './useReplay';
 import { useResources } from './useResources';
 import { useSafety } from './useSafety';
 import { useEvaluation } from './useEvaluation';
+import { MissionPanel } from './MissionPanel';
 import './style.css';
 
 const pages = [
-  ['overview', '研发总览'], ['research', '研究工作台'], ['evaluation', '回测评价'],
+  ['overview', '研发总览'], ['missions', '研究任务'], ['research', '研究工作台'], ['evaluation', '回测评价'],
   ['audit', '独立审计'], ['replay', '历史回放'], ['assets', '研究资产'],
   ['memory', '记忆与进化'], ['data', '数据中心'], ['resources', '资源与预算'], ['safety', '独立安全'],
   ['models', '模型配置'], ['model-audits', '调用记录'],
@@ -313,7 +314,7 @@ function App() {
     <div className="layout">
       <nav aria-label="研究中心">{pages.map(([id, title]) =>
         <a key={id} href={`#${id}`} aria-current={route === id ? 'page' : undefined}>{title}</a>)}</nav>
-      <main>{route === 'overview' ? <Overview /> : route === 'research' ? <Research /> : route === 'memory' ? <Memory /> : route === 'data' ? <Data /> : route === 'assets' ? <Assets /> : route === 'audit' ? <Audit /> : route === 'replay' ? <Replay /> : route === 'resources' ? <Resources /> : route === 'safety' ? <Safety /> : route === 'evaluation' ? <Evaluation /> : route === 'models' ? <ModelConfig /> : route === 'model-audits' ? <ModelAudits /> : <section>
+      <main>{route === 'overview' ? <Overview /> : route === 'missions' ? <MissionPanel /> : route === 'research' ? <Research /> : route === 'memory' ? <Memory /> : route === 'data' ? <Data /> : route === 'assets' ? <Assets /> : route === 'audit' ? <Audit /> : route === 'replay' ? <Replay /> : route === 'resources' ? <Resources /> : route === 'safety' ? <Safety /> : route === 'evaluation' ? <Evaluation /> : route === 'models' ? <ModelConfig /> : route === 'model-audits' ? <ModelAudits /> : <section>
         <h1>{page?.[1] ?? '页面未找到'}</h1>
         <p>{page ? '该中心尚未接入业务服务。' : '请从导航选择研究中心。'}</p>
         <a href="#overview">返回研发总览</a>

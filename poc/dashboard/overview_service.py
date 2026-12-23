@@ -626,6 +626,7 @@ def create_app(
     tdx_futures_dir: Path | str | None = None,
     stock_csv_dir: Path | str | None = None,
     research_out_dir: Path | str | None = None,
+    missions=None,
 ) -> FastAPI:
     if poll_seconds <= 0:
         raise ValueError("poll_seconds must be positive")
@@ -698,9 +699,13 @@ def create_app(
         if model_config_database is not None
         else source.parent / "model-config.sqlite3"
     )
-    config_service = build_model_config_service(config_source, secrets_dir=model_secrets_dir)
-    app.state.model_config = config_service
-    register_model_config_routes(app, config_service)
+    config_service = None
+    if missions is None:
+        config_service = build_model_config_service(config_source, secrets_dir=model_secrets_dir)
+        app.state.model_config = config_service
+        register_model_config_routes(app, config_service)
+    elif tasks_database is not None:
+        raise ValueError("offline chat cannot dispatch tasks")
 
     if chat_database is not None:
         chat_router = RoleModelRouter(config_service) if tasks_database is not None else None
@@ -764,6 +769,11 @@ def create_app(
         finally:
             pusher.cancel()
             await asyncio.gather(pusher, return_exceptions=True)
+
+    if missions is not None:
+        from poc.dashboard.missions import mount_missions
+
+        mount_missions(app, missions)
 
     if dist is not None:
         dist_path = Path(dist)

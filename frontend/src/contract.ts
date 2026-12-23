@@ -445,3 +445,64 @@ export function parseModelAuditPage(value: unknown): ModelCallAuditPage {
   });
   return { items, total, limit, offset };
 }
+
+export const missionsPath = '/api/v1/research/missions';
+export const stockReferencePath = '/api/v1/research/stock-reference';
+export const missionActions = ['START','PAUSE','RESUME','STOP','APPROVE','REJECT'] as const;
+export type MissionAction = typeof missionActions[number];
+export type Mission = {
+  id: string; version: string; revision: number; mode: 'GUIDED'|'AUTONOMOUS'|'APPROVAL';
+  operator: boolean; actions: MissionAction[]; queued: boolean; pausing: boolean;
+  state: string; reason: string; data: string; rounds: number; direction: string;
+  mechanism: 'ARCHIVED'|'NOT_ARCHIVED'; run: 'MOCK'; market: 'SYNTHETIC';
+  value: 'UNPROVEN'; qualification: 'INELIGIBLE'; decision: string|null;
+  proposal: null|{ id: string; window: string; round: number; until: number };
+  control: {status: string; fence: number; pending: string[]; mode: string; modeRevision: number};
+  budget: {requests: number; requestLimit: number; compute: number; computeLimit: number;
+    cost: number; deadline: number; roundLimit: number};
+  events: {id: string; state: string; revision: number; reason: string; rounds: number}[];
+  evidence: {round: number; digest: string; previous: string|null; source: string; cutoff: string;
+    hypothesis: string|null; prediction: string|null; falsifier: string|null; key: string|null;
+    decision: string|null; reason: string|null; result: string; attempt: string|null;
+    protocol: string|null; ledger: string|null; benchmark: string}[];
+};
+
+export function missionIds(value: unknown): string[] {
+  if (record(value) && Array.isArray(value.missions) &&
+      value.missions.every(m => record(m) && text(m.id) && /^[a-zA-Z0-9_-]+$/.test(m.id))) {
+    const ids = value.missions.map(m => m.id as string);
+    if (new Set(ids).size === ids.length) return ids;
+  }
+  throw new Error('Invalid registry');
+}
+
+export function parseMission(v: unknown, id: string): Mission {
+  const hash = (field: unknown) => text(field) && /^[a-f0-9]{64}$/.test(field);
+  const strings = (...fields: unknown[]) => fields.every(f => typeof f === 'string' || f === null);
+  if (record(v) && v.id === id && hash(v.version) && counter(v.revision) &&
+      ['AUTONOMOUS','GUIDED','APPROVAL'].includes(String(v.mode)) && text(v.direction) &&
+      [v.queued,v.pausing,v.operator].every(flag => typeof flag === 'boolean') &&
+      text(v.state) && text(v.data) && typeof v.reason === 'string' && counter(v.rounds) &&
+      v.mechanism === (v.rounds ? 'ARCHIVED' : 'NOT_ARCHIVED') && v.run === 'MOCK' &&
+      v.market === 'SYNTHETIC' && v.value === 'UNPROVEN' && v.qualification === 'INELIGIBLE' &&
+      strings(v.decision) && Array.isArray(v.actions) && v.actions.every(a => missionActions.includes(a)) &&
+      (v.operator || !v.actions.length) && record(v.budget) && record(v.control) &&
+      [v.budget.requests,v.budget.requestLimit,v.budget.compute,v.budget.computeLimit,v.budget.roundLimit,
+       v.budget.deadline,v.control.fence,v.control.modeRevision].every(counter) && v.budget.cost === 0 &&
+      text(v.control.mode) && text(v.control.status) && Array.isArray(v.control.pending) &&
+      v.control.pending.every(text) && (v.control.status === 'RUNNING' || !v.actions.length) &&
+      (v.proposal === null || (record(v.proposal) && hash(v.proposal.id) && hash(v.proposal.window) &&
+        v.proposal.round === v.rounds + 1 && counter(v.proposal.until))) &&
+      Array.isArray(v.events) && v.events.length === v.revision &&
+      new Set(v.events.map(e => e?.id)).size === v.revision &&
+      v.events.every((e,i) => record(e) && text(e.id) && e.revision === i+1 && text(e.state) &&
+        counter(e.rounds) && typeof e.reason === 'string') &&
+      Array.isArray(v.evidence) && v.evidence.length === v.rounds &&
+      v.evidence.every((a,i,entries) => record(a) && a.round === i+1 && hash(a.digest) &&
+        a.source === v.direction && text(a.cutoff) && text(a.result) && text(a.benchmark) &&
+        a.previous === (i ? entries[i-1].digest : null) && strings(a.hypothesis,a.prediction,
+          a.falsifier,a.key,a.attempt,a.decision,a.reason,a.protocol,a.ledger))) {
+    return v as Mission;
+  }
+  throw new Error('Invalid Mission snapshot');
+}

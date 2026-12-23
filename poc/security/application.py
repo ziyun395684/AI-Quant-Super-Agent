@@ -33,11 +33,16 @@ class SafetyControlApplication:
         self._authorizer = authorizer
         self._recovery_evidence = recovery_evidence
 
-    def request_emergency_stop(self, credential: str | None, *, reason: str) -> ControlSnapshot:
+    def request_emergency_stop(
+        self, credential: str | None, *, reason: str, precondition=None
+    ) -> ControlSnapshot:
         """Return STOPPING on acceptance, not proof all services have stopped."""
         principal = self._authorizer.require(credential, Action.EMERGENCY_STOP)
         return self._control.stop(
-            actor=principal.subject_id, reason=reason, _authority=_APPLICATION_AUTHORITY
+            actor=principal.subject_id,
+            reason=reason,
+            _authority=_APPLICATION_AUTHORITY,
+            precondition=precondition,
         )
 
     def recover_global_run(

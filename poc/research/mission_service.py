@@ -174,7 +174,9 @@ class _ModeBoundControl(SafetyControl):
         wall_seconds: int = 0,
         worker_guard: WorkerGuard | None = None,
         mission_id: str = "",
+        expected_mode: str = "AUTONOMOUS",
     ):
+        self._expected_mode = expected_mode
         self.engine = control.engine
         self._delegate = control
         self._revision = revision
@@ -192,7 +194,11 @@ class _ModeBoundControl(SafetyControl):
         row = conn.execute(
             select(operation_mode).where(operation_mode.c.singleton_id == "global")
         ).one()
-        if row.mode != "AUTONOMOUS" or row.revision != self._revision or row.scope != "global":
+        if (
+            row.mode != self._expected_mode
+            or row.revision != self._revision
+            or row.scope != "global"
+        ):
             raise OperationBlocked("mission operation mode changed")
         if self._worker_guard is not None:
             self._worker_guard(conn, self._mission_id)
@@ -285,7 +291,7 @@ class MissionService:
             offset += train + oos + 2
         return result
 
-    def _plan(self, spec, scope, offset=0):
+    def _plan(self, spec, scope, offset=0, *, reservation=False):
         limits = spec.limits
         windows = self._windows(spec, scope, offset)
         if self._worker_guard is None:
@@ -305,7 +311,9 @@ class MissionService:
         reason = ""
         if not re.fullmatch(r"[a-zA-Z0-9_-]{1,48}", spec.mission_id):
             reason = "UNSUPPORTED_LAB_IDENTIFIER"
-        elif spec.mode != "AUTONOMOUS":
+        elif spec.mode != "AUTONOMOUS" and not (
+            reservation and autonomous and self._worker_guard is not None
+        ):
             reason = "MODE_NOT_IMPLEMENTED"
         elif (
             spec.model_source not in allowed_sources
@@ -529,6 +537,7 @@ class MissionService:
             wall_seconds=spec.limits.wall_seconds,
             worker_guard=self._worker_guard,
             mission_id=spec.mission_id,
+            expected_mode=spec.mode,
         )
         if spec.model_source == "MOCK":
             roles = MockResearchRolesV2(
@@ -584,12 +593,24 @@ class MissionService:
         self._provision(scope, spec)
         control = scope.control
         snapshot, mode = control.snapshot(), control.operation_mode()
-        if mode.mode != "AUTONOMOUS" or mode.scope != "global":
+        if (
+            mode.mode != spec.mode
+            or mode.scope != "global"
+            or (
+                spec.mode != "AUTONOMOUS"
+                and reserve is None
+                and not isinstance(self._worker_guard, DispatchLease)
+            )
+        ):
             raise MissionServiceError("global autonomous mode is not authorized")
         with scope.journal.engine.begin() as conn:
             conn.exec_driver_sql("BEGIN IMMEDIATE")
             _ModeBoundControl(
-                control, mode.revision, worker_guard=self._worker_guard, mission_id=spec.mission_id
+                control,
+                mode.revision,
+                worker_guard=self._worker_guard,
+                mission_id=spec.mission_id,
+                expected_mode=spec.mode,
             ).assert_allowed(conn, snapshot.fencing_token)
             conn.exec_driver_sql(_DDL)
             self._ensure_pipeline_column(conn)
@@ -610,7 +631,7 @@ class MissionService:
                 ):
                     raise MissionServiceError("legacy mission ID already exists")
                 offset = self._offset(conn, scope)
-                plan = self._plan(spec, scope, offset)
+                plan = self._plan(spec, scope, offset, reservation=reserve is not None)
                 if plan["state"] == "BLOCKED":
                     raise MissionServiceError(plan["reason"])
                 end = self._windows(spec, scope, offset)[-1][1][-1].astimezone(UTC).isoformat()
@@ -853,8 +874,11 @@ class MissionService:
             if row.paused or row.busy or row.reason:
                 raise MissionServiceError("mission paused or interrupted")
             _ModeBoundControl(
-                scope.control, row.mode_revision, worker_guard=self._worker_guard,
+                scope.control,
+                row.mode_revision,
+                worker_guard=self._worker_guard,
                 mission_id=mission_id,
+                expected_mode=spec.mode,
             ).assert_allowed(conn, row.fence)
             if (
                 time() >= row.started + spec.limits.wall_seconds
@@ -872,8 +896,12 @@ class MissionService:
                 if self._worker_guard is not None:
                     conn.exec_driver_sql("BEGIN IMMEDIATE")
                     _ModeBoundControl(
-                        scope.control, row.mode_revision, worker_guard=self._worker_guard,
-                        mission_id=mission_id, started=row.started,
+                        scope.control,
+                        row.mode_revision,
+                        worker_guard=self._worker_guard,
+                        mission_id=mission_id,
+                        started=row.started,
+                        expected_mode=spec.mode,
                         wall_seconds=spec.limits.wall_seconds,
                     ).assert_allowed(conn, row.fence)
                 conn.execute(

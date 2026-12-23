@@ -215,7 +215,7 @@ class MissionWorker:
         if self._load(conn, mid) != doc:
             raise WorkerRejected("mission transition missing")
 
-    def register(self, mid, policy):
+    def register(self, mid, policy, *, controlled=False):
         self.service._require(Permission.APPROVE_AUTHORIZATION)
         now = self._now()
         if (
@@ -225,6 +225,8 @@ class MissionWorker:
         ):
             raise WorkerRejected("current project approval required")
         spec, scope = self.projects[mid]
+        if spec.mode != "AUTONOMOUS" and controlled is not True:
+            raise WorkerRejected("interactive mode requires bound worker commands")
         binding = _binding(spec, scope)
 
         def authorize(conn, identity):
@@ -267,6 +269,14 @@ class MissionWorker:
                 "material": None,
                 "successful": 0,
             }
+            if controlled:
+                doc["console"] = {
+                    "instance": uuid4().hex,
+                    "mode": spec.mode,
+                    "grants": {},
+                    "proposal": None,
+                    "pausing": False,
+                }
             self._save(conn, doc, now)
 
         self.service.for_worker(authorize).reserve_worker(spec, register)
@@ -293,7 +303,13 @@ class MissionWorker:
         mode = conn.execute(
             select(operation_mode).where(operation_mode.c.singleton_id == "global")
         ).one()
-        if mode.revision != d["mode"] or mode.mode != "AUTONOMOUS":
+        interactive = d.get("console")
+        if (
+            mode.revision != d["mode"]
+            or mode.scope != "global"
+            or mode.mode != self.projects[d["mission"]][0].mode
+            or mode.mode != (interactive["mode"] if interactive else "AUTONOMOUS")
+        ):
             return "STOPPED", "MODE_CHANGED"
         if now < d["started"]:
             return "PAUSED", "CLOCK_REGRESSED"
@@ -302,6 +318,12 @@ class MissionWorker:
         policy = d["policy"]
         if now >= policy["approved_until"]:
             return "PAUSED", "APPROVAL_EXPIRED"
+        if interactive:
+            grant = interactive["grants"].get(str(d["rounds"] + 1))
+            if grant and now >= grant["until"]:
+                return "PAUSED", "APPROVAL_EXPIRED"
+            if interactive["proposal"] and now >= interactive["proposal"]["until"]:
+                return "STOPPED", "PROPOSAL_EXPIRED"
         spec, scope = self.projects[d["mission"]]
         if d["rounds"] >= spec.limits.rounds:
             return "COMPLETED", "ROUND_LIMIT"
@@ -325,6 +347,8 @@ class MissionWorker:
             d = self._load(conn, mid)
             if self.epoch is not None:
                 self._owned(conn, now)
+            if "console" in d:
+                raise WorkerRejected("explicit bound console command required")
             if _number(version, 1) > len(d["windows"]):
                 raise WorkerRejected("unauthorized version")
             window = d["windows"][version - 1]
@@ -418,6 +442,10 @@ class MissionWorker:
     def _event(self, conn, d):
         event = MissionWakeups.read(conn, d["mission"], d["rounds"] + 1, d["windows"][d["rounds"]])
         if event:
+            if "console" in d:
+                grant = d["console"]["grants"].get(str(d["rounds"] + 1))
+                if not grant or grant["event"] != event.event_id:
+                    raise WorkerRejected("unapproved console window")
             MissionWakeups.check_delivery(conn, event, confirmed=False)
         return event
 
@@ -715,6 +743,9 @@ class MissionWorker:
             terminal = ("PAUSED", "REPEAT_LIMIT")
         elif report["state"] == "COMPLETED" and not terminal:
             terminal = ("COMPLETED", "RESEARCH_COMPLETED")
+        if d.get("console", {}).get("pausing"):
+            d["console"]["pausing"] = False
+            terminal = terminal or ("PAUSED", "OPERATOR_PAUSE")
         d["state"], d["reason"] = terminal or ("WAITING", "WAIT_NEW_DATA")
         d.update(phase=None, pending=None)
 

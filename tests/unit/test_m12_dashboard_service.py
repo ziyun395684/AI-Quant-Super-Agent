@@ -568,3 +568,226 @@ def test_center_invalidation_pushes_memory_digest_after_verify(tmp_path):
     assert changed["type"] == "center.invalidated"
     assert changed["center"] == "memory"
     assert len(changed["digest"]) == 64
+
+
+_MISSIONS = "/api/v1/research/missions"
+_ORIGIN = "http://127.0.0.1:8766"
+
+
+def _client(root, *, access="operator", initialize=False, mode="AUTONOMOUS"):
+    from scripts.run_mission_console import application
+
+    return TestClient(
+        application(root, access=access, initialize=initialize, mode=mode),
+        base_url=_ORIGIN,
+        client=("127.0.0.1", 51000),
+    )
+
+
+def _click(client, detail, action, **updates):
+    return client.post(
+        f"{_MISSIONS}/{detail['id']}/actions",
+        headers={"Origin": _ORIGIN},
+        json={"action": action, "version": detail["version"], "mode": detail["mode"]} | updates,
+    )
+
+
+def test_v33_t34_same_mission_and_background(tmp_path):
+    import json
+    import subprocess
+    import sys
+
+    root = tmp_path / "alone"
+    args = [sys.executable, "-B", "-m", "scripts.run_mission_console", "--workspace", str(root)]
+    with _client(root, initialize=True) as ui:
+        assert ui.get(_MISSIONS).json()["missions"][0]["id"] == "alpha"
+        first = ui.get(_MISSIONS + "/alpha").json()
+        assert first["state"] == "WAITING" and not first["evidence"]
+        assert first["run"] == "MOCK" and first["market"] == "SYNTHETIC"
+        assert _click(ui, first, "START").status_code == 200
+        assert _click(ui, first, "START").status_code == 409
+    subprocess.run(args + ["worker", "--ticks", "2"], check=True, timeout=90)
+    report = json.loads(
+        subprocess.check_output(args + ["status", "--mission", "alpha"], timeout=30)
+    )
+    with _client(root) as reopened:
+        current = reopened.get(_MISSIONS + "/alpha").json()
+        for field in ("version", "state", "rounds", "budget", "evidence", "events", "decision"):
+            assert report[field] == current[field]
+        one, two = current["evidence"]
+        assert one["digest"] == two["previous"] and one["digest"] != two["digest"]
+        assert one["attempt"] and one["hypothesis"] and one["source"]
+        assert current["rounds"] == 2 and current["budget"]["requests"] > 0
+        assert current["budget"]["cost"] == 0
+        assert current["qualification"] == "INELIGIBLE" and current["value"] == "UNPROVEN"
+        assert current["mechanism"] == "ARCHIVED" and current["run"] == "MOCK"
+        assert len(current["events"]) == len({e["id"] for e in current["events"]})
+        assert _click(reopened, first, "STOP").status_code == 409
+        assert reopened.get(_MISSIONS + "/alpha").json()["control"]["status"] == "RUNNING"
+
+
+def test_v33_t34_permissions_missing_feed_and_stop(tmp_path):
+    import subprocess
+    import sys
+
+    root = tmp_path / "private"
+    with _client(root, initialize=True) as admin, _client(root, access="viewer") as viewer:
+        info = viewer.get(_MISSIONS + "/alpha").json()
+        assert not info["actions"]
+        assert _click(viewer, info, "START").status_code == 403
+        assert _click(viewer, info, "STOP").status_code == 403
+        assert _click(admin, info, "START", role="human_admin").status_code == 422
+        assert admin.post(_MISSIONS + "/alpha/actions", json={}).status_code == 403
+        assert admin.get(_MISSIONS + "/missing").status_code == 404
+        assert admin.get(_MISSIONS + "/alpha", headers={"Host": "other.test"}).status_code == 403
+        with _client(root, access="denied") as denied:
+            assert denied.get(_MISSIONS).status_code == 403
+        assert _click(admin, info, "PAUSE").status_code == 200
+        paused = admin.get(_MISSIONS + "/alpha").json()
+        assert paused["state"] == "PAUSED"
+        assert _click(admin, paused, "START").status_code == 409
+        assert _click(admin, paused, "RESUME").status_code == 200
+        path = next((root / "alpha/data").glob("*.csv"))
+        path.rename(path.with_suffix(".absent"))
+        broken = admin.get(_MISSIONS + "/alpha").json()
+        assert broken["data"] == "SOURCE_UNAVAILABLE" and "START" not in broken["actions"]
+        assert _click(admin, broken, "START").status_code == 409
+        accepted = _click(admin, broken, "STOP").json()
+        assert accepted["control"]["status"] == "STOPPING"
+        assert accepted["control"]["pending"] == ["scheduler"]
+        assert _click(admin, broken, "STOP").status_code == 409
+        subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                "-m",
+                "scripts.run_mission_console",
+                "--workspace",
+                str(root),
+                "worker",
+                "--ticks",
+                "1",
+            ],
+            check=True,
+            timeout=35,
+        )
+        stopped = admin.get(_MISSIONS + "/alpha").json()
+        assert stopped["state"] == "STOPPED" and not stopped["actions"]
+        assert stopped["control"]["status"] == "STOPPED" and not stopped["control"]["pending"]
+        assert accepted["control"]["fence"] == stopped["control"]["fence"]
+        assert not stopped["evidence"]
+
+
+def test_v33_t34_guidance_bound_to_registered_scope(tmp_path):
+    with _client(tmp_path / "guided", initialize=True, mode="GUIDED") as ui:
+        info = ui.get(_MISSIONS + "/alpha").json()
+        assert info["mode"] == "GUIDED" and info["direction"]
+        assert _click(ui, info, "START").status_code == 409
+        assert _click(ui, info, "START", direction="foreign").status_code == 409
+        assert _click(ui, info, "START", mode="AUTONOMOUS").status_code == 409
+        assert _click(ui, info, "START", direction=info["direction"]).status_code == 200
+        worker = ui.app.state.missions.worker
+        assert worker.tick()["executed"]
+        worker.release()
+        assert ui.get(_MISSIONS + "/alpha").json()["evidence"][0]["source"] == info["direction"]
+
+
+def test_v33_t34_limited_approval(tmp_path):
+    import pytest
+
+    root = tmp_path / "approval"
+    with _client(root, initialize=True, mode="APPROVAL") as ui:
+        worker = ui.app.state.missions.worker
+        info = ui.get(_MISSIONS + "/alpha").json()
+        assert _click(ui, info, "APPROVE").status_code == 409
+        proposal = _click(ui, info, "START").json()
+        assert proposal["proposal"]["round"] == 1
+        with pytest.raises(ValueError):
+            worker.signal("alpha", 1)
+        assert not worker.tick()["executed"]
+        with _client(root, access="viewer") as viewer:
+            assert (
+                _click(viewer, proposal, "APPROVE", proposal=proposal["proposal"]["id"]).status_code
+                == 403
+            )
+        assert _click(ui, proposal, "APPROVE", proposal="wrong").status_code == 409
+        token = proposal["proposal"]["id"]
+        assert _click(ui, proposal, "APPROVE", proposal=token).status_code == 200
+        assert _click(ui, proposal, "APPROVE", proposal=token).status_code == 409
+        assert worker.tick()["executed"] and not worker.tick()["executed"]
+        current = ui.get(_MISSIONS + "/alpha").json()
+        assert current["rounds"] == 1
+        next_round = _click(ui, current, "START").json()
+        assert _click(ui, next_round, "APPROVE", proposal=token).status_code == 409
+        rejected = _click(ui, next_round, "REJECT", proposal=next_round["proposal"]["id"]).json()
+        assert rejected["reason"] == "OPERATOR_REJECTED" and not worker.tick()["executed"]
+        expired = _click(ui, rejected, "START").json()
+        worker.clock = lambda: expired["proposal"]["until"]
+        assert _click(ui, expired, "APPROVE", proposal=expired["proposal"]["id"]).status_code == 409
+        assert not worker.tick()["executed"]
+        worker.release()
+
+
+def test_v33_t34_default_gateway_remains_unmounted(tmp_path):
+    with TestClient(create_app(tmp_path / "empty.db")) as gateway:
+        assert gateway.get(_MISSIONS).status_code == 404
+        assert gateway.post(_MISSIONS + "/alpha/actions", json={}).status_code == 404
+
+
+def test_v33_t34_stock_reference_is_separate_and_verified(tmp_path):
+    from scripts.stock_e2e_fixture import prepare_stock_case
+
+    root = tmp_path / "stock"
+    with _client(root, initialize=True) as client:
+        assert client.get("/api/v1/research/stock-reference").status_code == 404
+    service, spec, scope = prepare_stock_case(root / "reference", "fees")
+    try:
+        projection = service.run_stock(spec)
+    finally:
+        scope.journal.engine.dispose()
+    with _client(root, access="viewer") as client:
+        ref = client.get("/api/v1/research/stock-reference").json()
+        assert ref["id"] == spec.mission_id
+        assert len(ref["rounds"]) == 2
+        assert ref["rounds"][0]["graph"] == projection["rounds"][0]["graph_digest"]
+        assert ref["rounds"][0]["decision"] == "CHANGE_METHOD"
+        assert client.get(_MISSIONS + "/alpha").json()["evidence"] == []
+        (root / "reference" / "evaluation.json").rename(root / "reference" / "absent")
+        assert client.get("/api/v1/research/stock-reference").status_code == 503
+
+
+def test_v33_t34_concurrency_rollback_and_mode_switch(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    import pytest
+
+    from poc.scheduler.task_wakeup import MissionWakeups
+
+    with _client(tmp_path / "race", initialize=True) as ui:
+        worker = ui.app.state.missions.worker
+        initial = ui.get(_MISSIONS + "/alpha").json()
+
+        def broken(*args):
+            raise RuntimeError("journal unavailable")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(worker, "_save", broken)
+            with pytest.raises(RuntimeError, match="journal unavailable"):
+                _click(ui, initial, "START")
+        assert ui.get(_MISSIONS + "/alpha").json() == initial
+        with worker.engine.connect() as conn:
+            assert (
+                MissionWakeups.read(conn, "alpha", 1, worker.status("alpha")["windows"][0]) is None
+            )
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            codes = list(pool.map(lambda _: _click(ui, initial, "START").status_code, range(2)))
+        assert sorted(codes) == [200, 409]
+        queued = ui.get(_MISSIONS + "/alpha").json()
+        worker.control.set_operation_mode(
+            "GUIDED", actor="local", reason="new mandate", human_confirmed=True
+        )
+        assert _click(ui, queued, "PAUSE").status_code == 409
+        assert not worker.tick()["executed"]
+        assert worker.status("alpha")["reason"] == "MODE_CHANGED"
+        assert not ui.get(_MISSIONS + "/alpha").json()["evidence"]
+        worker.release()

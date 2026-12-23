@@ -108,19 +108,45 @@ def prepare_stock_case(root: Path, case: str) -> tuple[MissionService, MissionSp
         ),
         **_REFS,
     )
+    service, scope = _fixture_host(root, symbols, evaluation, initialize=True)
+    return service, spec, scope
+
+
+def read_stock_reference(root: Path):
+    """Recheck the optional synthetic fees case. Do not initialize or recover it."""
+    from scripts.mission_worker_host import _database, _private, _workspace
+
+    root = _workspace(root)
+    for path in root.rglob("*"):
+        _private(path)
+    for name in ("tasks.db", "bars.db", "memory.db", "evaluation.json"):
+        _database(root / name, required=True)
+    service, scope = _fixture_host(
+        root, ("000001", "000002"), root / "evaluation.json", initialize=False
+    )
+    try:
+        return service.stock_report("v33-stock-fees")
+    finally:
+        scope.journal.engine.dispose()
+
+
+def _fixture_host(root, symbols, evaluation, *, initialize):
     engine = create_engine(URL.create("sqlite", database=str(root / "tasks.db")))
     try:
         journal = SyntheticTaskJournal(engine)
-        journal.initialize()
         control = SafetyControl(engine, services=("scheduler",), local_fixture=True)
-        control.initialize()
-        control.acknowledge_stopped(
-            service_id="scheduler", fencing_token=control.snapshot().fencing_token
-        )
         actor = "T26_LOCAL_FIXTURE"
-        reason = "isolated synthetic stock fixture"
-        control.recover(actor=actor, reason=reason, human_confirmed=True)
-        control.set_operation_mode("AUTONOMOUS", actor=actor, reason=reason, human_confirmed=True)
+        if initialize:
+            journal.initialize()
+            control.initialize()
+            control.acknowledge_stopped(
+                service_id="scheduler", fencing_token=control.snapshot().fencing_token
+            )
+            reason = "isolated synthetic stock fixture"
+            control.recover(actor=actor, reason=reason, human_confirmed=True)
+            control.set_operation_mode(
+                "AUTONOMOUS", actor=actor, reason=reason, human_confirmed=True
+            )
         scope = LabHostScope(
             **_REFS,
             symbols=symbols,
@@ -139,7 +165,7 @@ def prepare_stock_case(root: Path, case: str) -> tuple[MissionService, MissionSp
             authorizer=ServerAuthorizer(lambda token: principal if token == actor else None),
             credential=actor,
         )
-        return service, spec, scope
+        return service, scope
     except Exception:
         engine.dispose()
         raise

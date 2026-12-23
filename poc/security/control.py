@@ -701,11 +701,18 @@ class SafetyControl:
         )
         return self._require_state(conn)
 
-    def stop(self, *, actor: str, reason: str, _authority: object | None = None) -> ControlSnapshot:
+    def stop(
+        self, *, actor: str, reason: str, _authority: object | None = None, precondition=None
+    ) -> ControlSnapshot:
         """Persist STOPPING even if the caller cannot prove the service manifest."""
         self._require_writer(_authority)
         self._validate_actor_reason(actor, reason)
         with self.engine.begin() as conn:
+            if precondition is not None:
+                # SQLite must serialize an interactive version check with the stop fence.
+                if conn.dialect.name == "sqlite":
+                    conn.exec_driver_sql("BEGIN IMMEDIATE")
+                precondition(conn)
             state = self._require_state(conn)
             token = min(state.fencing_token + 1, _MAX_FENCE)
             # At fence exhaustion STOP still closes the gate; this round cannot be
