@@ -186,3 +186,8 @@ The LAB_OFFLINE worker SHALL persist a Mission approval and its window allocatio
 - **WHEN** an authorized operator resumes a paused dispatch with a matching archived result, verified usage, valid controls and the next pending event
 - **THEN** confirmation SHALL atomically close that wake-up, advance the Mission and consume the event once without another lease or change in the attempt count
 - **AND** a missing or inconsistent result SHALL remain unconfirmed. An exhausted task interrupted before dispatch SHALL never be scheduled for another attempt.
+
+#### Scenario: Explicit recovery interrupted before reclaim
+- **WHEN** the session releases or expires after an operator resumes an undispatched wake-up and before the next claim
+- **THEN** the replacement SHALL pause the same task again. Each explicit resume SHALL verify the pending task, its journal revision, remaining attempts and the unconsumed event. Only the next claim SHALL spend an attempt.
+- **AND** missing or inconsistent dispatch evidence SHALL NOT authorize recovery or make an existing attempt eligible as a new task. Repeated pauses SHALL leave the original execution cap, approval and stop controls in force.

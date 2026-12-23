@@ -869,3 +869,175 @@ def test_v33_t31_fix1_second_archive_needs_valid_confirmation(tmp_path, block):
         worker.resume("beta")
         assert worker.journal.load(key).attempts == 2 and _fix1_delivery(worker) == (1, 1)
         assert _counts(hosts) == counts
+
+
+def _gap_reopen(root, clock):
+    from scripts.mission_worker_host import prepare
+
+    service, hosts = prepare(root)
+    return _fix1_worker(service, hosts, clock)
+
+
+@pytest.mark.parametrize(
+    "interruptions", [("release",), ("timeout",), ("release", "timeout", "release", "timeout")]
+)
+def test_v33_t31_fix2_repeat_resume_before_reclaim(tmp_path, interruptions):
+    from poc.scheduler.worker_loop import WorkerRejected
+
+    worker, first, ticket, hosts, clock = _fix1_interrupt(tmp_path, 1, archive=False)
+    key = ticket.lease.task_id
+    for mode in interruptions:
+        worker.resume("beta")
+        task = worker.journal.load(key)
+        waiting = worker.status("beta")
+        assert (waiting["state"], waiting["pending"], task.state.value) == ("WAITING", key, "ready")
+        assert (task.attempts, task.max_attempts) == (1, 2)
+        assert _counts(hosts) == (1, 0, 0) and _fix1_delivery(worker) == (0, None)
+        if mode == "release":
+            worker.release()
+        else:
+            clock[0] += 7200
+        prior = worker
+        worker = _gap_reopen(tmp_path, clock)
+        assert not worker.tick()["executed"]
+        with pytest.raises(WorkerRejected):
+            prior.resume("beta")
+        with pytest.raises(WorkerRejected):
+            first.dispatch(ticket)
+        paused = worker.status("beta")
+        assert (paused["state"], paused["pending"]) == ("PAUSED", key)
+        assert worker.journal.load(key).state.value == "paused"
+        print(mode, paused["state"], paused["phase"], task.task_id, task.attempts, _counts(hosts))
+    worker.resume("beta")
+    assert _counts(hosts) == (1, 0, 0) and _fix1_delivery(worker) == (0, None)
+    assert worker.journal.load(key).attempts == 1
+    next_ticket = worker.claim()
+    assert (next_ticket.lease.task_id, next_ticket.lease.generation) == (key, 2)
+    worker.dispatch(next_ticket)
+    worker.commit(next_ticket)
+    final = worker.journal.load(key)
+    status = worker.status("beta")
+    assert (final.attempts, final.max_attempts, final.state.value) == (2, 2, "succeeded")
+    assert (status["rounds"], status["requests"], status["pending"], status["phase"]) == (
+        1,
+        5,
+        None,
+        None,
+    )
+    assert not worker.signal("beta", 1)
+    assert not worker.tick()["executed"]
+    assert _counts(hosts) == (10, 5, 1) and _fix1_delivery(worker) == (1, 1)
+    with worker.engine.connect() as conn:
+        assert (
+            conn.exec_driver_sql(
+                "SELECT COUNT(*) FROM aqs_v33_role_calls WHERE status='SETTLED' AND cost_minor=0"
+            ).scalar_one()
+            == 5
+        )
+
+
+@pytest.mark.parametrize("phase", [None, "UNKNOWN"])
+def test_v33_t31_fix2_unproven_phase_stays_blocked(tmp_path, phase):
+    from poc.scheduler.worker_loop import WorkerRejected
+
+    worker, _, ticket, hosts, clock = _fix1_interrupt(tmp_path, 1, archive=False)
+    worker.resume("beta")
+    worker.release()
+    # Simulate a legacy or unknown phase with an otherwise consistent project receipt.
+    with worker._write() as conn:
+        doc = worker._load(conn, "beta")
+        doc["phase"] = phase
+        worker._save(conn, doc, clock[0])
+    fresh = _gap_reopen(tmp_path, clock)
+    assert not fresh.tick()["executed"]
+    before = fresh.journal.load(ticket.lease.task_id)
+    with pytest.raises(WorkerRejected):
+        fresh.resume("beta")
+    assert fresh.journal.load(ticket.lease.task_id) == before
+    assert _counts(hosts) == (1, 0, 0) and _fix1_delivery(fresh) == (0, None)
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_v33_t31_fix2_resume_requires_same_journal_revision(tmp_path, restart):
+    from poc.scheduler.task_journal import Action, Command
+    from poc.scheduler.worker_loop import WorkerRejected
+
+    worker, _, ticket, hosts, clock = _fix1_interrupt(tmp_path, 1, archive=False)
+    worker.resume("beta")
+    key = ticket.lease.task_id
+    # The task was independently paused and restored after the operator's decision.
+    for action in (Action.PAUSE, Action.RESUME):
+        task = worker.journal.load(key)
+        worker.journal.transition(key, Command(action, task.revision, clock[0]))
+    if restart:
+        worker.release()
+        worker = _gap_reopen(tmp_path, clock)
+        assert not worker.tick()["executed"]
+    before = worker.journal.load(key)
+    with pytest.raises(WorkerRejected):
+        if restart:
+            worker.resume("beta")
+        else:
+            worker.claim()
+    assert worker.journal.load(key) == before and before.attempts == 1
+    assert _counts(hosts) == (1, 0, 0) and _fix1_delivery(worker) == (0, None)
+
+
+@pytest.mark.parametrize("control", ["approval", "stop", "exhausted", "missing_event"])
+def test_v33_t31_fix2_gap_preserves_control_and_attempt_limit(tmp_path, control):
+    from poc.scheduler.worker_loop import WorkerRejected
+
+    worker, _, ticket, hosts, clock = _fix1_interrupt(tmp_path, 1, archive=False)
+    worker.resume("beta")
+    key = ticket.lease.task_id
+    if control == "exhausted":
+        assert worker.claim().lease.generation == 2
+    worker.release()
+    if control == "approval":
+        clock[0] = BASE + 850000
+    if control == "stop":
+        worker.control.stop(actor="OPERATOR", reason="stop before reclaim")
+    if control == "missing_event":
+        with worker.engine.begin() as conn:
+            conn.exec_driver_sql(
+                "DELETE FROM aqs_outbox_events WHERE aggregate_id='mission-data:beta'"
+            )
+    fresh = _gap_reopen(tmp_path, clock)
+    assert not fresh.tick()["executed"]
+    before = fresh.journal.load(key)
+    with pytest.raises(WorkerRejected):
+        fresh.resume("beta")
+    assert before.attempts == (2 if control == "exhausted" else 1)
+    assert fresh.journal.load(key) == before
+    assert not fresh.tick()["executed"]
+    assert _counts(hosts) == (1, 0, 0) and _fix1_delivery(fresh) == (0, None)
+
+
+@pytest.mark.parametrize("loss", ["waiting", "paused", "all"])
+def test_v33_t31_fix2_orphan_cannot_skip_recovery_checks(tmp_path, loss):
+    from poc.scheduler.worker_loop import WorkerRejected
+
+    worker, _, ticket, hosts, clock = _fix1_interrupt(tmp_path, 1, archive=False)
+    worker.resume("beta")
+    if loss == "paused":
+        worker.release()
+        worker = _gap_reopen(tmp_path, clock)
+        assert not worker.tick()["executed"]
+    # An inconsistent project receipt must not turn a retry into a new first claim.
+    with worker._write() as conn:
+        doc = worker._load(conn, "beta")
+        doc["pending"] = None
+        if loss == "all":
+            doc["phase"] = None
+            doc.pop("reclaim", None)
+        worker._save(conn, doc, clock[0])
+    before = worker.journal.load(ticket.lease.task_id)
+    project = worker.status("beta")
+    with pytest.raises(WorkerRejected):
+        if loss == "paused":
+            worker.resume("beta")
+        else:
+            worker.claim()
+    assert worker.status("beta") == project
+    assert worker.journal.load(ticket.lease.task_id) == before and before.attempts == 1
+    assert _counts(hosts) == (1, 0, 0) and _fix1_delivery(worker) == (0, None)

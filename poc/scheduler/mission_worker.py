@@ -421,6 +421,39 @@ class MissionWorker:
             MissionWakeups.check_delivery(conn, event, confirmed=False)
         return event
 
+    @staticmethod
+    def _has_pending(d):
+        if d["pending"] is not None:
+            return True
+        if d["phase"] is not None or "reclaim" in d:
+            raise WorkerRejected("dispatch evidence without a pending wake-up")
+        return False
+
+    @staticmethod
+    def _reclaim_digest(task, event, ready_revision):
+        # Bind the approval to this exact READY revision and unconsumed event.
+        # A subsequent PAUSE is the only journal transition allowed in the gap.
+        return _digest(
+            [task.task_id, ready_revision, task.attempts, task.max_attempts, event.event_id]
+        )
+
+    def _check_reclaim(self, d, task, event):
+        paused = d["state"] == "PAUSED"
+        expected = TaskState.PAUSED if paused else TaskState.READY
+        ready_revision = task.revision - int(paused)
+        if (
+            d["phase"] != "AWAITING_RECLAIM"
+            or d["pending"] != task.task_id
+            or event is None
+            or task.state != expected
+            or task.lease is not None
+            or task.expires_at is not None
+            or task.result is not None
+            or not 0 < task.attempts < task.max_attempts
+            or d.get("reclaim") != self._reclaim_digest(task, event, ready_revision)
+        ):
+            raise WorkerRejected("unverified pending recovery")
+
     def claim(self):
         self.service._require(Permission.ASSIGN_RESEARCH_TASK)
         with self._write() as conn:
@@ -460,8 +493,10 @@ class MissionWorker:
             mid = d["mission"]
             number = d["rounds"] + 1
             key = mission_wakeup_id(mid, number)
-            if d["pending"]:
+            if self._has_pending(d):
                 task = self.journal.load(key, connection=conn)
+                self._check_reclaim(d, task, self._event(conn, d))
+                del d["reclaim"]
             else:
                 task = self.journal.create(
                     key,
@@ -473,6 +508,10 @@ class MissionWorker:
                     dedupe_key=key,
                     connection=conn,
                 )
+                # create() can return an unfinished duplicate. Only the pending
+                # path can authorize a further claim on a previously used task.
+                if task.task_id != key or task.revision != 0 or task.attempts != 0:
+                    raise WorkerRejected("unexpected prior wake-up")
             active = self.journal.transition(
                 key,
                 Command(Action.CLAIM, task.revision, now, worker_id=self.owner),
@@ -722,7 +761,7 @@ class MissionWorker:
             self._require_full_registry(conn)
             if d["state"] != "PAUSED" or self._limit(conn, d, now):
                 raise WorkerRejected("project not eligible for recovery")
-            if d["pending"]:
+            if self._has_pending(d):
                 key = mission_wakeup_id(mid, d["rounds"] + 1)
                 if d["pending"] != key:
                     raise WorkerRejected("unrelated pending wake-up")
@@ -738,14 +777,25 @@ class MissionWorker:
                         raise WorkerRejected("project no longer eligible for confirmation")
                     self._finish(conn, d, task, self._event(conn, d), report, now)
                     return
-                if d["phase"] != "CLAIMED":
-                    raise WorkerRejected("unknown dispatch phase")
-                if task.attempts >= task.max_attempts:
+                if not 0 < task.attempts < task.max_attempts:
                     raise WorkerRejected("recovery exhausted")
-                self.journal.transition(
+                event = self._event(conn, d)
+                if not event or event.payload["due"] > now:
+                    raise WorkerRejected("missing or premature pending event")
+                if d["phase"] == "AWAITING_RECLAIM":
+                    self._check_reclaim(d, task, event)
+                elif d["phase"] != "CLAIMED" or "reclaim" in d:
+                    raise WorkerRejected("unknown dispatch phase")
+                ready = self.journal.transition(
                     task.task_id, Command(Action.RESUME, task.revision, now), connection=conn
                 )
-            d.update(state="WAITING", reason="MANUAL_RESUME", phase=None)
+                if ready.state != TaskState.READY:
+                    raise WorkerRejected("wake-up not ready for reclaim")
+                d.update(
+                    phase="AWAITING_RECLAIM",
+                    reclaim=self._reclaim_digest(ready, event, ready.revision),
+                )
+            d.update(state="WAITING", reason="MANUAL_RESUME")
             self._save(conn, d, now)
 
     def tick(self):
