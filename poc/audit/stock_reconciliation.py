@@ -59,19 +59,24 @@ def _prices(store, refs, symbol, cutoff):
     return quotes
 
 
+def _limits(symbol, previous):
+    # Round both bands independently, half up on positive integer ticks.
+    band = 10
+    if symbol.startswith(("300", "301", "688", "689")):
+        band = 20
+    elif symbol.startswith(("4", "8", "920")):
+        band = 30
+    return (previous * (100 - band) + 50) // 100, (previous * (100 + band) + 50) // 100
+
+
 def _flag(symbol, previous, close, volume):
     if volume == 0:
         return "SUSPENDED"
     if previous is not None:
-        # The synthetic board rule rounds positive tick values half up.
-        band = 10
-        if symbol.startswith(("300", "301", "688", "689")):
-            band = 20
-        elif symbol.startswith(("4", "8", "920")):
-            band = 30
-        if close >= (previous * (100 + band) + 50) // 100:
+        lower, upper = _limits(symbol, previous)
+        if close >= upper:
             return "LIMIT_UP"
-        if close <= (previous * (100 - band) + 50) // 100:
+        if close <= lower:
             return "LIMIT_DOWN"
     return "NORMAL"
 
@@ -223,7 +228,88 @@ def _diagnostics(ledger, draft, feature, training, report):
             raise StockMismatch("STOCK_UNREGISTERED_TRIAL")
 
 
-def reconcile_stock_windows(*, params, strategy, store, ledger, event_window=None) -> dict:
+def _expected_events(quotes, draft, window, order_run):
+    """Derive next-close orders and FIFO lots from the independent cash book."""
+    pending = None
+    lots = []
+    peak = window["initial_cash"]
+    maximum = Fraction()
+    for i, (quote, row) in enumerate(zip(quotes, window["rows"], strict=True), 1):
+        stamp, ref, _, price, volume = quote
+        peak = max(peak, row["equity"])
+        maximum = max(maximum, Fraction(peak - row["equity"], peak))
+        reason = fill_id = None
+        if pending:
+            if row["fill_units"]:
+                fill_id = sha256(_encoded([pending, ref, price, row["fee"]])).hexdigest()
+                if pending["side"] == "BUY":
+                    lots = [
+                        {
+                            "day": stamp.astimezone(SHANGHAI).date().isoformat(),
+                            "price": price,
+                            "units": 1,
+                            "fill_id": fill_id,
+                        }
+                    ]
+                else:
+                    lots = []
+            elif not volume:
+                reason = "SUSPENDED"
+            elif volume < draft.get("min_volume_lots", 1):
+                reason = "MIN_VOLUME"
+            else:
+                reason = row["tradability"]
+        pending = None
+        change = row["next_target"] - row["units"]
+        if i < len(quotes) and change:
+            low, high = _limits(draft["symbol"], price)
+            pending = {
+                "run_id": order_run,
+                "ordinal": i,
+                "instrument": "SYN_" + draft["symbol"],
+                "side": "BUY" if change > 0 else "SELL",
+                "quantity_lots": abs(change),
+                "limit_ticks": high if change > 0 else max(1, low),
+            }
+        yield {
+            "sequence": i,
+            "row": row,
+            "peak": peak,
+            "maximum": str(maximum),
+            "lots": lots,
+            "pending": pending,
+            "rejection": reason,
+            "fill_id": fill_id,
+        }
+
+
+def _verify_event_result(event, identity, quotes, draft, window):
+    plan = sha256(_encoded(identity)).hexdigest()
+    key = plan[:36].upper()
+    trace = list(_expected_events(quotes, draft, window, plan[:32]))
+    expected = {
+        **identity,
+        "run_id": "SYNTH-STOCK-" + key,
+        "account_id": "SYNTH-ACCOUNT-" + key,
+        "status": "RECONCILED",
+        "g7a": "NOT_RUN",
+        "admission": "INELIGIBLE",
+        "comparison": {
+            "status": "EXACT",
+            "tolerance_ticks": 0,
+            "reason": "SAME_NEXT_CLOSE_INTEGER_TICKS",
+        },
+        "window": window,
+        "events": trace,
+    }
+    if _encoded(event) != _encoded(expected):
+        raise StockMismatch("STOCK_EVENT_DETAIL_MISMATCH")
+    return sha256(_encoded(trace)).hexdigest()
+
+
+def reconcile_stock_windows(
+    *, params, strategy, store, ledger, event_window=None, replay=None, identity=None
+) -> dict:
     """Rebuild each frozen window; a missing event comparison is never a match."""
     try:
         draft, spec = params["draft"], strategy["spec"]
@@ -274,6 +360,10 @@ def reconcile_stock_windows(*, params, strategy, store, ledger, event_window=Non
             },
             "failed_trials": {},
         }
+        if replay is not None or identity is not None:
+            if event_window is None or identity is None:
+                raise StockMismatch("STOCK_EVENT_DETAIL_MISSING")
+            report["trace_digest"] = _verify_event_result(replay, identity, oos, draft, actual)
         if event_window is not None:
             _compare(actual, event_window, "EVENT")
             report["event_comparison"] = "MATCH"

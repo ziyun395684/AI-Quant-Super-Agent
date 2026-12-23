@@ -153,7 +153,10 @@ class SyntheticAssetRegistry:
             ).fetchone()
             if row is None:
                 raise AssetRejected("asset does not exist")
-            if row[2] == AssetState.INVALIDATED:
+            if row[2] == AssetState.INVALIDATED or conn.execute(
+                "SELECT 1 FROM synthetic_veto_subjects WHERE subject IN (?, ?)",
+                (asset_id, row[0]),
+            ).fetchone():
                 raise AssetRejected("invalidated asset cannot be reviewed or resurrected")
             if row[2] == AssetState.ARCHIVED:
                 raise AssetRejected("archived asset cannot be promoted")
@@ -174,17 +177,17 @@ class SyntheticAssetRegistry:
         _id(asset_id); _id(event_id); now = _utc(now)
         if not isinstance(reason, str) or re.fullmatch(r"[A-Z][A-Z0-9_]{1,63}", reason) is None:
             raise AssetRejected("canonical invalidation reason required")
-        with closing(self._connect()) as conn:
-            conn.execute("BEGIN IMMEDIATE")
+        with self._reviews.research_transaction(self._database) as conn:
             row = conn.execute(
-                "SELECT state,candidate_digest,review_id FROM synthetic_assets WHERE asset_id=?",
+                "SELECT state FROM synthetic_assets WHERE asset_id=?",
                 (asset_id,),
             ).fetchone()
             if row is None:
                 raise AssetRejected("asset does not exist")
             if row[0] == AssetState.INVALIDATED:
                 prior = conn.execute(
-                    "SELECT payload FROM synthetic_asset_events WHERE event_id=?", (event_id,)
+                    "SELECT payload FROM synthetic_asset_events WHERE event_id=? AND asset_id=?",
+                    (event_id, asset_id),
                 ).fetchone()
                 if prior is not None and json.loads(prior[0]) == {"reason": reason}:
                     conn.rollback()
@@ -195,13 +198,9 @@ class SyntheticAssetRegistry:
                 "UPDATE synthetic_assets SET state=?, invalidation_reason=?, updated_at=? WHERE asset_id=?",
                 (AssetState.INVALIDATED, reason, now.isoformat(timespec="microseconds"), asset_id),
             )
-            from poc.research.audit_invalidation import block_sources
+            from poc.research.audit_invalidation import withdraw_asset
 
-            subjects = {asset_id, row[1]}
-            if row[2]:
-                subjects.add(self._reviews.get(row[2]).submission_digest)
-            block_sources(conn, subjects, reason, event_id, now)
-            conn.commit()
+            withdraw_asset(conn, asset_id, reason, event_id, now)
         return self.get(asset_id)
 
     def archive(self, asset_id: str, *, event_id: str, now: datetime) -> AssetSnapshot:
@@ -237,6 +236,39 @@ class SyntheticAssetRegistry:
             asset_id, row[0], row[1], row[2], row[3], row[4], row[5],
             datetime.fromisoformat(row[6]),
         )
+
+    @staticmethod
+    def _alias_event(asset_id: str, origin: str, reason: str) -> tuple[str, dict]:
+        digest = sha256(f"{origin}:{asset_id}".encode()).hexdigest()[:24].upper()
+        return "SYNTH-ALIAS-" + digest, {"reason": reason, "origin": origin, "asset_id": asset_id}
+
+    def _valid_withdrawal(self, asset_id: str, event_id: str, payload: dict) -> bool:
+        if not isinstance(payload, dict):
+            return False
+        reason = payload.get("reason")
+        if not isinstance(reason, str) or not re.fullmatch(r"[A-Z][A-Z0-9_]{1,63}", reason):
+            return False
+        if set(payload) == {"reason"}:
+            return True
+        if payload == {"reason": "AUDIT_VETO", "event_id": event_id}:
+            return event_id.startswith("SYNTH-VETO-")
+        origin = payload.get("origin")
+        if not isinstance(origin, str) or self._alias_event(asset_id, origin, reason) != (
+            event_id,
+            payload,
+        ):
+            return False
+        # A derived M10 event must still point to its original withdrawal.
+        body = json.dumps({"reason": reason}, separators=(",", ":")).encode("ascii")
+        with closing(self._connect()) as conn:
+            return (
+                conn.execute(
+                    "SELECT 1 FROM synthetic_asset_events WHERE event_id=? AND asset_id<>? "
+                    "AND event_type='INVALIDATED' AND payload=? AND event_digest=?",
+                    (origin, asset_id, body, sha256(body).hexdigest()),
+                ).fetchone()
+                is not None
+            )
 
     def verify_events(self, asset_id: str) -> tuple[tuple[str, str, str], ...]:
         """Verify stored lifecycle event digests and their projection to current state."""
@@ -277,10 +309,7 @@ class SyntheticAssetRegistry:
                 if (
                     projection[0] is None
                     or projection[2] == AssetState.INVALIDATED
-                    or (
-                        set(payload) != {"reason"}
-                        and payload != {"reason": "AUDIT_VETO", "event_id": event_id}
-                    )
+                    or not self._valid_withdrawal(asset_id, event_id, payload)
                 ):
                     raise AssetConflict("invalid invalidation event ordering")
                 projection[2], projection[5] = AssetState.INVALIDATED, payload["reason"]

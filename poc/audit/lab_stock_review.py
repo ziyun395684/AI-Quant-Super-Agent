@@ -10,6 +10,7 @@ from sqlalchemy import URL, create_engine
 from sqlalchemy.exc import SQLAlchemyError
 
 from poc.audit.frozen_stock import frozen_inputs
+from poc.audit.stock_postings import verify_postings
 from poc.audit.stock_reconciliation import StockMismatch, reconcile_stock_windows
 from poc.audit.synthetic_review import ReviewRecord, SyntheticReviewLedger
 from poc.audit.synthetic_review_service import StockReviewService
@@ -250,10 +251,11 @@ def _audit(journal, register, registry, store, archive, evidence, *, live_journa
     )
     # Freeze the evidence, never the authority. The replay reopens the registered
     # version read-only while the live scheduler fences each atomic close.
+    db = Path(journal.engine.url.database).with_name("event.sqlite")
     replay = replay_stock_fixture(
         live_journal,
         store,
-        Path(journal.engine.url.database).with_name("event.sqlite"),
+        db,
         task.task_id,
         expected_identity=(protocol_id, protocol.parameters_ref, strategy_digest, task.result),
     )
@@ -269,12 +271,26 @@ def _audit(journal, register, registry, store, archive, evidence, *, live_journa
     ):
         raise ValueError("replay identity mismatch")
     evidence["event_digest"] = replay["digest"]
-    evidence.update(
-        reconcile_stock_windows(
-            params=params,
-            strategy=strategy,
-            store=store,
-            ledger=json.loads(expected),
-            event_window=event["window"],
-        )
+    result = reconcile_stock_windows(
+        params=params,
+        strategy=strategy,
+        store=store,
+        ledger=json.loads(expected),
+        event_window=event["window"],
+        replay=event,
+        identity={
+            "scope": "LAB_OFFLINE",
+            "engine": "lab-stock-clock-replay-v2",
+            "protocol_id": protocol_id,
+            "task_id": task.task_id,
+            "strategy_digest": strategy_digest,
+            "parameters_ref": protocol.parameters_ref,
+            "backtest_digest": task.result,
+            "version": strategy["version"],
+            "code_digest": strategy["code_digest"],
+            "attempt_id": parent_attempt.attempt_id,
+        },
     )
+    first = store.get(params["oos"][0], decision_time=protocol.frozen_at)
+    verify_postings(db, event, first.dataset_version)
+    evidence.update(result)

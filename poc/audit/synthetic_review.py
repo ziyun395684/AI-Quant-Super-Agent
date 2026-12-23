@@ -9,7 +9,8 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-from contextlib import closing
+from collections import defaultdict
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -135,17 +136,35 @@ class SyntheticReviewLedger:
                 "CREATE TABLE IF NOT EXISTS synthetic_review_scope ("
                 "id INTEGER PRIMARY KEY CHECK(id=1), identity TEXT NOT NULL)"
             )
-            # Legacy M11 may share the ledger without ever constructing M10.
-            # Detect this after schema creation so either constructor order binds.
+            # A bound ledger needs both authorities to migrate. Creating an
+            # empty projection on a detached first read would revive old R.
+            bound = conn.execute("SELECT 1 FROM synthetic_review_scope").fetchone()
+            if not bound:
+                self._create_projection(conn)
+            # M11 can share the ledger without M10. Older M10-only stores
+            # also retain a local veto scope that _begin will authenticate.
             if (
                 research_database is None
                 and conn.execute(
-                    "SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='synthetic_memories'"
+                    "SELECT 1 FROM main.sqlite_master WHERE type='table' "
+                    "AND (name='synthetic_memories' OR (name='synthetic_veto_scope' AND NOT EXISTS "
+                    "(SELECT 1 FROM main.sqlite_master WHERE name='synthetic_review_revocations')))"
                 ).fetchone()
             ):
                 research_database = Path(self._database)
         if research_database is not None:
             self.bind_research(research_database)
+
+    @staticmethod
+    def _create_projection(conn):
+        # Keep the source of a revocation with the audit journal. Readers
+        # of a split store never open a path supplied by an audit record.
+        # An M10 withdrawal has an event but no fabricated REJECT record.
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS main.synthetic_review_revocations ("
+            "subject TEXT PRIMARY KEY, event_id TEXT NOT NULL, "
+            "review_id TEXT REFERENCES synthetic_reviews(review_id))"
+        )
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self._database, timeout=10, isolation_level=None, uri=True)
@@ -193,7 +212,7 @@ class SyntheticReviewLedger:
             raise ReviewRejected("research store belongs to a different audit authority")
         if not prior:
             conn.execute("INSERT INTO synthetic_review_scope VALUES(1, ?)", (identity,))
-            conn.execute("INSERT INTO synthetic_veto_scope VALUES(1, ?)", (identity,))
+            conn.execute("INSERT INTO synthetic_veto_scope(id,identity) VALUES(1, ?)", (identity,))
             conn.execute(
                 f"CREATE TABLE {schema}.synthetic_veto_subjects ("
                 "subject TEXT PRIMARY KEY, review_id TEXT NOT NULL)"
@@ -202,19 +221,26 @@ class SyntheticReviewLedger:
 
     def bind_research(self, database: Path) -> None:
         """Pin the trusted M10/M11 database. Apply any veto predating the binding."""
-        from poc.research.audit_invalidation import apply_veto
+        from poc.research.audit_invalidation import remember_binding, restore_revocations
 
         research = Path(database).resolve()
         with closing(self._connect()) as conn, conn:
-            initial = self._begin(conn, research, bind=True)
+            self._begin(conn, research, bind=True)
             self._verify_conn(conn)
-            if initial:
-                for (manifest,) in conn.execute(
-                    "SELECT manifest FROM synthetic_reviews WHERE "
-                    "json_extract(manifest, '$.decision')='REJECT' ORDER BY rowid"
-                ):
-                    apply_veto(conn, self._decode(manifest))
+            self._create_projection(conn)
+            restore_revocations(conn)
+        remember_binding(research, Path(self._database))
         self._research = research
+
+    @contextmanager
+    def research_transaction(self, database: str):
+        """Use the same lock order as review publication for M10 withdrawals."""
+        if Path(database) != self._research:
+            raise ReviewRejected("research authority changed")
+        with closing(self._connect()) as conn, conn:
+            self._begin(conn, self._research)
+            self._verify_conn(conn)
+            yield conn
 
     @staticmethod
     def _entry(previous: str, manifest: bytes, report: bytes | None) -> str:
@@ -224,13 +250,57 @@ class SyntheticReviewLedger:
         return sha256(bytes.fromhex(previous) + manifest + suffix).hexdigest()
 
     @staticmethod
-    def _veto(conn, record):
+    def related_subjects(conn, roots: set[str], assets=()) -> set[str]:
+        """Follow immutable submissions, candidate identities and review bindings."""
+        edges = defaultdict(set)
+
+        def link(left, right):
+            edges[left].add(right)
+            edges[right].add(left)
+
+        reviews = {}
+        for key, manifest in conn.execute("SELECT review_id,manifest FROM synthetic_reviews"):
+            data = json.loads(manifest)
+            link(data["candidate_id"], data["submission_digest"])
+            reviews[key] = (data["candidate_id"], manifest)
+        for asset, digest, review_id, review_digest, *_ in assets:
+            link(asset, digest)
+            if review_id is not None:
+                if (
+                    review_id not in reviews
+                    or sha256(reviews[review_id][1]).hexdigest() != review_digest
+                ):
+                    raise ReviewIntegrityError("asset review binding is inconsistent")
+                link(asset, reviews[review_id][0])
+        subjects = set(roots)
+        pending = list(subjects)
+        while pending:
+            new = edges[pending.pop()] - subjects
+            subjects.update(new)
+            pending.extend(new)
+        return subjects
+
+    @classmethod
+    def _veto(cls, conn, record):
+        # Include aliases even for review-only ledgers predating M10. The
+        # projection adds the evidence reachable through the bound asset store.
+        if not conn.execute(
+            "SELECT 1 FROM main.sqlite_master WHERE type='table' "
+            "AND name='synthetic_review_revocations'"
+        ).fetchone():
+            raise ReviewIntegrityError("missing revocation projection; rebind research database")
+        subjects = cls.related_subjects(conn, {record.candidate_id, record.submission_digest})
         return conn.execute(
-            "SELECT manifest FROM synthetic_reviews WHERE "
-            "json_extract(manifest, '$.decision')='REJECT' AND ("
-            "json_extract(manifest, '$.candidate_id')=? OR "
-            "json_extract(manifest, '$.submission_digest')=?) ORDER BY rowid DESC LIMIT 1",
-            (record.candidate_id, record.submission_digest),
+            """WITH subjects(subject) AS (SELECT value FROM json_each(?)),
+            causes(review_id) AS (
+                SELECT review_id FROM synthetic_reviews
+                WHERE json_extract(manifest, '$.decision')='REJECT'
+                AND json_extract(manifest, '$.candidate_id') IN subjects
+                UNION SELECT review_id FROM synthetic_review_revocations JOIN subjects USING(subject)
+            )
+            SELECT r.manifest FROM causes LEFT JOIN synthetic_reviews r USING(review_id)
+            ORDER BY r.rowid DESC LIMIT 1""",
+            (json.dumps(sorted(subjects)),),
         ).fetchone()
 
     def append(self, record: ReviewRecord, *, report: bytes | None = None) -> str:
@@ -246,7 +316,10 @@ class SyntheticReviewLedger:
         with closing(self._connect()) as conn:
             self._begin(conn, self._research)
             self._verify_conn(conn)
-            if record.decision is ReviewDecision.PASS and self._veto(conn, record):
+            prior_veto = (
+                self._veto(conn, record) if record.decision is not ReviewDecision.REJECT else None
+            )
+            if record.decision is ReviewDecision.PASS and prior_veto:
                 raise ReviewRejected("immutable submission has an audit veto")
             prior = conn.execute(
                 "SELECT manifest, entry_hash, report FROM synthetic_reviews "
@@ -258,6 +331,8 @@ class SyntheticReviewLedger:
                 if prior[0] == manifest and prior[2] == report:
                     return prior[1]
                 raise ReviewRejected("review ID already exists with different content")
+            if prior_veto and prior_veto[0] is None:
+                raise ReviewRejected("immutable submission has an asset withdrawal veto")
             if record.decision is ReviewDecision.PASS and record.candidate_id.startswith(
                 ("SYNTH-LAB-", "SYNTH-FUTURES-")
             ):
@@ -280,13 +355,13 @@ class SyntheticReviewLedger:
                     "INSERT INTO synthetic_review_reports VALUES(?, ?)",
                     (record.review_id, report),
                 )
-            if (
-                record.decision is ReviewDecision.REJECT
-                and conn.execute("SELECT 1 FROM synthetic_review_scope").fetchone()
-            ):
+            if (record.decision is ReviewDecision.REJECT or prior_veto) and conn.execute(
+                "SELECT 1 FROM synthetic_review_scope"
+            ).fetchone():
                 from poc.research.audit_invalidation import apply_veto
 
-                apply_veto(conn, record)
+                # A later inconclusive report can connect a new alias to a veto.
+                apply_veto(conn, self._decode(prior_veto[0]) if prior_veto else record)
             conn.commit()
         return entry_hash
 
@@ -329,15 +404,19 @@ class SyntheticReviewLedger:
             created_at=datetime.fromisoformat(data["created_at"]),
         )
 
-    def veto(self, record: ReviewRecord) -> ReviewRecord | None:
+    def _revocation(self, record: ReviewRecord):
         with closing(self._connect()) as conn:
             conn.execute("BEGIN")
             self._verify_conn(conn)
-            row = self._veto(conn, record)
-        return self._decode(row[0]) if row else None
+            return self._veto(conn, record)
+
+    def veto(self, record: ReviewRecord) -> ReviewRecord | None:
+        """Return only a real rejection. An M10 withdrawal has no audit verdict."""
+        row = self._revocation(record)
+        return self._decode(row[0]) if row and row[0] else None
 
     def has_veto(self, record: ReviewRecord) -> bool:
-        return self.veto(record) is not None
+        return self._revocation(record) is not None
 
     def verify(self) -> int:
         with closing(self._connect()) as conn:

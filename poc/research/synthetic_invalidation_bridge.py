@@ -54,7 +54,7 @@ class SyntheticInvalidationBridge:
         assets: SyntheticAssetRegistry,
         memories: SyntheticMemoryStore,
     ) -> None:
-        self._database = str(database)
+        self._database = Path(database).resolve()
         self._assets = assets
         self._memories = memories
         with closing(self._connect()) as conn, conn:
@@ -70,6 +70,13 @@ class SyntheticInvalidationBridge:
             )
 
     def _connect(self) -> sqlite3.Connection:
+        # A veto can see only the research store bound by M10. The audit ledger
+        # itself can be separate. Recheck relative M11 paths before each use.
+        if (
+            Path(self._assets._database) != self._database
+            or Path(self._memories._database).resolve() != self._database
+        ):
+            raise PropagationRejected("assets, memories and links require one research database")
         return sqlite3.connect(self._database, timeout=10, isolation_level=None)
 
     def link(self, asset_id: str, memory_id: str, *, as_of: datetime) -> None:
@@ -77,14 +84,11 @@ class SyntheticInvalidationBridge:
         _memory_id(memory_id)
         if not isinstance(as_of, datetime) or as_of.utcoffset() is None:
             raise PropagationRejected("timezone-aware link validation time required")
-        asset = self._assets.get(asset_id)
-        self._memories.get(memory_id, actor="A02", as_of=as_of.astimezone(UTC))
-        if asset.state in (AssetState.INVALIDATED, AssetState.ARCHIVED):
-            raise PropagationRejected("cannot link memory to an inactive asset")
         with closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
             if self._assets.get(asset_id).state in (AssetState.INVALIDATED, AssetState.ARCHIVED):
                 raise PropagationRejected("cannot link memory to an inactive asset")
+            self._memories.get(memory_id, actor="A02", as_of=as_of.astimezone(UTC))
             if conn.execute(
                 "SELECT 1 FROM synthetic_invalidation_outbox WHERE asset_id=?", (asset_id,)
             ).fetchone():
@@ -259,6 +263,31 @@ class ResearchQueue:
             except ValueError as exc:
                 raise PropagationRejected("reviewed dependency unavailable") from exc
 
+    def _require_sync(self, conn: sqlite3.Connection) -> None:
+        """Check the committed research-side binding under the queue write lock."""
+        from poc.research.audit_invalidation import dispatch_ready
+
+        tables = {
+            name
+            for (name,) in conn.execute(
+                "SELECT name FROM main.sqlite_master WHERE type='table' "
+                "AND name IN ('synthetic_veto_scope','synthetic_veto_subjects')"
+            )
+        }
+        if not tables:
+            return  # A standalone queue has never been bound to a review ledger.
+        columns = conn.execute("PRAGMA main.table_info(synthetic_veto_scope)")
+        try:
+            if (
+                len(tables) == 2
+                and "reconciled_identity_v1" in {row[1] for row in columns}
+                and dispatch_ready(conn, self.database)
+            ):
+                return
+        except sqlite3.Error as exc:
+            raise PropagationRejected("rebind unavailable audit database") from exc
+        raise PropagationRejected("rebind research database before dispatch")
+
     def enqueue(
         self,
         *,
@@ -285,6 +314,7 @@ class ResearchQueue:
         binding = (candidate, json.dumps(sorted(memory_ids)), actor, scope, _time(research_at))
         with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
+            self._require_sync(conn)
             self._require(conn, memory_ids, actor, scope, research_at, now)
             prior = conn.execute(
                 "SELECT node,memory_ids,actor,scope,research_at,created_at,blocked_at "
@@ -327,6 +357,9 @@ class ResearchQueue:
     def _advance(self, conn, task_id, now, expected, status):
         timestamp = _time(now)
         conn.execute("BEGIN IMMEDIATE")
+        # Check both sides of the execution reservation. A pending migration
+        # is temporary and must not permanently invalidate unrelated work.
+        self._require_sync(conn)
         row = conn.execute(
             """
             SELECT q.status,q.created_at,q.updated_at,c.candidate_id,c.created_at,c.memory_ids,
