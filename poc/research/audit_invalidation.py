@@ -4,6 +4,7 @@ Run under the ledger's single SQLite write transaction. The audit DB owns review
 identity, the research DB owns assets, memory, lineage and the execution queue.
 """
 
+import json
 import sqlite3
 from contextlib import closing
 from datetime import datetime
@@ -216,31 +217,48 @@ def _project(conn, roots, reason, event_id, now, record):
                 (event_id,),
             )
         }
+    expected = []
     if "synthetic_memories" in tables:
         evidence = record.manifest() if record else f"{event_id}:{reason}".encode()
-        for key, source, experiment, status, created, verified in conn.execute(
-            "SELECT memory_id,source_digest,experiment_digest,status,created_at,verified_at "
+        payload = sha256(evidence).hexdigest()
+        for key, source, experiment, status, created, verified, revision in conn.execute(
+            "SELECT memory_id,source_digest,experiment_digest,status,created_at,verified_at,revision "
             "FROM synthetic_memories"
         ).fetchall():
             if key not in linked and source not in subjects and experiment not in subjects:
                 continue
-            at = max(datetime.fromisoformat(verified or created), now)
-            if status != "INVALID" and key not in deferred:
-                conn.execute(
-                    "UPDATE synthetic_memories SET status='INVALID', invalidated_at=?, "
-                    "revision=revision+1 WHERE memory_id=?",
-                    (_time(at), key),
-                )
-                conn.execute(
-                    "INSERT INTO synthetic_memory_events("
-                    "event_id,memory_id,event_type,payload_digest,created_at) "
-                    "VALUES(?,?,'INVALIDATED',?,?)",
-                    (
-                        _event("AV", event_id, key),
-                        key,
-                        sha256(evidence).hexdigest(),
-                        _time(at),
-                    ),
-                )
             subjects.add(source)
+            if status == "INVALID" or key in deferred:
+                continue
+            stamp = _time(max(datetime.fromisoformat(verified or created), now))
+            event = _event("AV", event_id, key)
+            expected.append((key, "INVALID", stamp, revision + 1, event, payload, stamp))
+            updated = conn.execute(
+                "UPDATE synthetic_memories SET status='INVALID', invalidated_at=?, "
+                "revision=revision+1 WHERE memory_id=?",
+                (stamp, key),
+            )
+            if updated.rowcount != 1:
+                raise sqlite3.IntegrityError("memory invalidation update omitted")
+            inserted = conn.execute(
+                "INSERT INTO synthetic_memory_events("
+                "event_id,memory_id,event_type,payload_digest,created_at) "
+                "VALUES(?,?,'INVALIDATED',?,?)",
+                (event, key, payload, stamp),
+            )
+            if inserted.rowcount != 1:
+                raise sqlite3.IntegrityError("memory invalidation event omitted")
     block_sources(conn, subjects, reason, event_id, now)
+    if expected:
+        # Later writes can disturb earlier effects. Reconcile the entire batch
+        # before the caller commits the asset, review and memory changes.
+        actual = conn.execute(
+            "SELECT m.memory_id,m.status,m.invalidated_at,m.revision,"
+            "e.event_id,e.payload_digest,e.created_at "
+            "FROM synthetic_memories m JOIN synthetic_memory_events e USING(memory_id) "
+            "WHERE e.event_type='INVALIDATED' AND m.memory_id IN (SELECT value FROM json_each(?)) "
+            "ORDER BY m.memory_id",
+            (json.dumps([row[0] for row in expected]),),
+        ).fetchall()
+        if actual != sorted(expected):
+            raise sqlite3.IntegrityError("memory invalidation state and events disagree")
