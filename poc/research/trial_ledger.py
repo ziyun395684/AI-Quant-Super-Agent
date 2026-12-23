@@ -1,4 +1,4 @@
-"""Local synthetic stock protocol, attempt and exposure register (T21)."""
+"""Local synthetic protocol, attempt and exposure register (T21)."""
 
 import json
 import re
@@ -203,14 +203,17 @@ class TrialLedger:
             conn.execute("BEGIN IMMEDIATE")
             yield conn
 
-    @staticmethod
-    def _protocols(conn):
+    _validate_manifest = staticmethod(_validate)
+    _market = "stock"
+
+    @classmethod
+    def _protocols(cls, conn):
         protocols = {}
         for pid, mission, raw in conn.execute("SELECT * FROM trial_protocols"):
             manifest = json.loads(raw)
             if _identity(mission, manifest) != pid:
                 raise ValueError("protocol digest mismatch")
-            _validate(manifest)
+            cls._validate_manifest(manifest)
             protocols[pid] = (mission, manifest)
         return protocols
 
@@ -222,7 +225,7 @@ class TrialLedger:
         if not isinstance(mission, str) or not mission.strip():
             raise ValueError("missing mission")
         manifest = json.loads(_encode(manifest))
-        _validate(manifest)
+        self._validate_manifest(manifest)
         pid = _identity(mission, manifest)
         with self._transaction() as conn:
             protocols = self._protocols(conn)
@@ -234,7 +237,7 @@ class TrialLedger:
             end = manifest["folds"][-1]["outer"][1]
             for _, other in protocols.values():
                 if other.get("session_basis") != manifest.get("session_basis"):
-                    raise ValueError("incompatible stock session basis")
+                    raise ValueError(f"incompatible {self._market} session basis")
                 # A later Mission cannot drop or relabel prior reservations.
                 for a, b in manifest.get("ranges", {"development": (start, end)}).values():
                     prior = other.get(
@@ -247,15 +250,15 @@ class TrialLedger:
                         },
                     )
                     if any(a <= hi and b >= lo for lo, hi in prior.values()):
-                        raise ValueError("overlapping stock windows or reserved block")
+                        raise ValueError(f"overlapping {self._market} windows or reserved block")
                 if other["family_id"] == manifest["family_id"] and any(
                     manifest[k] != other[k] for k in ("trial_limit", "compute_limit")
                 ):
                     raise ValueError("family limit already frozen")
                 if start <= other["folds"][-1]["outer"][1] and end >= other["folds"][0]["train"][0]:
-                    raise ValueError("overlapping stock windows")
+                    raise ValueError(f"overlapping {self._market} windows")
             if start <= self._exposure(conn):
-                raise ValueError("past stock exposure")
+                raise ValueError(f"past {self._market} exposure")
             # Per fold, evaluate every threshold, the training top two, and one outer.
             # Actual reservations still recheck the shared budget inside begin().
             folds = len(manifest["folds"])
@@ -340,7 +343,7 @@ class TrialLedger:
                 raise ValueError("fold unavailable or already consumed")
             plan = manifest["folds"][fold]
             if plan["train"][0] <= self._exposure(conn):
-                raise ValueError("past stock exposure")
+                raise ValueError(f"past {self._market} exposure")
             rows = [r for r in attempts if r["fold"] == fold]
             _check_lineage(rows, stage, version, parent, window, plan["outer"])
             trials = int(stage in ("FIT", "REGENERATE"))
@@ -371,6 +374,9 @@ class TrialLedger:
             if not row:
                 raise ValueError("unknown attempt")
             manifest = self._export(conn, row["protocol_id"])["manifest"]
+            # Historical unlabelled stock receipts stay stock-only.
+            if evidence.get("market", "STOCK") != manifest["market"]:
+                raise ValueError("attempt evidence market mismatch")
             if (
                 row["stage"] == "SEAL"
                 and state == "COMPLETED"

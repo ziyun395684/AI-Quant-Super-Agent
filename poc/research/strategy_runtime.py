@@ -921,6 +921,8 @@ def _validate_bars(bars: object, price_field: str) -> list[dict]:
         if not isinstance(source, Mapping):
             raise _reject("INVALID_BAR", f"bar {index} is not a mapping")
         bar = dict(source)
+        if bar.get("market", "STOCK") != "STOCK":
+            raise _reject("MARKET_NOT_IN_SCOPE", "expected STOCK observations")
         session = bar.get("session")
         if not _is_int(session) or session < 0:
             raise _reject("INVALID_BAR", f"bar {index} session must be a nonnegative integer")
@@ -987,6 +989,8 @@ def replay_strategy(
             strategy = ss.compile_strategy_spec(compiled)
         except ss.InvalidStrategySpec as exc:
             raise _reject("INVALID_SPEC", f"{exc.code}: {exc.message}") from exc
+    if strategy.spec["market"] != "STOCK":
+        raise _reject("MARKET_NOT_IN_SCOPE", "FUTURES requires delivery accounting")
     validated = _validate_bars(bars, config.price_field)
     spec = strategy.spec
     host_holding = effective_holding_sessions(spec, config, hypothesis, scope)

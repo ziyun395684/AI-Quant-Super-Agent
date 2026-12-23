@@ -84,6 +84,16 @@ def _index_bars(bars: object, label: str) -> tuple[str, dict[date, SyntheticBar]
     return instrument, indexed
 
 
+def next_roll_session(old_days, new_days, decision: date) -> date:
+    """Both contracts must be observable on decision and execution dates."""
+    if decision not in old_days or decision not in new_days:
+        raise RolloverRejected(f"decision day {decision.isoformat()} is not a common trading day")
+    later_common = sorted(day for day in old_days & new_days if day > decision)
+    if not later_common:
+        raise RolloverRejected("no common trading day after decision day")
+    return later_common[0]
+
+
 def simulate_contract_rollover(
     old_bars: Sequence[SyntheticBar],
     new_bars: Sequence[SyntheticBar],
@@ -98,16 +108,11 @@ def simulate_contract_rollover(
     if old_contract == new_contract:
         raise RolloverRejected("old and new contracts must differ")
     decision = _parse_day(decision_day)
-    if decision not in old_index or decision not in new_index:
-        raise RolloverRejected(f"decision day {decision.isoformat()} is not a common trading day")
     if type(units) is not int or units <= 0 or units > 1_000_000_000:
         raise RolloverRejected("units must be a positive integer")
     if type(fee_per_leg) is not int or fee_per_leg < 0 or fee_per_leg > 1_000_000_000:
         raise RolloverRejected("fee_per_leg must be a non-negative integer")
-    later_common = sorted(day for day in old_index.keys() & new_index.keys() if day > decision)
-    if not later_common:
-        raise RolloverRejected("no common trading day after decision day")
-    execution = later_common[0]
+    execution = next_roll_session(old_index.keys(), new_index.keys(), decision)
 
     decision_old = old_index[decision].close
     decision_new = new_index[decision].close

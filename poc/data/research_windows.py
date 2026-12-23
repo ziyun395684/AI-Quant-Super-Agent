@@ -36,13 +36,6 @@ def outer_windows(
     observations nor their timestamps enter the returned plan. Count gaps in
     trading sessions, including between the last score and the next refit.
     """
-    if (
-        any(type(value) is not int for value in (train, validation, outer, holding, embargo))
-        or holding < 1
-        or embargo < 0
-        or min(train, validation, outer) < 2 + 1 + holding
-    ):
-        raise ValueError("invalid split or insufficient room for next-close holding")
     prior = None
     for block in (days, comparison, g6):
         if type(block) is not tuple:
@@ -60,6 +53,22 @@ def outer_windows(
                 raise ValueError("daily sessions are misaligned or overlap reserved windows")
             prior = day
 
+    return partition_sessions(
+        days, train=train, validation=validation, outer=outer, holding=holding, embargo=embargo
+    )
+
+
+def partition_sessions(
+    days: tuple, *, train: int, validation: int, outer: int, holding: int, embargo: int
+) -> tuple[dict[str, tuple], ...]:
+    """Split only after the market adapter has verified the full trading calendar."""
+    if (
+        any(type(value) is not int for value in (train, validation, outer, holding, embargo))
+        or holding < 1
+        or embargo < 0
+        or min(train, validation, outer) < 2 + 1 + holding
+    ):
+        raise ValueError("invalid split or insufficient room for next-close holding")
     gap = holding + embargo
     span = train + validation + outer + 2 * gap
     result = []

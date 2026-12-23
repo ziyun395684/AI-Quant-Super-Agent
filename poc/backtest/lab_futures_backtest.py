@@ -75,6 +75,23 @@ class Settlement:
     position: tuple[str, int] | None
 
 
+@dataclass(frozen=True, slots=True)
+class Fill:
+    contract: str
+    action: str
+    delta: int
+    close: int
+    fee: int
+    slippage: int
+
+
+@dataclass(frozen=True, slots=True)
+class DeliverySettlement(Settlement):
+    maintenance: int
+    available: int
+    legs: tuple[Fill, ...]
+
+
 def _margin(spec: ContractSpec, price: int, units: int, bps: int) -> int:
     return (price * spec.multiplier * abs(units) * bps + 9999) // 10_000
 
@@ -174,11 +191,16 @@ def run_event_accounting(
     *,
     calendar: tuple[date, ...],
     initial_cash: int,
+    detailed: bool = False,
 ) -> tuple[Settlement, ...]:
     by_id, books = _inputs(specs, sessions, calendar, initial_cash)
     equity = initial_cash
     held = None
-    rows = [Settlement(calendar[0], 0, 0, 0, equity, 0, None)]
+    rows = [
+        DeliverySettlement(calendar[0], 0, 0, 0, equity, 0, None, 0, equity, ())
+        if detailed
+        else Settlement(calendar[0], 0, 0, 0, equity, 0, None)
+    ]
     for i in range(1, len(sessions)):
         book, prior = books[i], books[i - 1]
         target = sessions[i - 1].target
@@ -196,17 +218,22 @@ def run_event_accounting(
             variation = units * spec.multiplier * (q.settlement - previous.settlement)
         legs = _legs(held, target)
         _check_execution(legs, book)
+        fills = []
         for cid, delta, opening in legs:
             spec, q = by_id[cid], book[cid]
             variation += delta * spec.multiplier * (q.settlement - q.close)
-            fees += abs(delta) * (spec.open_fee_cents if opening else spec.close_fee_cents)
-            slippage += abs(delta) * spec.multiplier * spec.tick_cents * spec.slippage_ticks
+            fee = abs(delta) * (spec.open_fee_cents if opening else spec.close_fee_cents)
+            cost = abs(delta) * spec.multiplier * spec.tick_cents * spec.slippage_ticks
+            fees += fee
+            slippage += cost
+            fills.append(Fill(cid, "OPEN" if opening else "CLOSE", delta, q.close, fee, cost))
         equity += variation - fees - slippage
-        margin = 0
+        margin = maintenance = 0
         if target:
             cid, units = target
             spec, q = by_id[cid], _quote(book, cid)
             margin = _margin(spec, q.settlement, units, spec.initial_margin_bps)
+            maintenance = _margin(spec, q.settlement, units, spec.maintenance_margin_bps)
             # Also require funding at fill, not just after favorable settlement.
             at_close = equity - units * spec.multiplier * (q.settlement - q.close)
             if at_close < _margin(spec, q.close, units, spec.initial_margin_bps):
@@ -214,8 +241,56 @@ def run_event_accounting(
         if equity < margin:
             raise ValueError("insufficient settlement margin or equity")
         held = target
-        rows.append(Settlement(calendar[i], variation, fees, slippage, equity, margin, held))
+        values = calendar[i], variation, fees, slippage, equity, margin, held
+        rows.append(
+            DeliverySettlement(*values, maintenance, equity - margin, tuple(fills))
+            if detailed
+            else Settlement(*values)
+        )
     return tuple(rows)
+
+
+def _batch_fills(old, new, book, specs):
+    """Count contracts carried through the close on each side of the inventory."""
+    fills = []
+    for cid in dict.fromkeys(pos[0] for pos in (old, new) if pos):
+        before = old[1] if old and old[0] == cid else 0
+        after = new[1] if new and new[0] == cid else 0
+        carried = min(abs(before), abs(after)) if before * after > 0 else 0
+        closed, opened = abs(before) - carried, abs(after) - carried
+        quote, spec = _quote(book, cid), specs[cid]
+        if closed + opened > quote.volume or (
+            (after > before and not quote.can_buy) or (after < before and not quote.can_sell)
+        ):
+            raise ValueError("insufficient liquidity or blocked execution side")
+        cost = spec.tick_cents * spec.slippage_ticks * spec.multiplier
+        if closed:
+            fills.append(
+                Fill(
+                    cid,
+                    "CLOSE",
+                    closed if before < 0 else -closed,
+                    quote.close,
+                    closed * spec.close_fee_cents,
+                    closed * cost,
+                )
+            )
+        if opened:
+            fills.append(
+                Fill(
+                    cid,
+                    "OPEN",
+                    opened if after > 0 else -opened,
+                    quote.close,
+                    opened * spec.open_fee_cents,
+                    opened * cost,
+                )
+            )
+    return tuple(fills)
+
+
+def _reserve(notional, rate):
+    return -(-(abs(notional) * rate) // 10_000)
 
 
 def run_batch_accounting(
@@ -224,6 +299,7 @@ def run_batch_accounting(
     *,
     calendar: tuple[date, ...],
     initial_cash: int,
+    detailed: bool = False,
 ) -> tuple[Settlement, ...]:
     """Independent close-to-close decomposition; same target tape and cost rules."""
     by_id, books = _inputs(specs, sessions, calendar, initial_cash)
@@ -237,6 +313,8 @@ def run_batch_accounting(
         [0],
         [0],
     )
+    executions = [()]
+    reserves = [0]
     for i, (old, new) in enumerate(pairwise(positions), 1):
         book, previous = books[i], books[i - 1]
         # Independent split: yesterday's holdings until today's close, new holdings thereafter.
@@ -245,27 +323,21 @@ def run_batch_accounting(
             cid, units = old
             spec, q = by_id[cid], _quote(book, cid)
             pre = units * spec.multiplier * (q.close - _quote(previous, cid).settlement)
-            maintenance = _margin(spec, q.close, units, spec.maintenance_margin_bps)
+            maintenance = _reserve(units * spec.multiplier * q.close, spec.maintenance_margin_bps)
+        reserve = 0
         if new:
             cid, units = new
             spec, q = by_id[cid], _quote(book, cid)
-            post = units * spec.multiplier * (q.settlement - q.close)
-            required = _margin(spec, q.settlement, units, spec.initial_margin_bps)
-            required_close = _margin(spec, q.close, units, spec.initial_margin_bps)
-        legs = _legs(old, new)
-        _check_execution(legs, book)
-        fees.append(
-            sum(
-                abs(n) * (by_id[c].open_fee_cents if op else by_id[c].close_fee_cents)
-                for c, n, op in legs
-            )
-        )
-        costs.append(
-            sum(
-                abs(n) * by_id[c].multiplier * by_id[c].tick_cents * by_id[c].slippage_ticks
-                for c, n, _ in legs
-            )
-        )
+            exposure = units * spec.multiplier
+            post = exposure * (q.settlement - q.close)
+            required = _reserve(exposure * q.settlement, spec.initial_margin_bps)
+            required_close = _reserve(exposure * q.close, spec.initial_margin_bps)
+            reserve = _reserve(exposure * q.settlement, spec.maintenance_margin_bps)
+        fills = _batch_fills(old, new, book, by_id)
+        executions.append(fills)
+        reserves.append(reserve)
+        fees.append(sum(f.fee for f in fills))
+        costs.append(sum(f.slippage for f in fills))
         variations.append(pre + post)
         margins.append(required)
         close_margins.append(required_close)
@@ -286,8 +358,12 @@ def run_batch_accounting(
         if equities[i] < margins[i]:
             raise ValueError("insufficient settlement margin or equity")
     return tuple(
-        Settlement(*row)
-        for row in zip(calendar, variations, fees, costs, equities, margins, positions, strict=True)
+        DeliverySettlement(*row, reserves[i], equities[i] - margins[i], executions[i])
+        if detailed
+        else Settlement(*row)
+        for i, row in enumerate(
+            zip(calendar, variations, fees, costs, equities, margins, positions, strict=True)
+        )
     )
 
 
