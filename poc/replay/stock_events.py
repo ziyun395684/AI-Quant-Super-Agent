@@ -9,6 +9,7 @@ from poc.backtest.local_daily_close import close_ticks
 from poc.backtest.local_daily_constraints import classify_day, limit_prices
 from poc.data.local_daily import SHANGHAI
 from poc.replay.simulated_order_journal import SyntheticOrderIntent
+from poc.replay.stock_execution import require_intent
 from poc.replay.synthetic_matching import SyntheticFill
 from poc.research.lab_strategy import encode
 
@@ -25,7 +26,7 @@ class Rules:
     volume: int
 
 
-def _denial(intent, flag, volume, minimum, lots, day):
+def _denial(intent, flag, volume, minimum, lots, day, price):
     if not volume:
         return "SUSPENDED"
     if volume < minimum:
@@ -34,6 +35,10 @@ def _denial(intent, flag, volume, minimum, lots, day):
         return flag.value
     if intent.side == "SELL" and lots[0]["day"] >= day:
         return "T_PLUS_ONE"
+    if (intent.side == "BUY" and price > intent.limit_ticks) or (
+        intent.side == "SELL" and price < intent.limit_ticks
+    ):
+        return "LIMIT_PRICE"
     return None
 
 
@@ -64,7 +69,8 @@ def project_day(rules, sequence, previous, snapshot, last, decide, *, final):
         raise ValueError("missing or spurious stock intent")
     if order:
         intent = SyntheticOrderIntent(**pending)
-        reason = _denial(intent, flag, bar.volume_lots, rules.volume, lots, day)
+        require_intent(intent, rules.order_run, sequence - 1, bar.instrument, order)
+        reason = _denial(intent, flag, bar.volume_lots, rules.volume, lots, day, price)
         if not reason:
             delta = order
             fee = abs(order) * rules.fee + max(-order, 0) * rules.surcharge

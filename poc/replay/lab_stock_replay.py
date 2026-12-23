@@ -10,6 +10,7 @@ from uuid import uuid4
 from poc.data.synthetic_ohlcv import FrozenOHLCVStore
 from poc.replay.stock_checkpoint import Checkpoint, Lease, initialize, verify_prefix
 from poc.replay.stock_events import apply_day, compare, project_day, window
+from poc.replay.stock_execution import verify_execution
 from poc.replay.stock_gate import StockGate
 from poc.replay.stock_plan import load_plan
 from poc.replay.synthetic_runtime import SyntheticReplayRuntime
@@ -49,14 +50,16 @@ class StockReplay:
     def close(self):
         self.gate.close()
 
-    def _account(self, conn, fills):
+    def _account(self, conn, events, fills):
         self.runtime.verify_stock(
             conn, self.run_id, self.account_id, self.plan.rules.initial, self.plan.snapshots, fills
         )
 
+        verify_execution(conn, self.account_id, self.plan, events)
+
     def _verify(self, conn, cp):
         events, fills = verify_prefix(conn, cp, self.plan, target_units)
-        self._account(conn, fills)
+        self._account(conn, events, fills)
         return events, fills
 
     def claim(self, *, ttl=timedelta(seconds=60), fencing_token=None):
@@ -141,7 +144,7 @@ class StockReplay:
                 final=sequence == len(snapshots),
             )
             apply_day(tx, self.runtime, self.run_id, self.account_id, item, last, event, fill)
-            self._account(tx.conn, [*fills, fill])
+            self._account(tx.conn, [*events, event], [*fills, fill])
             cp.append(tx.conn, event)
         return True
 
