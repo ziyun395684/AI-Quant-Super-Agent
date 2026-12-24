@@ -1,0 +1,34 @@
+# Passive deployment only. Keep this separate from the controlled service and lab fixtures.
+name: aqs-t12-offline
+services:
+  inspect:
+    image: "sha256:${T12_OFFLINE_ID:?approved local offline image ID required}"
+    pull_policy: never
+    entrypoint: ["python", "-I", "-B", "scripts/t12_inspect.py"]
+    command: []
+    network_mode: none
+    read_only: true
+    restart: "no"
+    user: "10001:10001"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 192m
+    memswap_limit: 192m
+    cpus: 0.5
+    pids_limit: 24
+    logging:
+      driver: none
+    environment:
+      LAB_OFFLINE: "1"
+      AQS_PROFILE: LAB_OFFLINE
+      AQS_T12_LAB_VERIFY: openssl
+    volumes:
+      - {type: volume, source: config, target: /data, read_only: true, volume: {nocopy: true}}
+      - {type: volume, source: state, target: /var/lib/aqs-t12, read_only: true, volume: {nocopy: true}}
+      - {type: volume, source: registry, target: /etc/aqs-t12, read_only: true, volume: {nocopy: true}}
+      - {type: volume, source: inbox, target: /run/aqs-t12, read_only: true, volume: {nocopy: true}}
+volumes:
+  config: {external: true, name: aqs-local-console-data}
+  state: {external: true, name: aqs-t12-authority}
+  registry: {external: true, name: aqs-t12-registry}
+  inbox: {external: true, name: aqs-t12-inbox}

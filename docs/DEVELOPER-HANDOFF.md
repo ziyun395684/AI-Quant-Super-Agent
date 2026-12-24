@@ -1,6 +1,12 @@
 # AI Quant Super Agent — 开发接管检查点
 
-## 最新接管检查点（2026-12-24 T12 独立受控宿主，离线主审通过）
+## 最新接管检查点（2026-12-24 T12 本机 Docker 隔离部署通过）
+
+[主审与命令](../artifacts/v33/T12/deploy-261224-1931/FINAL.md) · [收据](../artifacts/v33/T12/deploy-261224-1931/result.json) · [独审](../artifacts/v33/T12/deploy-261224-1931/independent/REVIEW.md) · [运维说明](T12-CONTROLLED-HOST.md)
+
+本机离线检查容器已退出，重启仍只做元数据检查。原 8770 控制台保持退出，A02 配置和密钥未改动。准备了空账本卷、公钥和计量收件目录。合成签名仅在独立临时夹具使用。用户确认没有正式签发及计量接入，T12 REAL 继续 WAIT_EXT。禁止将实验镜像或合成身份用于真实请求。正式运行须另行核实构建、签发身份、出站过滤、独立计量、凭据版本和现场 X-01 等条件，取得新的明确授权。
+
+## 2026-12-24 T12 独立受控宿主，离线主审通过
 
 [主审与重放](../artifacts/v33/T12/host-261224-1901/FINAL.md) · [收据](../artifacts/v33/T12/host-261224-1901/result.json) · [独审](../artifacts/v33/T12/host-261224-1901/independent/REVIEW.md) · [部署及签署契约](T12-CONTROLLED-HOST.md)
 

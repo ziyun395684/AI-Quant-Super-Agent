@@ -4,11 +4,22 @@ from __future__ import annotations
 
 import re
 
-from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-
+from poc.model_gateway import _x02_lab_verify
 from poc.model_gateway.call_gate import CallRejected
 from poc.model_gateway.research_roles import ResearchRoleRejected, _encode, _load
+
+
+def _verify(key: bytes, signature: bytes, message: bytes) -> None:
+    if _x02_lab_verify.enabled():
+        return _x02_lab_verify.verify(key, signature, message)
+
+    from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+    try:
+        Ed25519PublicKey.from_public_bytes(key).verify(signature, message)
+    except (InvalidSignature, UnsupportedAlgorithm):
+        raise ValueError from None
 
 
 def verify_document(raw: bytes, public_key: str, purpose: str) -> dict:
@@ -28,12 +39,10 @@ def verify_document(raw: bytes, public_key: str, purpose: str) -> dict:
         if type(payload) is not dict or not re.fullmatch("[0-9a-f]{128}", signature):
             raise ValueError
         message = b"AQS.T12.v1\0" + purpose.encode("ascii") + b"\0" + _encode(payload)
-        Ed25519PublicKey.from_public_bytes(bytes.fromhex(public_key)).verify(
-            bytes.fromhex(signature), message
-        )
+        _verify(bytes.fromhex(public_key), bytes.fromhex(signature), message)
         return payload
     except (
-        InvalidSignature,
+        ImportError,
         TypeError,
         ValueError,
         ResearchRoleRejected,
