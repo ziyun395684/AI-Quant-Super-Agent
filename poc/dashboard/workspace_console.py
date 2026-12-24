@@ -18,6 +18,7 @@ from poc.dashboard.model_config_service import MODEL_CONFIG_PATH, build_model_co
 from poc.dashboard.workspace_library import Library, require_admin
 from poc.model_gateway._x02_loopback import offline
 from poc.model_gateway.connection_check import ConfigChanged, check_offline
+from poc.model_gateway.flash_preflight import inspect_saved
 from poc.model_gateway.role_model_config import (
     MODEL_CONFIG_FORMAT,
     PROVIDER_PRESETS,
@@ -30,6 +31,7 @@ from poc.security.workspace_accounts import (
     NOTICE_VERSION,
     AccountError,
     Accounts,
+    require_activation_support,
     validate_credentials,
 )
 from poc.security.workspace_vault import WorkspaceVault, create_vault
@@ -69,18 +71,34 @@ def _root(root):
     return root
 
 
-def initialize_workspace(root, username, password):
+def _new_workspace(root):
     root = _root(root)
     if root.exists():
         raise ValueError("请使用尚不存在的独立目录，禁止覆盖现有工作空间")
-    validate_credentials(username, password)
     root.mkdir(mode=0o700, parents=True)
     _safe(root, True)
     accounts = Accounts(root / "accounts.sqlite3")
     create_vault(root)
     Library(root / "library.sqlite3")
     (root / "owners").mkdir(mode=0o700)
-    return accounts.create_admin(username, password)
+    return accounts
+
+
+def initialize_workspace(root, username, password):
+    validate_credentials(username, password)
+    return _new_workspace(root).create_admin(username, password)
+
+
+def prepare_workspace(root):
+    require_activation_support()
+    return _new_workspace(root).prepare_admin()
+
+
+def activate_workspace(root, password):
+    root = _root(root)
+    _safe(root, True)
+    _safe(root / "accounts.sqlite3", False)
+    return Accounts(root / "accounts.sqlite3").activate_admin(password)
 
 
 def record_account_usage(root, event: UsageEvent) -> bool:
@@ -202,9 +220,22 @@ def _model_routes(app, root, accounts, library, auth):
     def snapshot(user, target):
         library.record(user, "查看模型配置", target["username"])
         settings = service(target)
+        agents = [{**item, "apiKeyHint": None} for item in settings.list_roles()]
+        for agent in agents:
+            # Offer a draft only. Never rewrite an existing configuration.
+            if agent["agentId"] == "A02" and not agent["configured"]:
+                agent.update(
+                    provider="deepseek",
+                    providerLabel=PROVIDER_PRESETS["deepseek"]["label"],
+                    baseUrl="https://api.deepseek.com",
+                    model="deepseek-flash",
+                    timeoutSeconds=30,
+                    maxTokens=256,
+                    enabled=False,
+                )
         return {
             "format": MODEL_CONFIG_FORMAT,
-            "agents": [{**item, "apiKeyHint": None} for item in settings.list_roles()],
+            "agents": agents,
             "providers": list(PROVIDER_PRESETS.values()),
             "secretsProtection": settings.secrets.protection,
         }
@@ -212,6 +243,42 @@ def _model_routes(app, root, accounts, library, auth):
     @app.get(MODEL_CONFIG_PATH)
     def roles(user=identity):
         return snapshot(user, user)
+
+    @app.get(_API + "/flash-preflight")
+    def flash_preflight(request: Request, user=identity):
+        if request.query_params:
+            raise HTTPException(400, "预检仅适用于本人已保存的 A02")
+        target = service(user)
+        key = target.secrets.root / "role-model-A02.secret"
+        if key.exists():
+            _safe(key, False)
+        summary = inspect_saved(target)
+        reasons = list(summary.get("reasons", []))
+        if summary.get("key_present") and not summary["version_record"]:
+            reasons.append("KEY_VERSION")
+        if summary.get("timeout_seconds", 0) > 30:
+            reasons.append("TIMEOUT")
+        if summary.get("model") not in (None, "deepseek-flash"):
+            reasons.append("MODEL")
+        library.record(user, "预检 A02 配置", user["username"])
+        return {
+            "configuration": "BLOCKED" if reasons else summary["configuration"],
+            "reasons": reasons,
+            **{
+                k: summary.get(k)
+                for k in (
+                    "version_record",
+                    "revision",
+                    "state",
+                    "real",
+                    "authorized",
+                    "fee_limit_minor",
+                    "key_validity",
+                    "pricing",
+                    "model_identity",
+                )
+            },
+        }
 
     @app.get(_API + "/admin/accounts/{account_id}/models")
     def read_account_models(account_id: str, user=identity):

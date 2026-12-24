@@ -163,6 +163,32 @@ def _run(host: Authority, command: str) -> dict:
         host.close_permit()
 
 
+def _revoke(host, layout):
+    # Revocation always commits first, independently of the dispatch lock.
+    revoked = host.stop()
+    if (
+        host.plan["schema"] != USER_SCHEMA
+        or host.record["phase"] != "PENDING"
+        or revoked["control"] != "STOPPING"
+    ):
+        return revoked
+    try:
+        # Only a fresh, idle worker may acknowledge the exact fence it just observed.
+        with worker_lock(layout) as owns_lock:
+            idle = Authority(layout, owns_lock)
+            try:
+                idle.load()
+                require(idle.previous == host.previous and idle.status() == revoked)
+                idle.app.confirm_single_service_stopped(
+                    idle._token("request"), fencing_token=revoked["fence"]
+                )
+                return idle.status()
+            finally:
+                idle.engine.dispose()
+    except Exception:  # noqa: BLE001 - busy, changed or unverifiable is never confirmed
+        return revoked
+
+
 def _execute(command, lab_root):
     require(command in COMMANDS)
     layout = Layout.locate(lab_root)
@@ -177,7 +203,9 @@ def _execute(command, lab_root):
             if command == "init":
                 return host.initialize(plan)
             host.load()
-            if command in ("stop", "status", "submit", "approve"):
+            if command == "stop":
+                return _revoke(host, layout)
+            if command in ("status", "submit", "approve"):
                 return getattr(host, command)()
             if command == "recover" and host.record["phase"] == "ARMING":
                 # A crash before READY never granted a dispatch permit.

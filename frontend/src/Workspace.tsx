@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { createRoot } from 'react-dom/client';
-import { ModelConfig } from './ModelConfigPanel';
+import { WorkspaceModels } from './WorkspaceModels';
 import { Accounts, AuditTrail, ModelOverview } from './WorkspaceAdmin';
 import { Board, DetailView, Editor } from './WorkspaceStrategies';
 import { ModelUsage } from './WorkspaceUsage';
@@ -153,7 +153,7 @@ function Console({ session, leave }: { session: Session; leave: () => void }) {
       {lost ? <p role="alert">暂时无法确认登录状态，请重新登录。</p>
         : creating ? <Editor session={session} cancel={back} saved={open}/>
         : detail ? <DetailView session={session} id={detail} back={back}/>
-        : menu === 'models' ? <ModelConfig request={session.request}/>
+        : menu === 'models' ? <WorkspaceModels session={session}/>
         : menu === 'usage' ? <ModelUsage session={session}/>
         : menu === 'mine' || (user.admin && menu === 'ranking')
           ? <Board session={session} admin={menu === 'ranking'} owner={owner} open={open}

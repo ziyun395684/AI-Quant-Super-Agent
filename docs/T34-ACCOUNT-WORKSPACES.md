@@ -2,7 +2,27 @@
 
 这是 A 方案的本机离线入口。每个账号有独立策略库、版本和角色配置。超级管理员可以查阅所有账号的研究记录和模型配置。注册界面明示可见范围，用户须主动勾选确认。管理员不能在此代改其他账号的策略或密钥，也无法从页面获取已保存的 API Key。
 
-## 本机首次启动
+## 已预留管理员的本机工作台
+
+2026-12-24 T12 已在当前 Windows 用户的 `%LOCALAPPDATA%\AQS\workspaces-dev` 初始化工作台。此处使用独立账号，旧 8770 的设置不自动迁移。已初始化的目录请保留，跳过下面的首次初始化步骤。
+
+1. 打开[本机工作台](http://127.0.0.1:8788/)，选择「注册账号」，阅读并确认管理员可见范围，创建个人账号。无需先激活管理员。
+2. 打开「模型配置」中 A02 的「配置」。核对 DeepSeek、`https://api.deepseek.com`、`deepseek-flash`、超时 30 秒和初始最大输出 256。只在本机输入框填写自己的 API Key，勾选「启用该角色模型」并保存。
+3. 点击「预检已保存的 A02」。显示“本机配置与密钥版本一致”即已完成本机登记。若提示某项缺失，请按提示重新保存。此操作不会连接服务商、判断密钥有效性或增加预算。不要将密钥、截图或授权文件发给他人。
+
+当前使用本机回环进程，没有设为开机启动。重启电脑后，如 8788 没有服务，在项目根目录的 PowerShell 前台运行以下命令。请先核对端口，避免重复启动或停止其他程序。
+
+```powershell
+$py = 'C:/Users/hbq/.conda/envs/p311/python.exe'
+$root = Join-Path $env:LOCALAPPDATA 'AQS/workspaces-dev'
+$env:LAB_OFFLINE = '1'
+$env:AQS_PROFILE = 'LAB_OFFLINE'
+& $py -I -B scripts/run_workspace_console.py --root $root serve --port 8788
+```
+
+首次预留使用 `prepare-admin`，仅支持全新目录和当前 Windows 用户的本机数据保护。若需要使用 `superadmin`，在原 Windows 用户的交互式终端设置同样的变量后执行 `& $py -I -B scripts/run_workspace_console.py --root $root activate-admin`，隐藏输入两遍自己的管理员密码。成功后许可失效，不能用它重置密码。不要把密码写入命令。已预留的账号没有默认登录口令。
+
+## 在其他全新目录交互式首次启动
 
 在仓库根目录的 PowerShell 终端中执行。使用项目已有的 p311 和前端依赖。首次初始化会在当前 Windows 用户的本地应用目录创建全新工作空间，要求该子目录此前不存在。请使用自己的操作系统账号，保管好工作空间和系统账户。
 

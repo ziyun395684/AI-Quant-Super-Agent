@@ -1,6 +1,14 @@
 # AI Quant Super Agent — 开发接管检查点
 
-## 最新接管检查点（2026-12-24 T12 账号模式，本机 DEV 通过）
+## 最新接管检查点（2026-12-24 T12 个人配置与宿主预检）
+
+[主审与命令](../artifacts/v33/T12/ready-261224-2123/FINAL.md) · [收据](../artifacts/v33/T12/ready-261224-2123/result.json) · [独立复核](../artifacts/v33/T12/ready-261224-2123/independent/REVIEW-V3.md)
+
+本机 8788 工作台已初始化，当前用户可自行注册并在 A02 保存个人密钥，见[本机操作](T34-ACCOUNT-WORKSPACES.md)。不要重复初始化或使用旧 8770 的配置卷。V3 无网络容器已退出。定向与受影响回归含浏览器及独审去重 321 项通过，原撤销确认失败已复验通过。
+
+T12 REAL 仍为 WAIT_EXT。用户未授权外发或付费。Windows 个人配置不会自动部署到 Linux，正式依赖、独立受保护账号供应、身份、受限网络及用量服务仍待现场核实。实际请求前重新核定价格和授权范围。不得用实验回环或旧批准代替。下一步仍为 T12，停止等待。
+
+## 上一检查点（2026-12-24 T12 账号模式，本机 DEV 通过）
 
 [主审与重放](../artifacts/v33/T12/byok-261224-2047/FINAL.md) · [收据](../artifacts/v33/T12/byok-261224-2047/result.json) · [宿主契约](T12-CONTROLLED-HOST.md) · [工作台说明](T34-ACCOUNT-WORKSPACES.md)
 

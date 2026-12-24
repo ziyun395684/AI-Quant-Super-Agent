@@ -1,0 +1,26 @@
+# Dedicated offline Host.2 inspection. Ephemeral inputs only. No real configuration mounts.
+name: aqs-t12-account-lab
+services:
+  inspect:
+    image: "${T12_ACCOUNT_LAB_ID:?full local sha256 image ID required}"
+    pull_policy: never
+    entrypoint: ["python", "-I", "-B", "scripts/t12_container_check.py"]
+    command: []
+    network_mode: none
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777
+    restart: "no"
+    user: "10001:10001"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 192m
+    memswap_limit: 192m
+    cpus: 0.5
+    pids_limit: 24
+    logging:
+      driver: none
+    environment:
+      LAB_OFFLINE: "1"
+      AQS_PROFILE: LAB_OFFLINE
+      AQS_T12_LAB_VERIFY: openssl

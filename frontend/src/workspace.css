@@ -136,6 +136,15 @@ dl { display: grid; grid-template-columns: auto 1fr; gap: .4rem 1rem; margin-top
 dt { color: var(--muted); }
 .model-card, .model-details, .model-card-top > div { min-width: 0; }
 .model-card input { max-width: 100%; }
+.flash-setup {
+  padding: 1rem 1.2rem; border-left: .25rem solid var(--accent);
+  margin-bottom: 1.2rem; display: grid; gap: .5rem; overflow-wrap: anywhere;
+}
+.flash-setup .bar { justify-content: space-between; }
+.flash-setup h2 { font-size: 1.08rem; margin: 0; }
+.flash-setup p { margin: 0; color: var(--muted); font-size: .92rem; }
+.flash-setup code, .flash-setup [role=status] { color: var(--accent); }
+.flash-setup [role=alert] { color: #ffaca1; }
 @media (max-width: 1080px) {
   .console { grid-template-columns: 11rem minmax(0,1fr); }
 }

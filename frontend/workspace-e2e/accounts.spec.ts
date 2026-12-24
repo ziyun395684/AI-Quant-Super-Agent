@@ -17,6 +17,59 @@ test.beforeEach(async ({ context, baseURL }) => {
     new URL(route.request().url()).origin === baseURL ? route.continue() : route.abort());
 });
 
+test('A02 本机引导、只读预检、陈旧结果和禁止调用', async ({ page }) => {
+  const id = randomUUID().slice(0, 8);
+  await page.setViewportSize({width: 1440, height: 940});
+  await page.goto('/');
+  await signIn(page, '注册账号').click();
+  await page.getByLabel('用户名', {exact:true}).fill('flash_' + id);
+  await page.getByLabel('密码', {exact:true}).fill('test-only-' + randomUUID());
+  await page.getByLabel('我已阅读并同意以上告知').check();
+  await signIn(page, '创建账号').click();
+  await signIn(page, '模型配置').click();
+  const a02 = page.getByRole('article', {name: /^A02/});
+  const guide = page.getByRole('region', {name:'DeepSeek Flash 配置引导'});
+  const verify = signIn(page, '预检已保存的 A02');
+  await a02.getByRole('button', {name:'配置', exact:true}).click();
+  await expect(a02.getByLabel('模型名称')).toHaveValue('deepseek-flash');
+  await expect(a02.getByLabel('API Base URL')).toHaveValue('https://api.deepseek.com');
+  await expect(a02.getByLabel(/超时/)).toHaveValue('30');
+  await verify.click();
+  await expect(guide.getByRole('status')).toContainText('尚未保存');
+  const checks: string[] = [];
+  page.on('request', req => {
+    const path = new URL(req.url()).pathname;
+    if (path.includes('/flash-preflight') || path.endsWith('/test') || path.includes('/completions')) {
+      checks.push(req.method() + ' ' + path);
+    }
+  });
+  await a02.getByLabel(/API 密钥/).fill('synthetic-test-' + id);
+  await a02.getByLabel('启用该角色模型').check();
+  await a02.getByRole('button', {name:'保存配置'}).click();
+  await expect(a02.getByText('密钥 已配置', {exact:true})).toBeVisible();
+  await expect(a02.getByLabel(/API 密钥/)).toHaveValue('');
+  await verify.click();
+  await expect(guide.getByRole('status')).toContainText('版本一致');
+  await expect(guide.getByRole('status')).toContainText('未授权真实调用');
+  expect(checks).toEqual(['GET /api/workspace/flash-preflight']);
+  await guide.scrollIntoViewIfNeeded();
+  await capture(page, 'flash-ready');
+  await page.setViewportSize({width:390, height:844});
+  await guide.scrollIntoViewIfNeeded();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  await capture(page, 'flash-narrow');
+  await a02.getByLabel(/超时/).fill('31');
+  await expect(guide.getByRole('status')).toHaveCount(0);
+  await a02.getByRole('button', {name:'保存配置'}).click();
+  await expect(a02.getByText(/修订 2/)).toBeVisible();
+  await verify.click();
+  await expect(guide.getByRole('status')).toContainText('30 秒以内');
+  await page.route('**/api/workspace/flash-preflight', route =>
+    route.fulfill({json:{configuration:'MATCH', authorized:true}}));
+  await verify.click();
+  await expect(guide.getByRole('alert')).toContainText('无法核实');
+});
+
 test('独立界面在切换账户时清空状态，管理员对比策略与访问模型概览', async ({ page }) => {
   const id = randomUUID().slice(0, 8);
   const alice = 'alpha_' + id;

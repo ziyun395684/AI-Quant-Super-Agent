@@ -13,6 +13,8 @@ import time
 from contextlib import closing, contextmanager
 from pathlib import Path
 
+from poc.security import model_secret_store
+
 NOTICE = (
     "超级管理员可以只读查看所有用户的策略完整代码、因子、参数、回测结果、"
     "AI 研究过程、研究经验与长期记忆、模型配置和用量统计。管理员查看操作会留存审计记录。"
@@ -27,6 +29,8 @@ _TTL = 3600
 _FAILURE_WINDOW = 60
 _KDF_STEPS = 600_000
 _UNAVAILABLE = "账号服务暂不可用"
+_ACTIVATION = "管理员未预留、已激活或当前 Windows 账号无法激活"
+_ADMIN = "superadmin"
 _INVALID_SESSION = "请重新登录"
 
 
@@ -54,6 +58,16 @@ def validate_credentials(username: str, password: str) -> bytes:
         return password.encode("utf-8")
     except UnicodeError:
         raise AccountError(400, "密码格式无效") from None
+
+
+def require_activation_support() -> None:
+    if not model_secret_store._dpapi_available():
+        raise AccountError(503, "预留管理员需要当前 Windows 用户的本机保护")
+
+
+def _bound_permit(uid: str, secret: bytes) -> bytes:
+    # Leading NUL cannot be supplied through normal password validation.
+    return b"\0AQS.workspace.admin.v1\0" + uid.encode("ascii") + secret
 
 
 def _derive(raw: bytes, salt: bytes) -> bytes:
@@ -174,6 +188,68 @@ class Accounts:
     def create_admin(self, username: str, password: str) -> dict:
         """CLI bootstrap only. Never expose this method as a registration option."""
         return self._create(username, password, admin=True)
+
+    def prepare_admin(self) -> dict:
+        """Offline Windows CLI only. The pending verifier cannot authenticate a password."""
+        require_activation_support()
+        with self._transaction(write=True) as db:
+            if db.execute("SELECT 1 FROM workspace_account LIMIT 1").fetchone():
+                raise AccountError(409, "管理员已经初始化")
+            uid, salt = secrets.token_hex(16), secrets.token_bytes(16)
+            material = _bound_permit(uid, secrets.token_bytes(32))
+            try:
+                encrypted = model_secret_store._dpapi_call(material, protect=True)
+            except (OSError, model_secret_store.SecretStoreError):
+                raise AccountError(503, _ACTIVATION) from None
+            db.execute(
+                "INSERT INTO workspace_account VALUES(?,?,1,?,?,NULL,NULL)",
+                (uid, _ADMIN, salt, _derive(material, salt)),
+            )
+            db.execute(
+                "CREATE TABLE workspace_activation ("
+                "account_id TEXT PRIMARY KEY REFERENCES workspace_account(id), permit BLOB NOT NULL)"
+            )
+            db.execute("INSERT INTO workspace_activation VALUES(?,?)", (uid, encrypted))
+            return {"id": uid, "username": _ADMIN, "admin": True}
+
+    def activate_admin(self, password: str) -> dict:
+        """Consume the current user's permit and replace the pending verifier atomically."""
+        require_activation_support()
+        raw = validate_credentials(_ADMIN, password)
+        with self._transaction(write=True) as db:
+            if not db.execute(
+                "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='workspace_activation'"
+            ).fetchone():
+                raise AccountError(409, _ACTIVATION)
+            row = db.execute(
+                """SELECT a.id,a.username,a.admin,a.salt,a.verifier,p.permit
+                   FROM workspace_account a JOIN workspace_activation p ON p.account_id=a.id
+                   WHERE a.admin=1 AND a.username=?""",
+                (_ADMIN,),
+            ).fetchone()
+            if not row or type(row["permit"]) is not bytes or not 1 <= len(row["permit"]) <= 4096:
+                raise AccountError(409, _ACTIVATION)
+            user = _user(row)
+            try:
+                material = model_secret_store._dpapi_call(row["permit"], protect=False)
+            except (OSError, model_secret_store.SecretStoreError):
+                raise AccountError(403, _ACTIVATION) from None
+            if not (
+                len(material) == len(_bound_permit(user["id"], bytes(32)))
+                and material.startswith(_bound_permit(user["id"], b""))
+                and type(row["salt"]) is type(row["verifier"]) is bytes
+                and hmac.compare_digest(_derive(material, row["salt"]), row["verifier"])
+            ):
+                raise AccountError(403, _ACTIVATION)
+            salt = secrets.token_bytes(16)
+            db.execute(
+                "UPDATE workspace_account SET salt=?,verifier=? WHERE id=?",
+                (salt, _derive(raw, salt), user["id"]),
+            )
+            db.execute("DELETE FROM workspace_activation WHERE account_id=?", (user["id"],))
+            db.execute("DELETE FROM workspace_session WHERE account_id=?", (user["id"],))
+            db.execute("DELETE FROM workspace_failure WHERE username=?", (_ADMIN,))
+            return user
 
     def register(self, username: str, password: str, accepted: bool, version: str) -> dict:
         if accepted is not True or type(version) is not str or version != NOTICE_VERSION:

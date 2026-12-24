@@ -1,0 +1,10 @@
+# Merge with compose.yaml for Host.2 only. Never mount the legacy console or a workspace.
+# Use one independently provisioned and preserved authority for the approved owner.
+name: aqs-t12-account
+volumes:
+  config:
+    external: true
+    name: "aqs-t12-account-${T12_OWNER_ID:?one approved account required}"
+  state:
+    external: true
+    name: "aqs-t12-ledger-${T12_OWNER_ID:?one approved account required}"

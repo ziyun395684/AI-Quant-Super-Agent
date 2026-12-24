@@ -9,13 +9,20 @@ import os
 import subprocess
 import sys
 import tempfile
+import warnings
 from pathlib import Path
 
 _PROJECT = Path(__file__).resolve().parents[1]
 if __name__ == "__main__":
     sys.path.insert(0, str(_PROJECT))
 
-from poc.dashboard.workspace_console import create_workspace, initialize_workspace, sync_usage
+from poc.dashboard.workspace_console import (
+    activate_workspace,
+    create_workspace,
+    initialize_workspace,
+    prepare_workspace,
+    sync_usage,
+)
 from poc.model_gateway._x02_loopback import offline
 from poc.model_gateway.call_gate import CallRejected
 from poc.security.workspace_accounts import AccountError
@@ -51,6 +58,8 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     create = commands.add_parser("init-admin")
     create.add_argument("--username", required=True)
+    commands.add_parser("prepare-admin")
+    commands.add_parser("activate-admin")
     sync = commands.add_parser("sync-usage")
     sync.add_argument("--lab-root", type=Path, required=True)
     serve = commands.add_parser("serve")
@@ -65,12 +74,24 @@ def main():
             inserted = sync_usage(args.root, args.lab_root)
             print("已记录合成用量" if inserted else "已同步，无新增用量")
             return
-        if args.command == "init-admin":
+        if args.command == "prepare-admin":
+            prepare_workspace(args.root)
+            print(
+                "已预留 superadmin。普通用户可直接注册。管理员需在本机执行 activate-admin 自设密码。"
+            )
+            return
+        if args.command in ("init-admin", "activate-admin"):
             if not sys.stdin.isatty():
                 parser.error("请在本机交互终端初始化管理员")
-            password = getpass.getpass("管理员密码（12 至 128 个字符） ")
-            if getpass.getpass("再次输入密码 ") != password:
-                parser.error("两次输入不一致")
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", getpass.GetPassWarning)
+                password = getpass.getpass("管理员密码（12 至 128 个字符） ")
+                if getpass.getpass("再次输入密码 ") != password:
+                    parser.error("两次输入不一致")
+            if args.command == "activate-admin":
+                activate_workspace(args.root, password)
+                print("superadmin 已激活，一次性许可已失效。")
+                return
             initialize_workspace(args.root, args.username, password)
             print("独立管理员已创建，未导入旧控制台数据。")
             return
@@ -94,6 +115,8 @@ def main():
         parser.error(str(exc))
     except CallRejected:
         parser.error("尚无可核实的已停止账号宿主用量")
+    except (EOFError, getpass.GetPassWarning):
+        parser.error("需要本机可隐藏输入的终端")
     except (OSError, ValueError):
         parser.error("请检查本机目录、账户初始化状态及前端构建。初始化必须使用全新目录。")
 
