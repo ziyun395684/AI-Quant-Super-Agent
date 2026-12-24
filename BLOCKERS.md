@@ -1,5 +1,11 @@
 # 阻塞及风险台账
 
+## 2026-12-24 · T12 正式依赖和本机断网部署已完成
+
+[部署与安全复核](artifacts/v33/T12/host-261224-2224/FINAL.md)确认五个 Linux wheel、独审清单和正式镜像均已就绪。本机四个专属卷已创建，待命宿主只读且断网。历史材料缺口不再阻塞构建。
+
+现为 `T12 | X-02 | SIGNED_CUSTODY_ROUTE_AND_FRESH_AUTH_REQUIRED`。当前账号无受保护的正式登记及安装签收，卷仍为空。需受信用户与系统身份核准实际供应，另核受限出口、停止通路、执行环境、费率与当次授权。真实调用 NOT_RUN，预算零。不要重复配置工作台 A02。
+
 ## 2026-12-24 · T12 管理员 A02 已登记，正式构建与现场待核
 
 本人已完成 A02 设置，[两次只读复核](artifacts/v33/T12/precall-261224-2158/main/current-account.log)匹配，无需再次提交凭据。临时账号交接与受限回环已验。正式构建缺少[五个受审 Linux wheel 和独立清单摘要](artifacts/v33/T12/precall-261224-2158/main/wheel-final.log)。基础镜像为 CPython 3.11.18、glibc 2.41、amd64。

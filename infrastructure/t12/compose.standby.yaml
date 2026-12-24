@@ -1,0 +1,41 @@
+# Local, disconnected controlled host. Its only action is a read-only status query.
+# External volumes must already have been provisioned and verified for this account.
+name: aqs-t12-standby
+services:
+  host:
+    image: "sha256:${T12_LOCAL_SHA256:?approved full local image ID without prefix required}"
+    pull_policy: never
+    entrypoint: ["python", "-I", "-B", "scripts/t12_host.py"]
+    command: ["status"]
+    restart: "no"
+    network_mode: none
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 256m
+    memswap_limit: 256m
+    cpus: 0.5
+    pids_limit: 32
+    logging:
+      driver: none
+    environment:
+      AQS_PROFILE: CONTROLLED_HOST
+    volumes:
+      - {type: volume, source: config, target: /data, read_only: true, volume: {nocopy: true}}
+      - {type: volume, source: state, target: /var/lib/aqs-t12, read_only: true, volume: {nocopy: true}}
+      - {type: volume, source: registry, target: /etc/aqs-t12, read_only: true, volume: {nocopy: true}}
+      - {type: volume, source: inbox, target: /run/aqs-t12, read_only: true, volume: {nocopy: true}}
+volumes:
+  config:
+    external: true
+    name: "aqs-t12-account-${T12_OWNER_ID:?one approved account required}"
+  state:
+    external: true
+    name: "aqs-t12-ledger-${T12_OWNER_ID:?one approved account required}"
+  registry:
+    external: true
+    name: "aqs-t12-registry-${T12_OWNER_ID:?one approved account required}"
+  inbox:
+    external: true
+    name: "aqs-t12-inbox-${T12_OWNER_ID:?one approved account required}"
