@@ -714,3 +714,94 @@ def test_v33_t09_explicit_mock_and_deterministic_roles(v33_t09_host):
     for role in (AgentId.A03, AgentId.A05, AgentId.A06, AgentId.A07, AgentId.A08):
         with pytest.raises(ResearchRoleRejected):
             replace(request, role=role)
+
+
+# X-01 offline guards. The live loopback run is separate from this suite.
+@pytest.fixture
+def v33_t12_host(tmp_path, monkeypatch):
+    from scripts._x01_loopback import SYNTHETIC_REF
+    from scripts.t12_x01_probe import Host
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("offline guard tried socket or secret access")
+
+    monkeypatch.setattr("socket.socket.connect", forbidden)
+    monkeypatch.setattr(LocalModelSecretStore, "get", forbidden)
+    sends = []
+
+    def fixture(request, payload):
+        sends.append(request.intent_key)
+        return json.dumps({"ref": SYNTHETIC_REF}).encode(), 10, 4
+
+    host = Host(tmp_path, {"A01": 41001, "A04": 41004}, fixture)
+    try:
+        yield host, sends
+    finally:
+        host.close()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "actor",
+        "endpoint",
+        "permission_version",
+        "model",
+        "lease",
+        "purpose",
+        "price_version",
+        "approval_id",
+    ],
+)
+def test_v33_t12_binding(v33_t12_host, change):
+    from dataclasses import replace
+
+    from poc.model_gateway.call_gate import CallRejected
+    from poc.security.paid_call import PaidCallRejected
+
+    host, sends = v33_t12_host
+    plan = host.plan("guard")
+    forged = replace(plan.call, **{change: None if change == "approval_id" else "unapproved"})
+    with pytest.raises((CallRejected, PaidCallRejected)):
+        host.gate.invoke(forged, plan.payload)
+    assert not sends and host.gate.recorded_result(plan.call) is None
+    assert host.snapshot()["accounts_zero"]
+
+
+def test_v33_t12_settlement_and_replay(v33_t12_host):
+    host, sends = v33_t12_host
+    plan = host.plan("control")
+    first = host.invoke(plan)
+    assert first.model_source == "TEST_TRANSPORT" and host.invoke(plan) == first
+    assert sends == [plan.call.intent_key]
+    assert host.gate.recorded_result(plan.call).state == "SETTLED"
+    assert host.snapshot()["accounts_zero"]
+
+
+@pytest.mark.parametrize("change", ["stop", "revoked"])
+def test_v33_t12_pre_dispatch(v33_t12_host, change):
+    host, sends = v33_t12_host
+    plan = host.plan("cancel")
+    assert host.gate.reserve(plan.call, plan.payload).state == "RESERVED"
+    if change == "stop":
+        host.stop()
+    else:
+        host.revoke(plan)
+    assert host.gate.dispatch(plan.call, plan.payload).state == "CANCELLED"
+    assert not sends and host.snapshot()["accounts_zero"]
+
+
+@pytest.mark.parametrize("code", [301, 302, 303, 307, 308, 401, 500])
+def test_v33_t12_no_redirects_or_http_retries(code):
+    from scripts._x01_loopback import checked_response
+
+    with pytest.raises(ValueError, match="refused"):
+        checked_response(code, b"{}")
+
+
+def test_v33_t12_isolated_fixture_requires_offline(monkeypatch):
+    from scripts.t12_x01_probe import offline
+
+    monkeypatch.setenv("LAB_OFFLINE", "0")
+    with pytest.raises(ValueError):
+        offline()

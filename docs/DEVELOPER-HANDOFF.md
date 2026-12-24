@@ -1,6 +1,14 @@
 # AI Quant Super Agent — 开发接管检查点
 
-## 最新接管检查点（2026-12-24 T41-FIX1，离线 DEV 内部通过，待主审）
+## 最新接管检查点（2026-12-24 T12 X-01，内部通过，待主审）
+
+[T12 交接](../artifacts/v33/AUTO-HOST32/T12-X01/BATCH.md) · [收据](../artifacts/v33/T12/x01-261224-0856/result.json) · [实机记录](../artifacts/v33/T12/x01-261224-0856/host/report.json) · [独立复核](../artifacts/v33/T12/x01-261224-0856/independent/REVIEW.md)
+
+仅在 LAB_OFFLINE 下核验本机合成出口。两次独立实测每次均有 4 笔零费用结算、2 次取消和 2 次 UNKNOWN。重定向未跟随，停机后无新增收件。定向 19 和受影响回归 216 项通过。真实模型、数据、费用及 X-02 均未启用。整卡 REAL / WAIT_EXT，T18 保持关闭。等待主审，不自动接续 T29、T32。
+
+T41 的工具验收保留于原版本。本次新增脚本及变更测试等使旧工程证据不适用于当前输入，未重签。保留 B12 和既往诊断上限。
+
+## 历史接管检查点（2026-12-24 T41-FIX1，离线 DEV 内部通过，待主审）
 
 [主审 F01](../artifacts/v33/REVIEW-8892bd3/REVIEW.md) 已按受控输入清单和内容双重核验修复。原样复现 3 通过、1 失败。开发独立副本 13 个修改和 8 个删除均拒绝，恢复后通过。最终提交验收入口见[本轮交接](../artifacts/v33/AUTO-T41/T41-FIX1/BATCH.md)、[新收据](../artifacts/v33/T41/fix1-261224-0216/result.json)及[操作手册](AUTONOMOUS-RESEARCH-RUNBOOK.md)。须使用完整干净检出及配套本地证据。
 
