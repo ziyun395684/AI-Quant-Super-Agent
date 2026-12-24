@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client';
 import { ModelConfig } from './ModelConfigPanel';
 import { Accounts, AuditTrail, ModelOverview } from './WorkspaceAdmin';
 import { Board, DetailView, Editor } from './WorkspaceStrategies';
+import { ModelUsage } from './WorkspaceUsage';
 import { Session, getNotice, signIn, message, type Notice, type User } from './workspaceApi';
 import './style.css';
 import './workspace.css';
@@ -88,9 +89,9 @@ function Entry({ enter, status }: { enter: (result: Awaited<ReturnType<typeof si
   </main>;
 }
 
-type Menu = 'mine' | 'models' | 'ranking' | 'accounts' | 'audit';
+type Menu = 'mine' | 'models' | 'usage' | 'ranking' | 'accounts' | 'audit';
 const labels: Record<Menu,string> = {
-  mine: '我的策略', models: '模型配置', ranking: '策略排行', accounts: '用户研究', audit: '访问审计',
+  mine: '我的策略', models: '模型配置', usage: '模型用量', ranking: '策略排行', accounts: '用户研究', audit: '访问审计',
 };
 
 function Console({ session, leave }: { session: Session; leave: () => void }) {
@@ -98,7 +99,7 @@ function Console({ session, leave }: { session: Session; leave: () => void }) {
   const [menu, setMenu] = useState<Menu>(user.admin ? 'ranking' : 'mine');
   const [detail, setDetail] = useState('');
   const [creating, setCreating] = useState(false);
-  const [account, setAccount] = useState<User>();
+  const [account, setAccount] = useState<{user: User; view: 'models' | 'usage'}>();
   const [owner, setOwner] = useState('');
   const [visit, setVisit] = useState(0);
   const [lost, setLost] = useState(false);
@@ -145,7 +146,7 @@ function Console({ session, leave }: { session: Session; leave: () => void }) {
       </div>
     </header>
     <nav aria-label="工作台导航">
-      <div><p className="kicker">个人空间</p>{items(['mine','models'])}</div>
+      <div><p className="kicker">个人空间</p>{items(['mine','models','usage'])}</div>
       {user.admin && <div><p className="kicker">平台管理</p>{items(['ranking','accounts','audit'])}</div>}
     </nav>
     <main key={visit}>
@@ -153,12 +154,15 @@ function Console({ session, leave }: { session: Session; leave: () => void }) {
         : creating ? <Editor session={session} cancel={back} saved={open}/>
         : detail ? <DetailView session={session} id={detail} back={back}/>
         : menu === 'models' ? <ModelConfig request={session.request}/>
+        : menu === 'usage' ? <ModelUsage session={session}/>
         : menu === 'mine' || (user.admin && menu === 'ranking')
           ? <Board session={session} admin={menu === 'ranking'} owner={owner} open={open}
             create={() => setCreating(true)} />
         : user.admin && menu === 'accounts'
-          ? account ? <ModelOverview session={session} account={account} back={back}/>
-          : <Accounts session={session} show={setAccount} strategies={name => navigate('ranking',name)}/>
+          ? account?.view === 'models' ? <ModelOverview session={session} account={account.user} back={back}/>
+          : account?.view === 'usage' ? <ModelUsage session={session} inspect={account.user} back={back}/>
+          : <Accounts session={session} show={(user,view) => setAccount({user,view})}
+            strategies={name => navigate('ranking',name)}/>
         : user.admin && menu === 'audit' ? <AuditTrail session={session}/> : null}
     </main>
   </div>;

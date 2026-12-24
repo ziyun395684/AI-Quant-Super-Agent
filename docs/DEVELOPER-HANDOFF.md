@@ -1,6 +1,12 @@
 # AI Quant Super Agent — 开发接管检查点
 
-## 最新接管检查点（2026-12-24 T34 多用户研究工作台，本机 DEV 通过）
+## 最新接管检查点（2026-12-24 T12 账号模式，本机 DEV 通过）
+
+[主审与重放](../artifacts/v33/T12/byok-261224-2047/FINAL.md) · [收据](../artifacts/v33/T12/byok-261224-2047/result.json) · [宿主契约](T12-CONTROLLED-HOST.md) · [工作台说明](T34-ACCOUNT-WORKSPACES.md)
+
+Host.2 绑定用户单次签署和系统独立校验，按冻结方式估算或另验独立账单。原单用户 Host.1 不自动切换。已完成账号工作台用量隔离、只读审计、未知费用保留与幂等补记。866 项去重通过。未部署新镜像、迁移 8770 配置或使用真实服务。独立计量和四方签发不再是新账号模式的前置项。T12 REAL 等待现场条件及新的明确授权，停在此处。
+
+## 2026-12-24 T34 多用户研究工作台，本机 DEV 通过
 
 [启动说明](T34-ACCOUNT-WORKSPACES.md) · [主审与命令](../artifacts/v33/T34/accounts-261224-2018/FINAL.md) · [收据](../artifacts/v33/T34/accounts-261224-2018/result.json) · [独审](../artifacts/v33/T34/accounts-261224-2018/independent/REVIEW.md)
 

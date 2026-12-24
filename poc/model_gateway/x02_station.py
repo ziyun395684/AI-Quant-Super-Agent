@@ -4,16 +4,20 @@ from __future__ import annotations
 
 import os
 import time
+from collections.abc import Callable
 from contextlib import nullcontext
 from pathlib import Path
 
 from poc.model_gateway.call_gate import CallRejected
+from poc.model_gateway.usage import UsageEvent
 from poc.model_gateway.x02_authority import Authority, worker_lock
 from poc.model_gateway.x02_channel import open_channel
-from poc.model_gateway.x02_host import ConfiguredProbe
+from poc.model_gateway.x02_host import USAGE_BASIS, ConfiguredProbe, read_final_usage
 from poc.model_gateway.x02_meter import SignedMeter
 from poc.model_gateway.x02_registration import (
+    USER_SCHEMA,
     Layout,
+    instant,
     make_plan,
     recheck,
     request_for,
@@ -22,6 +26,41 @@ from poc.model_gateway.x02_registration import (
 )
 
 COMMANDS = ("init", "submit", "approve", "execute", "status", "stop", "recover", "audit")
+
+
+def account_usage(*, lab_root: Path | None = None) -> UsageEvent:
+    """Trusted projection for a host-side worker. No model/secret/dispatch operations."""
+    try:
+        layout = Layout.locate(lab_root)
+        layout.validate()
+        with worker_lock(layout) as owns_lock:
+            host = Authority(layout, owns_lock)
+            try:
+                host.load()
+                require(host.plan["schema"] == USER_SCHEMA and host.record["phase"] == "CLAIMED")
+                require(host.control.snapshot().status == "STOPPED")
+                host.verify()
+                req = request_for(host.plan, host.record["id"])
+                target = snapshot(host.plan)
+                with host.engine.connect() as conn:
+                    conn.exec_driver_sql("BEGIN")
+                    host.check_approval(conn, req)
+                    timestamp, counts = read_final_usage(conn, req, target)
+                return UsageEvent(
+                    host.plan["run"],
+                    host.registry["account_id"],
+                    instant(timestamp).date().isoformat(),
+                    target.source,
+                    req.model,
+                    req.role,
+                    req.stage,
+                    target.flash_rates,
+                    *counts,
+                )
+            finally:
+                host.engine.dispose()
+    except Exception:  # noqa: BLE001 - the worker must never disclose raw host exceptions
+        raise CallRejected("no verified account usage available") from None
 
 
 def _run(host: Authority, command: str) -> dict:
@@ -40,9 +79,12 @@ def _run(host: Authority, command: str) -> dict:
     with host.engine.connect() as conn:
         conn.exec_driver_sql("BEGIN")
         host.check_approval(conn, req)
+    account = host.plan["schema"] == USER_SCHEMA
+    estimate_only = target.basis == USAGE_BASIS
+    require(command != "audit" or not estimate_only)
     meter = (
         None
-        if command == "recover"
+        if command == "recover" or estimate_only
         else SignedMeter(
             host.layout.inbox / "meter",
             host.registry["keys"]["meter"],
@@ -60,14 +102,14 @@ def _run(host: Authority, command: str) -> dict:
         return open_channel(target, min(seconds, remaining()))
 
     probe = ConfiguredProbe(
-        host.layout.service(),
+        host.layout.service(host.registry),
         target,
         host.control,
         host.approvals,
         host.budget,
         policy=host.policy,
         channel=connect,
-        meter=read_meter,
+        meter=None if estimate_only else read_meter,
         stop=host.stop_on_unknown,
     )
     if command == "audit":
@@ -93,6 +135,8 @@ def _run(host: Authority, command: str) -> dict:
     host.busy = True
     try:
         outcome = probe.run(req, recover=command == "recover")
+        if account:
+            outcome["metering"] = host.plan["user_authorization"]["metering"]
         return {
             k: outcome[k]
             for k in (
@@ -100,6 +144,9 @@ def _run(host: Authority, command: str) -> dict:
                 "source",
                 "outcome",
                 "actual_minor",
+                "metering",
+                "estimated_micro_fen",
+                "budget_minor",
                 "service_id",
                 "input_tokens",
                 "output_tokens",
@@ -141,11 +188,31 @@ def _execute(command, lab_root):
             host.engine.dispose()
 
 
-def execute(command: str, *, lab_root: Path | None = None) -> dict:
+def execute(
+    command: str,
+    *,
+    lab_root: Path | None = None,
+    usage_sink: Callable[[UsageEvent], object] | None = None,
+) -> dict:
     """Reject malformed or inaccessible local state without disclosing protected details."""
     try:
-        return _execute(command, lab_root)
+        result = _execute(command, lab_root)
     except Exception:  # noqa: BLE001 - external service boundary, suppress protected input
         raise CallRejected(
             "T12 host declined the operation; check status before recovery"
         ) from None
+    # The host releases its permit and worker lock before invoking the local projection.
+    # A failed write must never change a settled outcome or trigger another dispatch.
+    if (
+        command in {"execute", "recover"}
+        and "metering" in result
+        and result["state"] in {"SETTLED", "UNKNOWN"}
+        and usage_sink is not None
+    ):
+        try:
+            usage_sink(account_usage(lab_root=lab_root))
+        except Exception:  # noqa: BLE001 - keep storage errors separate from dispatch outcomes
+            result["usage_sync"] = "PENDING"
+        else:
+            result["usage_sync"] = "RECORDED"
+    return result

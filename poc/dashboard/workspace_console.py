@@ -23,6 +23,7 @@ from poc.model_gateway.role_model_config import (
     PROVIDER_PRESETS,
     ModelConfigRejected,
 )
+from poc.model_gateway.usage import UsageEvent, example
 from poc.security.model_secret_store import LocalModelSecretStore, SecretStoreError
 from poc.security.workspace_accounts import (
     NOTICE,
@@ -80,6 +81,28 @@ def initialize_workspace(root, username, password):
     Library(root / "library.sqlite3")
     (root / "owners").mkdir(mode=0o700)
     return accounts.create_admin(username, password)
+
+
+def record_account_usage(root, event: UsageEvent) -> bool:
+    """Receive only a local worker's verified projection, never an HTTP payload."""
+    root = _root(root)
+    _safe(root, True)
+    for name in ("accounts.sqlite3", "library.sqlite3"):
+        _safe(root / name, False)
+    Accounts(root / "accounts.sqlite3").get_user(event.owner)
+    return Library(root / "library.sqlite3").record_usage(event)
+
+
+def sync_usage(root, host_root: Path) -> bool:
+    """Offline recovery cannot select a live host or submit unverified amounts."""
+    from poc.model_gateway.x02_station import account_usage
+
+    if not isinstance(host_root, Path):
+        raise TypeError("需要隔离测试宿主")
+    event = account_usage(lab_root=host_root)
+    if event.source != "TEST_TRANSPORT":
+        raise ValueError("仅允许测试宿主")
+    return record_account_usage(root, event)
 
 
 def _unique(pairs):
@@ -257,6 +280,21 @@ def create_workspace(root, *, dist=None, runner=None):
     @app.get(_API + "/me")
     def me(user=identity):
         return user
+
+    @app.get(_API + "/usage")
+    def usage(user=identity):
+        return library.usage(user, user)
+
+    @app.post(_API + "/usage/example")
+    def example_usage(request: Request, user=identity):
+        _body(request)
+        library.record_usage(example(user["id"]))
+        return library.usage(user, user)
+
+    @app.get(_API + "/admin/accounts/{account_id}/usage")
+    def account_usage(account_id: str, user=identity):
+        require_admin(user)
+        return library.usage(user, accounts.get_user(account_id))
 
     @app.get(_API + "/strategies")
     def mine(user=identity):

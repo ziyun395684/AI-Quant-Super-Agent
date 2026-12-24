@@ -16,6 +16,8 @@ class Role(StrEnum):
     HUMAN_ADMIN = "human_admin"
     COMMANDER = "commander"
     SPECIALIST = "specialist"
+    # No ambient rights. Only the isolated T12 host accepts a scoped readiness proof.
+    T12_SYSTEM = "t12_system"
 
 
 class Action(StrEnum):

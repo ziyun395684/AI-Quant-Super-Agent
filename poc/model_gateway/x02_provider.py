@@ -1,7 +1,7 @@
 """One bounded exchange on a trusted host's already connected, exclusive channel.
 
-The host owns endpoint identity, credentials, one-shot dispatch and independent
-metering. This module has no connection factory, proxy lookup or retry path.
+The host owns endpoint identity, credentials, one-shot dispatch and metering mode.
+This module has no connection factory, proxy lookup or retry path.
 """
 
 from __future__ import annotations
@@ -144,11 +144,20 @@ def _check_usage(usage: dict, request: CallRequest, meter: dict) -> None:
 
 
 def verify_reply(
-    raw: bytes, request: CallRequest, meter: dict, *, flash_rates: FlashRates | None = None
+    raw: bytes,
+    request: CallRequest,
+    meter: dict | None,
+    *,
+    flash_rates: FlashRates | None = None,
+    estimate_only: bool = False,
 ) -> dict:
     """Bind the exact wire reply to the host's meter, keeping invalid decisions billable."""
     try:
-        _require(type(raw) is bytes and 0 < len(raw) <= RESPONSE_BYTES and type(meter) is dict)
+        _require(type(raw) is bytes and 0 < len(raw) <= RESPONSE_BYTES)
+        _require(
+            (estimate_only is False and type(meter) is dict)
+            or (estimate_only is True and meter is None and request.model in FLASH_MODELS)
+        )
         sent = build_request(request.model, request.max_output_tokens)
         _require(request.role == "A02" and request.attempt == 1)
         _require(request.message_digest == digest(sent))
@@ -161,20 +170,36 @@ def verify_reply(
             value = obj.pop(name, None)
             _require(value is None or re.fullmatch(r"[a-zA-Z0-9._:-]{1,96}", value))
         usage = obj.pop("usage")
+        binding = {
+            "intent": request.intent_key,
+            "request_digest": request.message_digest,
+            "response_digest": digest(raw),
+            "service_id": service_id,
+        }
         detail = {}
         if request.model in FLASH_MODELS:
             _require(
                 type(flash_rates) is FlashRates
                 and request.price_version == flash_rates.version
                 and request.endpoint == FLASH_ENDPOINT
-                and meter["charge_basis"] == FLASH_BASIS
             )
-            detail = flash_rates.check(usage, meter)
-            _require(_counter(meter["input_tokens"], request.max_input_tokens))
-            _require(_counter(meter["output_tokens"], request.max_output_tokens))
+            if estimate_only:
+                facts = {
+                    **binding,
+                    **flash_rates.estimate(usage),
+                    "charge_basis": "PROVIDER_USAGE",
+                    "actual_minor": None,
+                }
+            else:
+                _require(meter["charge_basis"] == FLASH_BASIS)
+                detail = flash_rates.check(usage, meter)
+                facts = meter
+            _require(_counter(facts["input_tokens"], request.max_input_tokens))
+            _require(_counter(facts["output_tokens"], request.max_output_tokens))
         else:
             _require(flash_rates is None and request.endpoint != FLASH_ENDPOINT)
             _check_usage(usage, request, meter)
+            facts = meter
         choices = obj.pop("choices")
         _require(not obj and type(choices) is list and len(choices) == 1)
         choice = choices[0]
@@ -186,23 +211,21 @@ def verify_reply(
             _require(message.pop("reasoning_content", None) in (None, ""))
         _require(message.pop("refusal", None) is None and message.pop("annotations", []) == [])
         text = message.pop("content").encode()
-        _require(not message and len(text) <= OUTPUT_BYTES and (not text or meter["output_tokens"]))
-        _require(_counter(meter["actual_minor"], 2**63 - 1))
-        _require(re.fullmatch("[A-Z0-9_]{1,64}", meter["charge_basis"]))
-        _require(
-            meter
-            == {
-                "intent": request.intent_key,
-                "request_digest": request.message_digest,
-                "response_digest": digest(raw),
-                "service_id": service_id,
-                "input_tokens": meter["input_tokens"],
-                "output_tokens": meter["output_tokens"],
-                "actual_minor": meter["actual_minor"],
-                "charge_basis": meter["charge_basis"],
-                **detail,
-            }
-        )
+        _require(not message and len(text) <= OUTPUT_BYTES and (not text or facts["output_tokens"]))
+        if not estimate_only:
+            _require(_counter(meter["actual_minor"], 2**63 - 1))
+            _require(re.fullmatch("[A-Z0-9_]{1,64}", meter["charge_basis"]))
+            _require(
+                meter
+                == {
+                    **binding,
+                    "input_tokens": meter["input_tokens"],
+                    "output_tokens": meter["output_tokens"],
+                    "actual_minor": meter["actual_minor"],
+                    "charge_basis": meter["charge_basis"],
+                    **detail,
+                }
+            )
     except (
         AttributeError,
         KeyError,
@@ -217,7 +240,7 @@ def verify_reply(
     except ResearchRoleRejected:
         decision = None
     return {
-        **meter,
+        **facts,
         "request_binding": CallReference.from_request(request).request_hash,
         "content_digest": digest(text),
         "decision": decision,

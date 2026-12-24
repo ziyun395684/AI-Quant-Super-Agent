@@ -183,6 +183,10 @@ test('本机合成研究归档两轮代码，只读回看和管理员合成用�
   await expect(button('版本 1')).toHaveAttribute('aria-pressed', 'true');
   await expect(code).toContainText('PARAMETERS = ');
   await expect(button('新增版本')).toHaveCount(0);
+  await button('模型用量').click();
+  await expect(page.getByText('合成研究 · MOCK', {exact:true})).toBeVisible();
+  await expect(page.getByText('8 次', {exact:true})).toBeVisible();
+  await expect(page.getByText('合成回环', {exact:true})).toHaveCount(0);
   await button('退出登录').click();
   await page.getByLabel('用户名', {exact:true}).fill('superadmin');
   await page.getByLabel('密码', {exact:true}).fill(adminPassword);
@@ -196,4 +200,116 @@ test('本机合成研究归档两轮代码，只读回看和管理员合成用�
   await expect(cells.nth(6)).toHaveText('0');
   await capture(page, 'workspace-accounts');
   await button('退出登录').click();
+});
+
+async function newUser(page: Page) {
+  const name = 'usage_' + randomUUID().slice(0, 8);
+  await signIn(page, '注册账号').click();
+  await page.getByLabel('用户名', {exact:true}).fill(name);
+  await page.getByLabel('密码', {exact:true}).fill('test-only-' + randomUUID());
+  await page.getByLabel('我已阅读并同意以上告知').check();
+  await signIn(page, '创建账号').click();
+  await signIn(page, '模型用量').click();
+  await expect(page.getByText('暂无用量记录')).toBeVisible();
+  return name;
+}
+
+test('合成用量持久累加、分账号查看与只读管理', async ({page}) => {
+  const adminPassword = process.env.AQS_WORKSPACE_TEST_PASSWORD;
+  if (!adminPassword) throw new Error('Require isolated synthetic admin fixture');
+  const button = (name: string) => signIn(page, name);
+  const value = (text: string) => page.getByText(text, {exact:true});
+  const requests: string[] = [];
+  page.on('request', request => {
+    if (request.method() === 'POST' && request.url().endsWith('/usage/example')) {
+      requests.push(request.postData() ?? '');
+    }
+  });
+  await page.setViewportSize({width:1440, height:940});
+  await page.goto('/');
+  const first = await newUser(page);
+  await button('合成用量演示').click();
+  for (const item of ['本地演示', 'deepseek-flash', 'A02', '1 次', '1,000', '200', '1,200',
+    '400', '600', '¥0.00100800', '任务 example', '费率版本 example-v1']) {
+    await expect(value(item)).toBeVisible();
+  }
+  await capture(page, 'usage-personal');
+  await button('合成用量演示').click();
+  await expect(value('2 次')).toBeVisible();
+  await expect(value('¥0.00201600')).toBeVisible();
+  await button('刷新用量').click();
+  await expect(value('2,400')).toBeVisible();
+  await page.setViewportSize({width:390, height:844});
+  await expect(value('¥0.00201600')).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  expect(await page.getByRole('navigation').evaluate(nav => nav.clientHeight)).toBeLessThan(100);
+  await capture(page, 'usage-narrow');
+  await button('退出登录').click();
+  const second = await newUser(page);
+  await expect(value('deepseek-flash')).toHaveCount(0);
+  await button('退出登录').click();
+  await page.setViewportSize({width:1280, height:820});
+  await page.getByLabel('用户名', {exact:true}).fill('superadmin');
+  await page.getByLabel('密码', {exact:true}).fill(adminPassword);
+  await button('登录').click();
+  await button('用户研究').click();
+  await button('查看用量 ' + first).click();
+  await expect(value(first + ' 的模型用量')).toBeVisible();
+  await expect(value('¥0.00201600')).toBeVisible();
+  await expect(button('合成用量演示')).toHaveCount(0);
+  await capture(page, 'usage-admin');
+  await button('← 返回用户研究').click();
+  await button('查看用量 ' + second).click();
+  await expect(value('暂无用量记录')).toBeVisible();
+  await expect(value('deepseek-flash')).toHaveCount(0);
+  await expect(button('合成用量演示')).toHaveCount(0);
+  expect(requests).toEqual(['{}', '{}']);
+  await button('退出登录').click();
+});
+
+test('用量读取失败与用量未知、未计价的展示（前端故障注入）', async ({page}) => {
+  const button = (name: string) => signIn(page, name);
+  await page.goto('/');
+  await newUser(page);
+  await page.route('**/api/workspace/usage', route => route.fulfill({
+    status: 403, json: {detail: '模拟无权访问'},
+  }), {times: 1});
+  await button('刷新用量').click();
+  await expect(page.getByRole('alert')).toContainText('没有此权限');
+  await expect(button('合成用量演示')).toBeDisabled();
+  await page.route('**/api/workspace/usage', route => route.fulfill({json: {rows: [{
+    source: 'TEST_TRANSPORT', day: '2026-12-24', task: 'sample', model: 'mock', role: 'A02',
+    calls: 1, unknownCalls: 1, unpricedCalls: 0, inputTokens: null, outputTokens: null,
+    totalTokens: null, cacheHitTokens: null, cacheMissTokens: null, estimatedCny: null, priceVersion: null,
+  }, {
+    source: 'TEST_TRANSPORT', day: '2026-12-24', task: 'sample2', model: 'mock', role: 'A03',
+    calls: 1, unknownCalls: 0, unpricedCalls: 1, inputTokens: 120, outputTokens: 50,
+    totalTokens: 170, cacheHitTokens: null, cacheMissTokens: null, estimatedCny: null, priceVersion: null,
+  }]}}), {times: 1});
+  await button('刷新用量').click();
+  await expect(page.getByText('用量未知 1 次')).toBeVisible();
+  await expect(page.getByText('未计价 1 次')).toBeVisible();
+  await expect(page.getByText('合成回环', {exact:true})).toHaveCount(2);
+  await expect(page.getByText('170', {exact:true})).toBeVisible();
+  await expect(page.getByText(/^¥/)).toHaveCount(0);
+  await button('刷新用量').click();
+  await expect(page.getByText('暂无用量记录')).toBeVisible();
+  await expect(page.getByText('170', {exact:true})).toHaveCount(0);
+  let writes = 0;
+  await page.route('**/api/workspace/usage/example', async route => {
+    writes++;
+    await route.abort('connectionfailed');
+  });
+  await button('合成用量演示').click();
+  await expect(page.getByRole('alert')).toContainText('请刷新用量确认演示记录');
+  await expect(button('合成用量演示')).toBeDisabled();
+  await button('刷新用量').click();
+  await expect(button('合成用量演示')).toBeEnabled();
+  expect(writes).toBe(1);
+  await page.route('**/api/workspace/usage', route => route.fulfill({
+    json: {rows: [{source: 'MOCK', calls: 1, estimatedCny: 0}]},
+  }), {times: 1});
+  await button('刷新用量').click();
+  await expect(page.getByRole('alert')).toContainText('无法核对用量数据');
+  await expect(button('合成用量演示')).toBeDisabled();
 });

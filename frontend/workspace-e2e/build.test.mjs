@@ -19,3 +19,15 @@ test('independent workspace entry publishes local assets only', () => {
     }
   }
 });
+
+test('workspace usage routes cover personal, read-only admin and synthetic sample flows', () => {
+  const root = new URL('../dist-workspace/', import.meta.url);
+  const html = readFileSync(new URL('workspace.html', root), 'utf-8');
+  const entry = html.match(/src="\/(assets\/[\w.-]+\.js)"/)?.[1];
+  assert.ok(entry);
+  const code = readFileSync(new URL(entry, root), 'utf-8');
+  for (const marker of ['/usage/example', '/admin/accounts/', 'estimatedCny', 'unknownCalls',
+    'unpricedCalls', 'cacheHitTokens', 'cacheMissTokens', 'priceVersion']) {
+    assert.ok(code.includes(marker), marker);
+  }
+});

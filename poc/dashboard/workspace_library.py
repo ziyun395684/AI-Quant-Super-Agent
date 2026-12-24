@@ -12,6 +12,8 @@ from uuid import uuid4
 
 from fastapi import HTTPException
 
+from poc.model_gateway.usage import UsageEvent
+
 _LIMITS = {
     "title": 96,
     "code": 32768,
@@ -124,6 +126,14 @@ class Library:
                 seq INTEGER PRIMARY KEY, at TEXT NOT NULL,actor TEXT NOT NULL,
                 action TEXT NOT NULL,target TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS model_usage (
+                eventId TEXT PRIMARY KEY, ownerId TEXT NOT NULL, day TEXT NOT NULL,
+                source TEXT NOT NULL, model TEXT NOT NULL, role TEXT NOT NULL, task TEXT NOT NULL,
+                priceVersion TEXT, hitRate INTEGER, missRate INTEGER, outputRate INTEGER,
+                inputTokens INTEGER, outputTokens INTEGER, cacheHitTokens INTEGER,
+                cacheMissTokens INTEGER, estimatedMicroFen INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS owner_usage ON model_usage(ownerId, day);
             """)
 
     @contextmanager
@@ -137,6 +147,77 @@ class Library:
     def record(self, user, action, target):
         with self.transaction() as db:
             _audit(db, user, action, target)
+
+    def record_usage(self, event: UsageEvent):
+        """Only server-owned gateway facts can reach this method."""
+        rates = event.rates
+        values = (
+            event.event_id,
+            event.owner,
+            event.day,
+            event.source,
+            event.model,
+            event.role,
+            event.task,
+            rates.version if rates else None,
+            rates.hit if rates else None,
+            rates.miss if rates else None,
+            rates.output if rates else None,
+            event.input_tokens,
+            event.output_tokens,
+            event.hit,
+            event.miss,
+            event.estimated_micro_fen,
+        )
+        with self.transaction() as db:
+            existing = db.execute(
+                "SELECT * FROM model_usage WHERE eventId=?", (event.event_id,)
+            ).fetchone()
+            if existing:
+                if tuple(existing) != values:
+                    raise ValueError("conflicting usage receipt")
+                return False
+            db.execute("INSERT INTO model_usage VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", values)
+            return True
+
+    def usage(self, user, target):
+        if user["id"] != target["id"]:
+            require_admin(user)
+        with self.transaction() as db:
+            _audit(db, user, "查看模型用量", target["username"])
+            rows = db.execute(
+                """
+                SELECT day, source, model, role, task, priceVersion, COUNT(*) AS calls,
+                    SUM(inputTokens) AS inputTokens, SUM(outputTokens) AS outputTokens,
+                    SUM(inputTokens + outputTokens) AS totalTokens,
+                    SUM(cacheHitTokens) AS cacheHitTokens, SUM(cacheMissTokens) AS cacheMissTokens,
+                    SUM(estimatedMicroFen) AS microFen, SUM(inputTokens IS NULL) AS unknownCalls,
+                    SUM(inputTokens IS NOT NULL AND estimatedMicroFen IS NULL) AS unpricedCalls
+                FROM model_usage WHERE ownerId=?
+                GROUP BY day, source, model, role, task, priceVersion, hitRate, missRate, outputRate
+                UNION ALL
+                SELECT substr(v.updatedAt,1,10), 'MOCK', 'MOCK', 'ALL', 'synthetic', NULL,
+                    SUM(s.requests), NULL, NULL, SUM(s.tokens), NULL, NULL,
+                    SUM(s.costMinor)*1000000,
+                    SUM(CASE WHEN s.tokens IS NULL THEN s.requests ELSE 0 END),
+                    SUM(CASE WHEN s.tokens IS NOT NULL AND s.costMinor IS NULL THEN s.requests ELSE 0 END)
+                FROM strategies s JOIN versions v ON v.strategy=s.id AND v.version=1
+                WHERE s.ownerId=? AND s.source='SYNTHETIC' AND s.requests IS NOT NULL
+                GROUP BY substr(v.updatedAt,1,10)
+                ORDER BY day DESC, source, model, role, task, priceVersion
+            """,
+                (target["id"], target["id"]),
+            )
+            result = []
+            for entry in rows:
+                row = dict(entry)
+                amount = row.pop("microFen")
+                row["estimatedCny"] = None
+                if amount is not None:
+                    yuan, fraction = divmod(amount, 100_000_000)
+                    row["estimatedCny"] = f"{yuan}.{fraction:08d}"
+                result.append(row)
+            return {"rows": result}
 
     def list_strategies(self, user, *, everyone=False):
         if everyone:

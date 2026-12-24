@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 from contextlib import contextmanager
-from datetime import UTC
+from datetime import UTC, datetime
 
 from sqlalchemy import URL, create_engine, select
 
@@ -13,6 +13,7 @@ from poc.model_gateway.call_gate import CallPolicy
 from poc.model_gateway.research_roles import _encode, _load
 from poc.model_gateway.x02_protocol import digest
 from poc.model_gateway.x02_registration import (
+    USER_SCHEMA,
     Layout,
     _regular,
     instant,
@@ -21,16 +22,36 @@ from poc.model_gateway.x02_registration import (
     require,
     snapshot,
     subject,
+    validate_plan_policy,
 )
 from poc.model_gateway.x02_signatures import verify_document
 from poc.security.application import SingleServiceControlApplication
 from poc.security.approval import ApprovalBinding, BoundApprovalLedger
-from poc.security.authz import Principal, Role, ServerAuthorizer
+from poc.security.authz import Action, Principal, Role, ServerAuthorizer
 from poc.security.control import SafetyControl, operation_mode
-from poc.security.recovery import CheckEvidence, RecoveryCheck, RecoveryEvidence
+from poc.security.recovery import (
+    CheckEvidence,
+    RecoveryCheck,
+    RecoveryEvidence,
+    verify_recovery_evidence,
+)
 from poc.security.sandbox_fixture_staging import read_staged_file
 
 _SERVICE = "t12-host"
+
+
+class _StationAuthorizer(ServerAuthorizer):
+    """The independently verified system decision is valid only on this one-shot host."""
+
+    @staticmethod
+    def _authorize_authenticated(principal, action):
+        if principal.role is Role.T12_SYSTEM and action in {
+            Action.APPROVE_AUTHORIZATION,
+            Action.RECOVER_GLOBAL_RUN,
+            Action.CHANGE_GLOBAL_MODE,
+        }:
+            return
+        ServerAuthorizer._authorize_authenticated(principal, action)
 
 
 @contextmanager
@@ -111,15 +132,20 @@ def _proof(record):
     )
 
 
-def _attest(record, doc, expected):
-    roles = {
+def _signer(plan, doc):
+    if plan["schema"] == USER_SCHEMA:
+        return {"request": "requester", "readiness": "system", "stop": "requester"}[doc]
+    return {
         "request": "requester",
         "readiness": "auditor",
         "approve": "approver",
         "stop": "approver",
-    }
+    }[doc]
+
+
+def _attest(record, doc, expected):
     registry = record["plan"]["registry"]
-    who = roles[doc]
+    who = _signer(record["plan"], doc)
     key = registry["keys"][who]
     payload = verify_document(record[doc + "_doc"].encode(), key, doc)
     require(_encode(payload) == _encode(expected))
@@ -138,7 +164,7 @@ class Authority:
         )
         self.control = SafetyControl(self.engine, services=(_SERVICE,), local_fixture=layout.lab)
         self.budget = BudgetLedger(self.engine)
-        self.identities = ServerAuthorizer(self._authenticate)
+        self.identities = _StationAuthorizer(self._authenticate)
         self.approvals = BoundApprovalLedger(
             self.engine,
             self.identities,
@@ -157,18 +183,30 @@ class Authority:
     def _authenticate(self, token):
         # Tokens are fingerprints of verified, operation-bound signed envelopes.
         r = self.record
-        for doc in ("request", "approve", "stop"):
+        for doc in ("request", self._decision_doc, "stop"):
             raw = r.get(doc + "_doc")
             if not raw or digest(raw.encode()) != token:
                 continue
+            who = _signer(self.plan, doc)
             if doc == "request":
                 _attest(r, doc, r["plan"])
-                who, role = "requester", Role.COMMANDER
+                role = Role.COMMANDER
+            elif doc == "readiness":
+                # The user explicitly authorized this service's single recovery and
+                # mode in the signed plan. Both signatures and all checks are required.
+                require(r["phase"] == "ARMING")
+                self.verify()
+                recheck(self.layout, self.plan)
+                role = Role.T12_SYSTEM
             else:
                 _attest(r, doc, _decision(r) if doc == "approve" else {"run": r["plan"]["run"]})
-                who, role = "approver", Role.HUMAN_ADMIN
+                role = Role.COMMANDER if who == "requester" else Role.HUMAN_ADMIN
             return Principal(subject(r["plan"]["registry"], who), role, token)
         return None
+
+    @property
+    def _decision_doc(self):
+        return "readiness" if self.plan["schema"] == USER_SCHEMA else "approve"
 
     def _token(self, doc):
         return digest(self.record[doc + "_doc"].encode())
@@ -200,6 +238,7 @@ class Authority:
             ).scalar_one()
         self.record = _load(self.previous)
         self.plan = self.record["plan"]
+        validate_plan_policy(self.plan)
         self.registry = self.plan["registry"]
         require(
             self.registry["source"] == ("TEST_TRANSPORT" if self.layout.lab else "CONTROLLED_HOST")
@@ -243,12 +282,21 @@ class Authority:
         _attest(r, "request", self.plan)
         self._import("readiness")
         r["audit"] = verify_document(
-            r["readiness_doc"].encode(), self.registry["keys"]["auditor"], "readiness"
+            r["readiness_doc"].encode(),
+            self.registry["keys"][_signer(self.plan, "readiness")],
+            "readiness",
         )
-        _proof(r)
-        self._import("approve")
-        _attest(r, "approve", _decision(r))
-        admin = self._token("approve")
+        # Reject stale or noncanonical evidence before writing an approval or raising limits.
+        verify_recovery_evidence(
+            _proof(r),
+            expected_fence=0,
+            stopped_at=instant(r["stopped_at"]),
+            now=datetime.now(UTC),
+        )
+        if self._decision_doc == "approve":
+            self._import("approve")
+            _attest(r, "approve", _decision(r))
+        admin = self._token(self._decision_doc)
         self.transition("ARMING")
         try:
             return self._arm(admin)
@@ -281,7 +329,8 @@ class Authority:
         _attest(r, "request", self.plan)
         _attest(r, "readiness", r["audit"])
         _proof(r)
-        _attest(r, "approve", _decision(r))
+        if self._decision_doc == "approve":
+            _attest(r, "approve", _decision(r))
 
     def policy(self, conn, req):
         r = self.record
@@ -312,8 +361,9 @@ class Authority:
             and approved.approval_id == req.approval_id
             and approved.binding_hash == _binding(self.plan).digest()
             and approved.requester == subject(self.registry, "requester")
-            and approved.decision_actor == subject(self.registry, "approver")
-            and approved.decision_evidence == self._token("approve")
+            and approved.decision_actor
+            == subject(self.registry, _signer(self.plan, self._decision_doc))
+            and approved.decision_evidence == self._token(self._decision_doc)
             and approved.binding_json == _binding(self.plan).canonical_json()
             and req == request_for(self.plan, r["id"])
             and conn.execute(select(operation_mode.c.revision)).scalar_one() == r["mode_revision"]

@@ -13,13 +13,16 @@ from uuid import uuid4
 from poc.model_gateway._x02_loopback import offline
 from poc.model_gateway.call_gate import CallRejected, CallRequest
 from poc.model_gateway.flash_billing import FlashRates
-from poc.model_gateway.flash_preflight import inspect_saved
+from poc.model_gateway.flash_preflight import FLASH_BASIS, inspect_saved
 from poc.model_gateway.research_roles import _encode, _load
 from poc.model_gateway.role_model_config import RoleModelConfigService
-from poc.model_gateway.x02_host import ProbeTarget
+from poc.model_gateway.x02_host import USAGE_BASIS, ProbeTarget
 from poc.model_gateway.x02_protocol import digest
 from poc.security.model_secret_store import LocalModelSecretStore
 from poc.security.sandbox_fixture_staging import read_staged_file
+
+LEGACY_SCHEMA = "AQS.T12.Host.1"
+USER_SCHEMA = "AQS.T12.Host.2"
 
 
 def require(ok: object) -> None:
@@ -93,7 +96,48 @@ class Layout:
             )
         return _load(read_staged_file(self.registry, 8192))
 
-    def service(self):
+    def _check_account_mount(self, owner: str):
+        # Only this account and its A02 credential may be visible here.
+        # Do not mount an entire workspace or the old shared console.
+        directory = self.config / "owners" / owner
+        master = self.config / ".secrets"
+        secrets = directory / ".secrets"
+        for folder, allowed in (
+            (self.config, {"owners", ".secrets"}),
+            (self.config / "owners", {owner}),
+            (directory, {"models.sqlite3", ".secrets"}),
+            (secrets, {"role-model-A02.secret"}),
+            (master, {"accounts-v1.secret"}),
+        ):
+            require(folder.resolve(strict=True) == folder)
+            require(os.statvfs(folder).f_flag & os.ST_RDONLY)
+            require({p.name for p in folder.iterdir()} == allowed)
+        for path in (
+            directory / "models.sqlite3",
+            master / "accounts-v1.secret",
+            secrets / "role-model-A02.secret",
+        ):
+            info = _regular(path)
+            require(os.statvfs(path).f_flag & os.ST_RDONLY)
+            if path.suffix == ".secret":
+                require(info.st_uid == os.geteuid() and info.st_mode & 0o077 == 0)
+
+    def service(self, registry: dict):
+        """Construct inert handles only. Recovery must work without mounted credentials."""
+        if registry.get("schema") == USER_SCHEMA:
+            owner = registry["account_id"]
+            require(re.fullmatch("[0-9a-f]{32}", owner))
+            directory = self.config / "owners" / owner
+            secrets = directory / ".secrets"
+            if self.lab:
+                store = _SyntheticStore(secrets)
+            else:
+                from poc.security.workspace_vault import WorkspaceVault
+
+                store = WorkspaceVault(
+                    secrets, owner, LocalModelSecretStore(self.config / ".secrets")
+                )
+            return RoleModelConfigService(directory / "models.sqlite3", store)
         database = self.config / "model-config.sqlite3"
         secrets = self.config / "model-secrets"
         store = _SyntheticStore if self.lab else LocalModelSecretStore
@@ -104,9 +148,13 @@ class Layout:
         require(type(r["revision"]) is int and r["revision"] > 0)
         require(type(r["timeout_seconds"]) in {int, float} and 0 < r["timeout_seconds"] <= 30)
         require(type(r["limit_fen"]) is int and 0 < r["limit_fen"] <= 2**31 - 1)
-        service = self.service()
+        service = self.service(r)
         _regular(service.database)
         info = _regular(service.secrets.root / "role-model-A02.secret")
+        if r.get("schema") == USER_SCHEMA:
+            if not self.lab:
+                self._check_account_mount(r["account_id"])
+            require(inspect_saved(service).get("version_record") is True)
         if self.lab:
             require(
                 r["peer"] == "127.0.0.1"
@@ -123,6 +171,7 @@ class Layout:
             peer=r["peer"],
             source=r["source"],
             rates=FlashRates(**r["rates"]),
+            basis=_basis(r),
         )
         require(
             target.base_url == r["base_url"]
@@ -133,10 +182,14 @@ class Layout:
         return target
 
 
-def _validate(r: dict) -> None:
+def registry_schema(r: dict) -> str:
+    """Select an explicit policy without downgrading malformed or expired registrations."""
+    require(type(r) is dict)
+    modern = "schema" in r
+    if modern:
+        require(r["schema"] == USER_SCHEMA and re.fullmatch("[0-9a-f]{32}", r["account_id"]))
     require(
-        type(r) is dict
-        and set(r)
+        set(r)
         == {
             "source",
             "model",
@@ -150,29 +203,67 @@ def _validate(r: dict) -> None:
             "valid_until",
             "keys",
         }
+        | ({"schema", "account_id"} if modern else set())
     )
     keys = r["keys"]
-    require(type(keys) is dict and set(keys) == {"requester", "approver", "auditor", "meter"})
+    require(type(keys) is dict)
+    if modern:
+        require({"requester", "system"} <= set(keys) <= {"requester", "system", "meter"})
+    else:
+        require(set(keys) == {"requester", "approver", "auditor", "meter"})
     require(
-        len(set(keys.values())) == 4
+        len(set(keys.values())) == len(keys)
         and all(re.fullmatch("[a-f0-9]{64}", v) and int(v, 16) > 0 for v in keys.values())
     )
+    return USER_SCHEMA if modern else LEGACY_SCHEMA
+
+
+def _validate(r: dict) -> None:
+    registry_schema(r)
     now = datetime.now(UTC)
     start, end = instant(r["valid_from"]), instant(r["valid_until"])
     require(start <= now < end and end - start <= timedelta(minutes=30))
+
+
+def _basis(r: dict) -> str:
+    return (
+        USAGE_BASIS if r.get("schema") == USER_SCHEMA and "meter" not in r["keys"] else FLASH_BASIS
+    )
+
+
+def _consent(r: dict) -> dict:
+    return {
+        "account_id": r["account_id"],
+        "confirm_single_service_recovery": True,
+        "operation_mode": "APPROVAL",
+        "metering": "INDEPENDENT_BILL" if "meter" in r["keys"] else USAGE_BASIS,
+    }
+
+
+def validate_plan_policy(plan: dict) -> None:
+    """Also validate on recovery without requiring an unexpired grant or credential access."""
+    r = plan["registry"]
+    require(plan["schema"] == registry_schema(r))
+    if plan["schema"] == USER_SCHEMA:
+        require(_encode(plan["user_authorization"]) == _encode(_consent(r)))
+        require(plan["request"]["actor"] == subject(r, "requester"))
+        require(dict(plan["request"]["scopes"])["project"] == "x02-" + r["account_id"])
+    else:
+        require("user_authorization" not in plan)
 
 
 def make_plan(layout: Layout) -> dict:
     r = layout.read_registry()
     _validate(r)
     target = layout.target(r)
+    modern = r.get("schema") == USER_SCHEMA
     now = datetime.now(UTC)
     scopes = tuple(
         sorted(
             {
                 "global_daily": now.date().isoformat(),
                 "global_monthly": now.strftime("%Y-%m"),
-                "project": "x02",
+                "project": "x02-" + r["account_id"] if modern else "x02",
                 "task": "x02-single",
             }.items()
         )
@@ -187,7 +278,8 @@ def make_plan(layout: Layout) -> dict:
     )
     require(target.quote.ceiling(req) == r["limit_fen"])
     return {
-        "schema": "AQS.T12.Host.1",
+        "schema": USER_SCHEMA if modern else LEGACY_SCHEMA,
+        **({"user_authorization": _consent(r)} if modern else {}),
         "run": run,
         "registry": r,
         "generation_binding": target.key_generation,
@@ -200,7 +292,10 @@ def make_plan(layout: Layout) -> dict:
 
 
 def subject(registry: dict, who: str) -> str:
-    return who + "-" + digest(bytes.fromhex(registry["keys"][who]))
+    identity = who + "-" + digest(bytes.fromhex(registry["keys"][who]))
+    if registry.get("schema") == USER_SCHEMA and who == "requester":
+        return identity + "-" + registry["account_id"]
+    return identity
 
 
 def request_for(plan: dict, approval_id: str | None = None) -> CallRequest:
@@ -220,7 +315,7 @@ def snapshot(plan: dict) -> ProbeTarget:
     r = plan["registry"]
     rates = FlashRates(**r["rates"])
     req = request_for(plan)
-    from poc.model_gateway.flash_preflight import FLASH_BASIS, FLASH_ENDPOINT
+    from poc.model_gateway.flash_preflight import FLASH_ENDPOINT
 
     return ProbeTarget(
         "deepseek",
@@ -232,7 +327,7 @@ def snapshot(plan: dict) -> ProbeTarget:
         req.max_output_tokens,
         r["peer"],
         FLASH_ENDPOINT,
-        FLASH_BASIS,
+        _basis(r),
         rates.quote(),
         r["source"],
         rates,
@@ -240,6 +335,7 @@ def snapshot(plan: dict) -> ProbeTarget:
 
 
 def recheck(layout: Layout, plan: dict) -> None:
+    validate_plan_policy(plan)
     r = layout.read_registry()
     _validate(r)
     require(_encode(r) == _encode(plan["registry"]))

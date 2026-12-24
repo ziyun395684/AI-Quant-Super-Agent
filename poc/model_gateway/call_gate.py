@@ -226,6 +226,15 @@ class CallPolicy:
     max_concurrency: int = 1
 
 
+def _check_receipt(amount: int, incoming: int, outgoing: int, digest: str):
+    if (
+        not all(_int(v, maximum=2**63 - 1) for v in (amount, incoming, outgoing))
+        or not isinstance(digest, str)
+        or not _HEX.fullmatch(digest)
+    ):
+        raise CallRejected("invalid transport receipt")
+
+
 @dataclass(frozen=True, slots=True)
 class TransportReceipt:
     actual_minor: int
@@ -234,15 +243,31 @@ class TransportReceipt:
     response_digest: str
 
     def __post_init__(self) -> None:
-        if (
-            not all(
-                _int(v, maximum=2**63 - 1)
-                for v in (self.actual_minor, self.input_tokens, self.output_tokens)
-            )
-            or not isinstance(self.response_digest, str)
-            or not _HEX.fullmatch(self.response_digest)
-        ):
-            raise CallRejected("invalid transport receipt")
+        _check_receipt(
+            self.actual_minor, self.input_tokens, self.output_tokens, self.response_digest
+        )
+
+    @property
+    def budget_minor(self) -> int:
+        return self.actual_minor
+
+
+@dataclass(frozen=True, slots=True)
+class EstimatedReceipt:
+    """A budget debit with no claim of verified charges. Only for opted-in gates."""
+
+    budget_minor: int
+    input_tokens: int
+    output_tokens: int
+    response_digest: str
+
+    def __post_init__(self) -> None:
+        _check_receipt(
+            self.budget_minor, self.input_tokens, self.output_tokens, self.response_digest
+        )
+
+
+Receipt = TransportReceipt | EstimatedReceipt
 
 
 @dataclass(frozen=True, slots=True)
@@ -251,7 +276,7 @@ class CallResult:
     state: str
     bound_minor: int
     reservation_id: str | None
-    receipt: TransportReceipt | None
+    receipt: Receipt | None
     reason: str
 
 
@@ -284,7 +309,7 @@ class CallGate:
         budget: BudgetLedger,
         *,
         policy: Callable[[Connection, CallRequest], CallPolicy],
-        transport: Callable[[CallRequest, bytes], TransportReceipt],
+        transport: Callable[[CallRequest, bytes], Receipt],
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         verify_reconciliation: Callable[[str, TransportReceipt], bool] | None = None,
     ) -> None:
@@ -359,10 +384,12 @@ class CallGate:
             raise CallRejected("semantic attempt already bound to different content")
         return row
 
-    @staticmethod
-    def _result(row: Mapping) -> CallResult:
+    # The default contract remains a measured debit, including during recovery.
+    receipt_type: type[Receipt] = TransportReceipt
+
+    def _result(self, row: Mapping) -> CallResult:
         receipt = (
-            TransportReceipt(**json.loads(row["receipt"]))
+            self.receipt_type(**json.loads(row["receipt"]))
             if row["receipt"] is not None and row["state"] in ("ACKNOWLEDGED", "SETTLED")
             else None
         )
@@ -393,7 +420,7 @@ class CallGate:
         state: str,
         reason: str,
         *,
-        receipt: TransportReceipt | None = None,
+        receipt: Receipt | None = None,
     ) -> Mapping:
         values = {"state": state, "reason": reason}
         if receipt is not None:
@@ -567,7 +594,7 @@ class CallGate:
             return self._result(row)
 
     def _unknown(
-        self, conn: Connection, row: Mapping, reason: str, receipt: TransportReceipt | None = None
+        self, conn: Connection, row: Mapping, reason: str, receipt: Receipt | None = None
     ) -> Mapping:
         if row["reservation_id"] is not None:
             self.budget.mark_unknown_in_transaction(conn, row["reservation_id"])
@@ -618,7 +645,7 @@ class CallGate:
             receipt = self.transport(request, payload)
         except Exception:  # noqa: BLE001 - transport errors are unknown effects, never retries
             return self._record_unknown(request.intent_key)
-        if not isinstance(receipt, TransportReceipt):
+        if not isinstance(receipt, self.receipt_type):
             return self._record_unknown(request.intent_key)
         return self._accept_receipt(request.intent_key, receipt)
 
@@ -649,7 +676,9 @@ class CallGate:
                 row = self._unknown(conn, row, "TRANSPORT_UNCERTAIN")
             return self._result(row)
 
-    def _accept_receipt(self, key: str, receipt: TransportReceipt) -> CallResult:
+    def _accept_receipt(self, key: str, receipt: Receipt) -> CallResult:
+        if not isinstance(receipt, self.receipt_type):
+            raise CallRejected("wrong receipt policy")
         with self._transaction() as conn:
             row = self._row(conn, key)
             if row["state"] in ("ACKNOWLEDGED", "SETTLED"):
@@ -658,7 +687,7 @@ class CallGate:
             elif row["state"] not in ("DISPATCH_INTENT", "UNKNOWN"):
                 raise CallRejected("no consumed dispatch permit")
             elif (
-                receipt.actual_minor > row["bound_minor"]
+                receipt.budget_minor > row["bound_minor"]
                 or receipt.input_tokens > row["input_limit"]
                 or receipt.output_tokens > row["output_limit"]
             ):
@@ -674,9 +703,9 @@ class CallGate:
             return row
         if row["state"] != "ACKNOWLEDGED":
             raise CallRejected("missing acknowledged receipt")
-        receipt = TransportReceipt(**json.loads(row["receipt"]))
+        receipt = self.receipt_type(**json.loads(row["receipt"]))
         if row["reservation_id"] is not None:
-            self.budget.settle_in_transaction(conn, row["reservation_id"], receipt.actual_minor)
+            self.budget.settle_in_transaction(conn, row["reservation_id"], receipt.budget_minor)
         return self._transition(
             conn,
             row,

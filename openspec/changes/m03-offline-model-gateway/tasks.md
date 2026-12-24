@@ -29,3 +29,8 @@
 - [x] 2.1d 按角色路由的模型调用、调用审计与假设/讨论接线（2026-12-16，一期，AGT-003/BUD-001/SEC-005）：新增 `poc/model_gateway/role_router.py`——`RoleModelRouter` 按 Agent 角色读取已保存配置（`RoleModelConfigService`）并在调用时从本地加密存储解析密钥，以该角色配置的端点/模型/温度/最大 Token/超时发送 OpenAI 兼容 `/chat/completions` 请求；未配置、停用、缺密钥或密钥不可读、非法消息（角色/空内容/控制字符/长度/条数）与非法操作人在发出请求前以 `RoleCallRejected` 拒绝；HTTP 非 2xx、3xx 重定向、超时、网络错误与非法响应以 `RoleCallFailed` 失败且错误消息脱敏、不含密钥；每次调用经 `RoleModelConfigService.record_audit` 追加 `invoked` 审计（角色、操作人、提供方、模型、状态码、耗时、提示词摘要、响应摘要、可选 Token 用量、失败原因码），审计与数据库不含密钥、提示词或模型正文；`RoleModelConfigService` 新增公共 `record_audit`。新增 `poc/research/llm_hypothesis.py`（见 `m15-synthetic-research-handoff` 任务 4.11）与 `poc/scheduler/discussion_llm.py`（见 `m04-task-state-machine` 任务 15.1）把角色配置接到假设生成与讨论发言；测试 `tests/unit/test_role_router.py` 30 项、`tests/unit/test_llm_hypothesis.py` 26 项、`tests/unit/test_discussion_llm.py` 24 项。边界：仅本地按角色配置调用 OpenAI 兼容端点与调用审计，不含自动降级/模型回退策略、真实费用/预算端口接线、正式 KMS 与全局配置治理（B07/二期）。
 
 - [x] V3.3 T32 本机合成 HOST。通过现有 CallGate 和独立回环假端点实测 6 个中断点并单独核对响应持久化前后的差异。已发但无持久回执转 UNKNOWN 并停止，已收妥仅结算一次。保留 2.7 等真实验证范围。[矩阵](../../../artifacts/v33/T32/host-261224-1035/matrix-summary.json) · [收据](../../../artifacts/v33/T32/host-261224-1035/result.json)
+
+## T12 账号授权方案
+
+- [x] 用户单次授权和系统就绪校验、可选计量、精确计价和脱敏回执联验。见 [T12 主审](../../../artifacts/v33/T12/byok-261224-2047/FINAL.md)。
+- [ ] 独立现场核查并另行批准真实请求，当前 WAIT_EXT。

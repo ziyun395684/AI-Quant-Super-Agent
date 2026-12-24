@@ -2,7 +2,7 @@
 
 No default registry, connector, credentials, prices or grants. The console never
 installs a host. Only a trusted host can supply an exclusive, verified channel,
-transaction-local policy, stop control and independent receipt meter.
+transaction-local policy, stop control and an explicit receipt policy.
 """
 
 from __future__ import annotations
@@ -30,6 +30,7 @@ from poc.model_gateway.call_gate import (
     CallPolicy,
     CallRejected,
     CallRequest,
+    EstimatedReceipt,
     PriceQuote,
     TransportReceipt,
     events,
@@ -48,6 +49,8 @@ from poc.model_gateway.x02_protocol import CONTEXT, INPUT_BYTES, build_request, 
 from poc.model_gateway.x02_provider import send_once, verify_reply
 from poc.security.approval import BoundApprovalLedger
 from poc.security.control import SafetyControl, operation_mode
+
+USAGE_BASIS = "PROVIDER_USAGE"
 
 
 def _require(ok):
@@ -74,7 +77,9 @@ class ProbeTarget:
     flash_rates: FlashRates | None = None
 
     @classmethod
-    def register_flash(cls, service, *, revision, peer, source, rates: FlashRates):
+    def register_flash(
+        cls, service, *, revision, peer, source, rates: FlashRates, basis=FLASH_BASIS
+    ):
         """Create an inert registry snapshot. Neither connect nor issue a grant."""
         _require(type(rates) is FlashRates)
         return cls.freeze(
@@ -82,7 +87,7 @@ class ProbeTarget:
             revision=revision,
             peer=peer,
             endpoint=FLASH_ENDPOINT,
-            basis=FLASH_BASIS,
+            basis=basis,
             quote=rates.quote(),
             source=source,
             flash_rates=rates,
@@ -110,7 +115,7 @@ class ProbeTarget:
             config.model in FLASH_MODELS
             or flash_rates is not None
             or endpoint == FLASH_ENDPOINT
-            or basis == FLASH_BASIS
+            or basis in (FLASH_BASIS, USAGE_BASIS)
         ):
             _require(
                 config.provider == "deepseek"
@@ -118,7 +123,7 @@ class ProbeTarget:
                 and type(flash_rates) is FlashRates
                 and quote == flash_rates.quote()
                 and endpoint == FLASH_ENDPOINT
-                and basis == FLASH_BASIS
+                and basis in (FLASH_BASIS, USAGE_BASIS)
                 and (
                     config.base_url in FLASH_BASES
                     if source == "CONTROLLED_HOST"
@@ -216,6 +221,14 @@ class ProbeTarget:
 
 
 def _receipt(item):
+    if item.get("charge_basis") == USAGE_BASIS:
+        _require(item["actual_minor"] is None)
+        return EstimatedReceipt(
+            item["budget_minor"],
+            item["input_tokens"],
+            item["output_tokens"],
+            item["response_digest"],
+        )
     return TransportReceipt(
         item["actual_minor"], item["input_tokens"], item["output_tokens"], item["response_digest"]
     )
@@ -224,7 +237,8 @@ def _receipt(item):
 def _verify_charges(conn, row, item, scopes):
     rid = row["reservation_id"]
     limit = row["bound_minor"]
-    amount = item["actual_minor"]
+    unknown = row["state"] == "UNKNOWN"
+    amount = None if unknown else _receipt(item).budget_minor
     if not limit:
         _require(rid is None and amount == 0)
         return
@@ -238,9 +252,9 @@ def _verify_charges(conn, row, item, scopes):
         held is not None
         and held["idempotency_key"] == "model-call:" + row["intent_key"]
         and held["amount_cents"] == limit
-        and amount <= limit
+        and (unknown or amount <= limit)
         and held["settled_cents"] == (amount if settled else 0)
-        and held["status"] == ("SETTLED" if settled else "RESERVED")
+        and held["status"] == ("RESERVED" if row["state"] == "ACKNOWLEDGED" else row["state"])
         and _load(held["scope_keys"].encode()) == dict(scopes)
     )
     facts = conn.execute(
@@ -251,21 +265,28 @@ def _verify_charges(conn, row, item, scopes):
     expected = [(tier, scope, "RESERVE", limit) for tier, scope in scopes]
     if settled:
         expected.extend((tier, scope, "SETTLE", amount) for tier, scope in scopes)
+    if unknown:
+        expected.extend((tier, scope, "UNKNOWN", limit) for tier, scope in scopes)
     _require(sorted(facts) == sorted(expected))
 
 
-def _verify_history(conn, row, item):
+def _verify_history(conn, row, item, *, source=None):
     """Rebuild the exact authorized path before returning or settling a proof."""
     request = _load(row["request_metadata"].encode())
     limit = row["bound_minor"]
-    source = item["source"]
     _require(
-        row["state"] in ("ACKNOWLEDGED", "SETTLED")
-        and digest(_encode(request)) == row["request_hash"]
+        digest(_encode(request)) == row["request_hash"]
         and request["approval_id"] == row["approval_id"]
-        and request["message_digest"] == item["request_digest"]
-        and request["model"] == item["model"]
     )
+    if item is None:
+        _require(row["state"] == "UNKNOWN" and source is not None)
+    else:
+        source = item["source"]
+        _require(
+            row["state"] in ("ACKNOWLEDGED", "SETTLED")
+            and request["message_digest"] == item["request_digest"]
+            and request["model"] == item["model"]
+        )
     expected = []
 
     def event(state, reason, value):
@@ -282,8 +303,19 @@ def _verify_history(conn, row, item):
     )
     transition("DISPATCH_INTENT", "ONE_SHOT_PERMIT_CONSUMED")
     event("X02_SEND", source, request)
-    event("X02_PROOF", source, item)
-    transition("ACKNOWLEDGED", "RECEIPT_INBOX", receipt=row["receipt"])
+    if item is None:
+        if row["reason"] == "BOUND_VIOLATION":
+            _require(row["receipt"] is not None)
+            transition("UNKNOWN", "BOUND_VIOLATION", receipt=row["receipt"])
+        else:
+            _require(
+                row["reason"] in {"TRANSPORT_UNCERTAIN", "UNACKNOWLEDGED_INTENT"}
+                and row["receipt"] is None
+            )
+            transition("UNKNOWN", row["reason"])
+    else:
+        event("X02_PROOF", source, item)
+        transition("ACKNOWLEDGED", "RECEIPT_INBOX", receipt=row["receipt"])
     if row["state"] == "SETTLED":
         transition("SETTLED", "LEDGER_COMMITTED" if limit else "ZERO_COST_SETTLED")
     history = conn.execute(
@@ -364,6 +396,43 @@ class _ProbeGate(CallGate):
         return super()._settle(conn, row)
 
 
+def read_final_usage(conn, req, target):
+    """Read final dispatch facts without creating a probe or loading a credential."""
+    row = _ProbeGate._existing(conn, req)
+    _require(
+        row
+        and row["state"] in {"SETTLED", "UNKNOWN"}
+        and row["bound_minor"] == target.quote.ceiling(req)
+        and row["intent_key"] == req.intent_key
+    )
+    sent = conn.execute(
+        select(events.c.timestamp, events.c.reason, events.c.evidence_hash).where(
+            events.c.intent_key == req.intent_key, events.c.state == "X02_SEND"
+        )
+    ).one()
+    _require(sent.reason == target.source and sent.evidence_hash == row["request_hash"])
+    if row["state"] == "UNKNOWN":
+        _verify_history(conn, row, None, source=target.source)
+        return sent.timestamp, (None, None, None, None)
+
+    proof = _ProbeGate.proof(conn, row)
+    rates = target.flash_rates
+    incoming, outgoing = proof["input_tokens"], proof["output_tokens"]
+    hit, miss = proof["cache_hit_tokens"], proof["cache_miss_tokens"]
+    _require(
+        proof["source"] == target.source
+        and proof["revision"] == target.revision
+        and proof["charge_basis"] == target.basis
+        and proof["price_version"] == rates.version
+        and incoming == hit + miss <= req.max_input_tokens
+        and outgoing <= req.max_output_tokens
+        and rates.amount(hit, miss, outgoing) == _receipt(proof).budget_minor
+    )
+    if target.basis == USAGE_BASIS:
+        _require(proof["estimated_micro_fen"] == rates.micro_fen(hit, miss, outgoing))
+    return sent.timestamp, (incoming, outgoing, hit, miss)
+
+
 class ConfiguredProbe:
     """No URL or body from the browser. All callbacks belong to the trusted host."""
 
@@ -377,15 +446,23 @@ class ConfiguredProbe:
         *,
         policy: Callable[[Connection, CallRequest], CallPolicy],
         channel: Callable[[float], HTTPConnection],
-        meter: Callable[[CallRequest], dict],
+        meter: Callable[[CallRequest], dict] | None,
         stop: Callable[[], None],
     ):
+        estimate_only = target.basis == USAGE_BASIS
+        _require(
+            (not estimate_only and callable(meter))
+            or (estimate_only and target.flash_rates is not None and meter is None)
+        )
+        self.estimate_only = estimate_only
         self.service, self.target, self.policy = service, target, policy
         self.channel, self.meter, self.stop = channel, meter, stop
         self._lock = threading.Lock()
         self.gate = _ProbeGate(
             control, approvals, budget, policy=self._policy, transport=self._send
         )
+        if estimate_only:
+            self.gate.receipt_type = EstimatedReceipt
         self.gate.initialize()
 
     def _check_request(self, req):
@@ -462,7 +539,13 @@ class ConfiguredProbe:
                 key = self.service.secrets.get(self.service._server_ref("A02"))
                 self._authorize_send(req)
             reply = send_once(conn, path, raw, key, remaining())
-        facts = verify_reply(reply, req, self.meter(req), flash_rates=self.target.flash_rates)
+        facts = verify_reply(
+            reply,
+            req,
+            None if self.estimate_only else self.meter(req),
+            flash_rates=self.target.flash_rates,
+            estimate_only=self.estimate_only,
+        )
         _require(
             facts["charge_basis"] == self.target.basis
             and (not key or key not in facts["service_id"])

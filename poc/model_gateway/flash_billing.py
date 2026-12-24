@@ -1,8 +1,8 @@
-"""One non-thinking Flash request, using an independently supplied tariff and meter.
+"""One non-thinking Flash request, using a bound tariff and an optional meter.
 
 Rates are integer CNY fen per million tokens, equivalent to the gate's micro-fen
 per token. There are no default prices. The host binds the entire tariff and
-authenticates the meter separately from the response and its usage declaration.
+authenticates any selected meter separately from the response.
 """
 
 from __future__ import annotations
@@ -57,20 +57,22 @@ class FlashRates:
         """Reserve assuming every input token misses the cache."""
         return PriceQuote(self.version, self.miss, self.output, 0)
 
-    def amount(self, hit: int, miss: int, output: int) -> int:
-        """Round up once, after summing all three disjoint charges."""
+    def micro_fen(self, hit: int, miss: int, output: int) -> int:
         _require(all(type(n) is int and 0 <= n <= _MAX for n in (hit, miss, output)))
         _require(0 < hit + miss <= _MAX)
-        micro_fen = hit * self.hit + miss * self.miss + output * self.output
-        return (micro_fen + _MILLION - 1) // _MILLION
+        return hit * self.hit + miss * self.miss + output * self.output
 
-    def check(self, usage: dict, meter: dict) -> dict:
-        """Require complete usage and exact agreement with the host's independent bill."""
-        _require(type(usage) is dict and type(meter) is dict and usage.keys() <= _USAGE_FIELDS)
+    def amount(self, hit: int, miss: int, output: int) -> int:
+        """Round up once for the integer budget, never for usage aggregation."""
+        return (self.micro_fen(hit, miss, output) + _MILLION - 1) // _MILLION
+
+    def estimate(self, usage: dict) -> dict:
+        """Validate provider counters, never accept a model-reported price."""
+        _require(type(usage) is dict and usage.keys() <= _USAGE_FIELDS)
         hit = usage.get("prompt_cache_hit_tokens")
         miss = usage.get("prompt_cache_miss_tokens")
         output = usage.get("completion_tokens")
-        actual = self.amount(hit, miss, output)
+        exact = self.micro_fen(hit, miss, output)
         _matches(usage, "prompt_tokens", hit + miss)
         _matches(usage, "total_tokens", hit + miss + output)
         for group, field, expected in (
@@ -82,10 +84,23 @@ class FlashRates:
                 _require(type(details) is dict and details.keys() <= {field})
                 if field in details:
                     _matches(details, field, expected)
-        _matches(meter, "input_tokens", hit + miss)
-        _matches(meter, "output_tokens", output)
-        _matches(meter, "cache_hit_tokens", hit)
-        _matches(meter, "cache_miss_tokens", miss)
-        _matches(meter, "actual_minor", actual)
+        return {
+            "input_tokens": hit + miss,
+            "output_tokens": output,
+            "cache_hit_tokens": hit,
+            "cache_miss_tokens": miss,
+            "estimated_micro_fen": exact,
+            "budget_minor": self.amount(hit, miss, output),
+            "price_version": self.version,
+        }
+
+    def check(self, usage: dict, meter: dict) -> dict:
+        """Require complete usage and exact agreement with the selected independent bill."""
+        _require(type(meter) is dict)
+        estimate = self.estimate(usage)
+        fields = ("input_tokens", "output_tokens", "cache_hit_tokens", "cache_miss_tokens")
+        for name in fields:
+            _matches(meter, name, estimate[name])
+        _matches(meter, "actual_minor", estimate["budget_minor"])
         _require(type(meter.get("price_version")) is str and meter["price_version"] == self.version)
-        return {"cache_hit_tokens": hit, "cache_miss_tokens": miss, "price_version": self.version}
+        return {k: estimate[k] for k in ("cache_hit_tokens", "cache_miss_tokens", "price_version")}

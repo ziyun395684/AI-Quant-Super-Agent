@@ -19,7 +19,7 @@ from poc.model_gateway._x02_loopback import offline
 from poc.model_gateway.call_gate import CallRejected
 from poc.model_gateway.flash_billing import FlashRates
 from poc.model_gateway.flash_preflight import FLASH_BASES, FLASH_BASIS, FLASH_ENDPOINT, FLASH_MODELS
-from poc.model_gateway.x02_host import ProbeTarget
+from poc.model_gateway.x02_host import USAGE_BASIS, ProbeTarget
 
 
 def _require(ok: bool) -> None:
@@ -105,7 +105,7 @@ def open_channel(target: ProbeTarget, timeout: float) -> HTTPConnection:
             and target.provider == "deepseek"
             and target.model in FLASH_MODELS
             and target.endpoint == FLASH_ENDPOINT
-            and target.basis == FLASH_BASIS
+            and target.basis in (FLASH_BASIS, USAGE_BASIS)
             and type(target.flash_rates) is FlashRates
             and target.quote == target.flash_rates.quote()
         )

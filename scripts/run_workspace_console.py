@@ -15,8 +15,9 @@ _PROJECT = Path(__file__).resolve().parents[1]
 if __name__ == "__main__":
     sys.path.insert(0, str(_PROJECT))
 
-from poc.dashboard.workspace_console import create_workspace, initialize_workspace
+from poc.dashboard.workspace_console import create_workspace, initialize_workspace, sync_usage
 from poc.model_gateway._x02_loopback import offline
+from poc.model_gateway.call_gate import CallRejected
 from poc.security.workspace_accounts import AccountError
 
 
@@ -50,6 +51,8 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     create = commands.add_parser("init-admin")
     create.add_argument("--username", required=True)
+    sync = commands.add_parser("sync-usage")
+    sync.add_argument("--lab-root", type=Path, required=True)
     serve = commands.add_parser("serve")
     serve.add_argument("--port", type=int, default=8788)
     args = parser.parse_args()
@@ -58,6 +61,10 @@ def main():
     if not offline():
         parser.error("仅限 LAB_OFFLINE")
     try:
+        if args.command == "sync-usage":
+            inserted = sync_usage(args.root, args.lab_root)
+            print("已记录合成用量" if inserted else "已同步，无新增用量")
+            return
         if args.command == "init-admin":
             if not sys.stdin.isatty():
                 parser.error("请在本机交互终端初始化管理员")
@@ -85,6 +92,8 @@ def main():
         )
     except AccountError as exc:
         parser.error(str(exc))
+    except CallRejected:
+        parser.error("尚无可核实的已停止账号宿主用量")
     except (OSError, ValueError):
         parser.error("请检查本机目录、账户初始化状态及前端构建。初始化必须使用全新目录。")
 

@@ -16,18 +16,18 @@ function Heading({title, caption, state}: { title: string; caption: string; stat
 }
 
 export function Accounts({ session, show, strategies }: {
-  session: Session; show: (user: User) => void; strategies: (name: string) => void;
+  session: Session; show: (user: User, view: 'models' | 'usage') => void; strategies: (name: string) => void;
 }) {
   const result = useReading<{items: Account[]}>(session, '/admin/accounts');
   const rows = result.data?.items;
   return <section>
     <Heading state={result} title="用户研究"
-      caption="仅统计归档的合成研究用量。横线表示未计量，费用栏为合成记录。点击策略数查看该账号的策略。"/>
+      caption="表中仅统计已归档的合成研究，横线表示未计量。点击策略数查看策略，选择「查看用量」核对各来源的 Token 和预估费用。"/>
     {rows && <div className="scroll panel">
       <table>
         <thead><tr>
           <th>账号</th><th>策略数</th><th>累计版本</th><th>最近研究更新</th>
-          <th>请求数</th><th>Token</th><th>费用（分）</th><th>模型配置</th>
+          <th>请求数</th><th>Token</th><th>费用（分）</th><th>模型与用量</th>
         </tr></thead>
         <tbody>{rows.map(row => <tr key={row.id}>
           <td>{row.username}{row.admin && <small> · 管理员</small>}</td>
@@ -35,7 +35,10 @@ export function Accounts({ session, show, strategies }: {
             aria-label={'查看策略 ' + row.username}>{row.strategies}</button></td>
           <td>{row.versions}</td><td>{displayTime(row.lastUpdate)}</td>
           <td>{row.requests ?? '—'}</td><td>{row.tokens ?? '—'}</td><td>{row.costMinor ?? '—'}</td>
-          <td><button onClick={() => show(row)} aria-label={'查看模型 ' + row.username}>查看模型</button></td>
+          <td><div className="buttons">
+            <button onClick={() => show(row,'models')} aria-label={'查看模型 ' + row.username}>查看模型</button>
+            <button onClick={() => show(row,'usage')} aria-label={'查看用量 ' + row.username}>查看用量</button>
+          </div></td>
         </tr>)}</tbody>
       </table>
     </div>}
