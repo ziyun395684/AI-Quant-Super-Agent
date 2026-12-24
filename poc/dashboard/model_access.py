@@ -97,6 +97,39 @@ def _balance(db, owner, limit, month):
     }
 
 
+def _review_remaining(db, owner, window):
+    """Keep the approval ceiling separate from the recurring monthly allowance."""
+    from poc.model_gateway.x02_execution_review import ReviewWindow
+
+    now = datetime.now(UTC)
+    require(type(window) is ReviewWindow and type(window.ceiling_fen) is int)
+    require(window.starts <= now < min(window.deadline, window.tariff_end))
+    # An outstanding attempt must be resolved before another T12 operation,
+    # including across a UTC month boundary. A missing price is not zero.
+    require(
+        not db.execute(
+            """SELECT 1 FROM personal_model_holds h LEFT JOIN model_usage u
+        ON u.ownerId=h.owner AND u.eventId=h.run AND u.source='CONTROLLED_HOST'
+        AND substr(u.day,1,7)=h.month
+        WHERE h.owner=? AND u.estimatedMicroFen IS NULL LIMIT 1""",
+            (owner,),
+        ).fetchone()
+    )
+    if not db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='personal_model_review'"
+    ).fetchone():
+        return window.ceiling_fen
+    # Count the upper bound of every admitted attempt, even after an estimated
+    # usage receipt clears its hold. Neither a tariff change nor a new run resets it.
+    total = db.execute(
+        """SELECT COALESCE(SUM(h.fen),0) FROM personal_model_review r
+        JOIN personal_model_holds h ON h.run=r.run
+        WHERE h.owner=? AND r.reserved_at>=?""",
+        (owner, window.starts.astimezone(UTC).isoformat(timespec="microseconds")),
+    ).fetchone()[0]
+    return max(0, window.ceiling_fen - total)
+
+
 def _effective(row, origin):
     if not row["monthFen"]:
         return "PAUSED"
@@ -262,7 +295,7 @@ class Access:
                     )
 
     def prepare_readiness(
-        self, plan, pending, request, observations, *, trusted_registry, installation
+        self, plan, pending, request, observations, *, trusted_registry, installation, window=None
     ):
         """Internal workspace entry only. Preserve every host check before reserving.
 
@@ -288,10 +321,11 @@ class Access:
             plan["run"],
             trusted_registry["limit_fen"],
             month=dict(plan["request"]["scopes"])["global_monthly"],
+            window=window,
         )
         return evidence
 
-    def reserve(self, owner, origin, run, fen, *, month=None):
+    def reserve(self, owner, origin, run, fen, *, month=None, window=None):
         """Additional account ceiling. No web endpoint, host authorization or unverified refund."""
         require(type(fen) is int and 0 < fen <= MAX_FEN and re.fullmatch("[a-f0-9]{32}", run))
         with self.library.transaction() as db:
@@ -309,10 +343,20 @@ class Access:
             available = _balance(db, owner, row["monthFen"], month)["remainingFen"]
             require(available is not None and available >= fen)
             require(not db.execute("SELECT 1 FROM model_usage WHERE eventId=?", (run,)).fetchone())
+            if window is not None:
+                require(_review_remaining(db, owner, window) >= fen)
             try:
                 db.execute(
                     "INSERT INTO personal_model_holds VALUES (?,?,?,?,?)",
                     (run, owner, month, fen, row["version"]),
                 )
+                if window is not None:
+                    db.execute("""CREATE TABLE IF NOT EXISTS personal_model_review (
+                        run TEXT PRIMARY KEY REFERENCES personal_model_holds(run),
+                        reserved_at TEXT NOT NULL)""")
+                    db.execute(
+                        "INSERT INTO personal_model_review VALUES (?,?)",
+                        (run, datetime.now(UTC).isoformat(timespec="microseconds")),
+                    )
             except sqlite3.IntegrityError:
                 require(False)
