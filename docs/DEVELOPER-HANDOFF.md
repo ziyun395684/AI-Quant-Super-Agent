@@ -1,6 +1,12 @@
 # AI Quant Super Agent — 开发接管检查点
 
-## 最新接管检查点（2026-12-24 T12 本机 Docker 隔离部署通过）
+## 最新接管检查点（2026-12-24 T34 多用户研究工作台，本机 DEV 通过）
+
+[启动说明](T34-ACCOUNT-WORKSPACES.md) · [主审与命令](../artifacts/v33/T34/accounts-261224-2018/FINAL.md) · [收据](../artifacts/v33/T34/accounts-261224-2018/result.json) · [独审](../artifacts/v33/T34/accounts-261224-2018/independent/REVIEW.md)
+
+项目负责人选择 A 方案。新工作台使用独立本机目录，管理员由项目负责人首次运行时在本机初始化。普通注册需确认管理员可见范围。模型配置按账号隔离，不回显密钥。管理员跨账号只读查阅策略、演化、回测、研究快照、配置和已归档用量。测试临时服务已关闭，未创建持久管理员。禁止直接开放公网。旧控制台、真实模型授权与期货等待条件均未变化。
+
+## 2026-12-24 T12 本机 Docker 隔离部署通过
 
 [主审与命令](../artifacts/v33/T12/deploy-261224-1931/FINAL.md) · [收据](../artifacts/v33/T12/deploy-261224-1931/result.json) · [独审](../artifacts/v33/T12/deploy-261224-1931/independent/REVIEW.md) · [运维说明](T12-CONTROLLED-HOST.md)
 

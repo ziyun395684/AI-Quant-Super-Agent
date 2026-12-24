@@ -41,8 +41,11 @@ function passedOfflineCheck(value: unknown, agent: AgentModelConfig): boolean {
     r.statusCode === null;
 }
 
-function AgentModelCard({ agent, providers, refreshing, onSaved }: {
+type WorkspaceRequest = (path: string, init: RequestInit) => Promise<Response>;
+
+function AgentModelCard({ agent, providers, refreshing, onSaved, request }: {
   agent: AgentModelConfig; providers: ModelProviderPreset[]; refreshing: boolean; onSaved: () => void;
+  request?: WorkspaceRequest;
 }) {
   const [draft, setDraft] = useState<FormState>(() => draftFrom(agent));
   const [expanded, setExpanded] = useState(false);
@@ -107,12 +110,12 @@ function AgentModelCard({ agent, providers, refreshing, onSaved }: {
       max_tokens: Number(draft.maxTokens),
       timeout_seconds: Number(draft.timeoutSeconds),
       enabled: draft.enabled,
-      actor: 'HUMAN-LOCAL',
+      ...(request ? {} : { actor: 'HUMAN-LOCAL' }),
     };
     if (draft.apiKey.trim() !== '') body.api_key = draft.apiKey.trim();
     if (draft.clearApiKey) body.clear_api_key = true;
     try {
-      const response = await fetch(`${modelConfigPath}/${agent.agentId}`, {
+      const response = await (request ?? fetch)(`${modelConfigPath}/${agent.agentId}`, {
         method: 'PUT', cache: 'no-store', redirect: 'error', signal: controller.signal,
         headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
         body: JSON.stringify(body),
@@ -144,7 +147,7 @@ function AgentModelCard({ agent, providers, refreshing, onSaved }: {
       controller.abort();
     }, 15000);
     try {
-      const response = await fetch(`${modelConfigPath}/${agent.agentId}/test`, {
+      const response = await (request ?? fetch)(`${modelConfigPath}/${agent.agentId}/test`, {
         method: 'POST', cache: 'no-store', redirect: 'error', signal: controller.signal,
         credentials: 'omit', referrerPolicy: 'no-referrer',
         headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
@@ -299,7 +302,7 @@ function AgentModelCard({ agent, providers, refreshing, onSaved }: {
 }
 
 
-export function ModelConfig() {
+export function ModelConfig({ request }: { request?: WorkspaceRequest } = {}) {
   const [state, setState] = useState<
     | { kind: 'loading' }
     | { kind: 'ready'; snapshot: ModelConfigSnapshot }
@@ -317,7 +320,7 @@ export function ModelConfig() {
     const controller = new AbortController();
     (async () => {
       try {
-        const response = await fetch(modelConfigPath, {
+        const response = await (request ?? fetch)(modelConfigPath, {
           signal: controller.signal, cache: 'no-store', redirect: 'error',
           headers: { Accept: 'application/json' },
         });
@@ -339,7 +342,7 @@ export function ModelConfig() {
       disposed = true;
       controller.abort();
     };
-  }, [tick]);
+  }, [tick, request]);
 
   return <section aria-labelledby="models-title">
     <div className="section-top"><div>
@@ -348,7 +351,7 @@ export function ModelConfig() {
     </div><button type="button" onClick={refresh}
       disabled={state.kind === 'loading' || refreshing}>重新读取配置</button></div>
     <p className="notice">
-      <b>当前仅做离线检查</b>。保存或启用配置不会调用真实模型。密钥只显示掩码，提供方和地址不变时，留空可保留原密钥。
+      <b>当前仅做离线检查</b>。保存或启用配置不会调用真实模型。{request ? '密钥不回显' : '密钥只显示掩码'}，提供方和地址不变时，留空可保留原密钥。
       “测试连接”核对已保存的配置，A02 还会使用合成请求检查本机回环。未验证密钥有效性和真实连通性。
     </p>
     {state.kind === 'loading' && <p role="status">正在读取模型配置…</p>}
@@ -359,6 +362,7 @@ export function ModelConfig() {
         {state.snapshot.agents.map((agent) => <AgentModelCard
           key={agent.agentId}
           agent={agent}
+          request={request}
           providers={state.snapshot.providers}
           refreshing={refreshing}
           onSaved={refresh}

@@ -113,7 +113,7 @@ if (Test-Path .\tools\aqs_v33\check_plan.py) { python .\tools\aqs_v33\check_plan
 | T31 | DEV | T17 T20 | PASS | fix2-261223-1906 | [持久运行、恢复与防止空转](#v33-t31) |
 | T32 | HOST | T08 T26 T31 | PASS | host-261224-1035 | [对真实进程做故障注入和资源验证](#v33-t32) |
 | T33 | DEV | T20 T24 T27 T31 | PASS | fix2-261223-2037 | [用独立验证控制知识和能力升级](#v33-t33) |
-| T34 | DEV | T26 T31 | PASS | fix1-261223-2215 | [实现看得见且能停止的最小控制台](#v33-t34) |
+| T34 | DEV | T26 T31 | PASS | accounts-261224-2018 | [实现看得见且能停止的最小控制台](#v33-t34) |
 | T35 | REAL | T18 T26 T29 T30 T32 T34 | PENDING | - | [股票真实增强闭环与长期观察](#v33-t35) |
 | T36 | DEV | T10 T14 T15 T21 | PASS | fix1-261223-2325 | [期货独立策略、合约与逐日结算](#v33-t36) |
 | T37 | HOST | T36 | PENDING | - | [核实期货 B12 的真实证据](#v33-t37) |
@@ -555,6 +555,8 @@ if (Test-Path .\tools\aqs_v33\check_plan.py) { python .\tools\aqs_v33\check_plan
 3. **验收**　验证关闭页后台继续、断线重连、旧版本点击拒绝、停止回执及权限不足。实际浏览器测试与前端构建通过，API、CLI 和页面对同一 ID 一致。没有身份保护只绑定本机回环，不对外发布。
 
 定向测试 `python -m pytest tests/unit/test_m12_dashboard_service.py -k v33_t34 -q`。
+
+**2026-12-24 用户追加的 A 方案（本机 DEV 通过）**　独立账号入口允许自注册、个人配置模型、记录策略版本及运行固定合成研究。超级管理员跨账号只读查看策略、研究、记忆、脱敏配置及用量，全程留痕。旧入口及旧用户数据不迁移。未验服务器上线和真实调用。[本次验收](artifacts/v33/T34/accounts-261224-2018/FINAL.md) · [前序 Mission 验收](artifacts/v33/T34/fix1-261223-2215/result.json) · [启动说明](docs/T34-ACCOUNT-WORKSPACES.md)
 
 <a id="v33-t35"></a>
 
