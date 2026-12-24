@@ -154,6 +154,12 @@ class Layout:
         if r.get("schema") == USER_SCHEMA:
             if not self.lab:
                 self._check_account_mount(r["account_id"])
+                from poc.model_gateway.x02_custody import verify_installation
+
+                proof = self.registry.parent / "account-proof.json"
+                current = _regular(proof)
+                require(current.st_uid == 0 and current.st_mode & 0o022 == 0)
+                verify_installation(self.config, r, read_staged_file(proof, 65536))
             require(inspect_saved(service).get("version_record") is True)
         if self.lab:
             require(
@@ -186,6 +192,7 @@ def registry_schema(r: dict) -> str:
     """Select an explicit policy without downgrading malformed or expired registrations."""
     require(type(r) is dict)
     modern = "schema" in r
+    bound = modern and r.get("source") == "CONTROLLED_HOST"
     if modern:
         require(r["schema"] == USER_SCHEMA and re.fullmatch("[0-9a-f]{32}", r["account_id"]))
     require(
@@ -204,6 +211,7 @@ def registry_schema(r: dict) -> str:
             "keys",
         }
         | ({"schema", "account_id"} if modern else set())
+        | ({"custody"} if bound else set())
     )
     keys = r["keys"]
     require(type(keys) is dict)
@@ -215,6 +223,21 @@ def registry_schema(r: dict) -> str:
         len(set(keys.values())) == len(keys)
         and all(re.fullmatch("[a-f0-9]{64}", v) and int(v, 16) > 0 for v in keys.values())
     )
+    if bound:
+        custody = r["custody"]
+        require(
+            type(custody) is dict
+            and set(custody) == {"origin", "recipient", "max_output_tokens"}
+            and all(
+                type(custody[k]) is str
+                and re.fullmatch("[a-f0-9]{64}", custody[k])
+                and int(custody[k], 16) > 0
+                for k in ("origin", "recipient")
+            )
+            and custody["recipient"] not in keys.values()
+            and type(custody["max_output_tokens"]) is int
+            and 1 <= custody["max_output_tokens"] <= 256
+        )
     return USER_SCHEMA if modern else LEGACY_SCHEMA
 
 

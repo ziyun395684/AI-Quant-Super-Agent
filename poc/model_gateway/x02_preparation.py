@@ -133,7 +133,14 @@ def _validate_request(plan, registry, now):
 
 
 def prepare_readiness(
-    plan, pending, request: bytes, observations: dict, *, trusted_registry
+    plan,
+    pending,
+    request: bytes,
+    observations: dict,
+    *,
+    trusted_registry,
+    current_origin=None,
+    installation: bytes | None = None,
 ) -> dict:
     """Independent runner only. Bind its eight verified observations to a single user grant.
 
@@ -143,6 +150,16 @@ def prepare_readiness(
     try:
         now = datetime.now(UTC)
         _validate_request(plan, trusted_registry, now)
+        if trusted_registry["source"] == "CONTROLLED_HOST":
+            from poc.model_gateway.x02_custody import verify_installation_record, verify_origin
+
+            verify_origin(trusted_registry, current_origin)
+            require(installation is not None)
+            verify_installation_record(trusted_registry, installation, plan["generation_binding"])
+            require(
+                plan["request"]["max_output_tokens"]
+                == trusted_registry["custody"]["max_output_tokens"]
+            )
         signed = verify_document(request, trusted_registry["keys"]["requester"], "request")
         plan_hash = digest(_encode(plan))
         require(

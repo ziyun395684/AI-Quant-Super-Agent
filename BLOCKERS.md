@@ -1,5 +1,11 @@
 # 阻塞及风险台账
 
+## 2026-12-24 · T12 管理员 A02 已登记，正式构建与现场待核
+
+本人已完成 A02 设置，[两次只读复核](artifacts/v33/T12/precall-261224-2158/main/current-account.log)匹配，无需再次提交凭据。临时账号交接与受限回环已验。正式构建缺少[五个受审 Linux wheel 和独立清单摘要](artifacts/v33/T12/precall-261224-2158/main/wheel-final.log)。基础镜像为 CPython 3.11.18、glibc 2.41、amd64。
+
+后续需核准离线材料、专属卷和账本、用户与独立系统身份、凭据供应、受限路由和签收服务。真实模型和费率尚未验证，授权与费用为零。维持 `T12 | X-02 | ACCOUNT_HOST_AND_FRESH_AUTH_REQUIRED`。
+
 ## 2026-12-24 · T12 调用前现场条件未齐
 
 [本机工作台和 Docker 无网预检](artifacts/v33/T12/ready-261224-2123/FINAL.md)通过，可由用户自行登记个人 A02。真实调用仍为 WAIT_EXT。项目本地未备齐正式 Linux 依赖，Windows DPAPI 与文件代次不能直接移交 Linux。需独立核准账号专用供应方式、签署身份、受限路由及单向用量交接，再复核模型、费率和新授权。禁止复用旧 8770 凭据或用实验镜像执行真实请求。
