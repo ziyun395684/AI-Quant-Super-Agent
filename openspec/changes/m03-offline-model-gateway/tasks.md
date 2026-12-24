@@ -5,6 +5,8 @@
 
 ## 2. 未完成验收（截止 M17-V）
 
+- [x] 2.6b T12 配置衔接 DEV。已保存角色配置、密钥版本、单次授权和预连接传输、独立用量核对、事件及四级账目恢复。仅合成环境通过。[证据](../../../artifacts/v33/T12/config-261224-1520/result.json) · [独审](../../../artifacts/v33/T12/config-261224-1520/independent/REVIEW.md)。保留 2.7。
+
 - [x] 2.6 V3.3 T12 X-01 实机切片。独立回环进程实收合成请求，核实审批、标记隔离、重定向拒绝、并发与 STOP。四级预留及实扣均为零。[现场](../../../artifacts/v33/T12/x01-261224-0856/host/report.json) · [独审](../../../artifacts/v33/T12/x01-261224-0856/independent/REVIEW.md)
 - [x] 2.6a T12 X-02 离线工程（2026-12-24）。固定合成 A02 请求、单次授权、可信测试计量与字节边界分离、真实回环假服务、同库收据与重启恢复。274 个不同 pytest 用例、20 组回环现场及独审 29 组通过。仅 TEST_TRANSPORT / SYNTHETIC，整卡 WAIT_EXT，真实 X-02 NOT_RUN。[收据](../../../artifacts/v33/T12/x02-dev-261224-1432/result.json) · [独审](../../../artifacts/v33/T12/x02-dev-261224-1432/independent/REVIEW.md)
 - [ ] 2.7 T12 X-02 未授权，NOT_RUN。整卡 REAL / WAIT_EXT。须主审确认 X-01 仍有效，另核对调用主体、用途、端点、时限、数据边界、资源与金额上限及真实用量凭据，不放行 T18。

@@ -7,12 +7,15 @@ a configured flag cross the HTTP boundary.
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Query, Request
+from starlette.concurrency import run_in_threadpool
 
+from poc.model_gateway.connection_check import ConfigChanged, check_offline
 from poc.model_gateway.role_model_config import (
     MODEL_AUDIT_FORMAT,
     MODEL_CONFIG_FORMAT,
@@ -23,6 +26,13 @@ from poc.model_gateway.role_model_config import (
 from poc.security.model_secret_store import LocalModelSecretStore
 
 MODEL_CONFIG_PATH = "/api/v1/dashboard/model-config"
+
+
+def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate field")
+    return fields
 
 
 def build_model_config_service(
@@ -114,13 +124,35 @@ def register_model_config_routes(app: FastAPI, service: RoleModelConfigService) 
         return updated.to_payload()
 
     @app.post(MODEL_CONFIG_PATH + "/{agent_id}/test")
-    def test_model_config(agent_id: str) -> dict[str, Any]:
+    async def test_model_config(agent_id: str, request: Request) -> dict[str, Any]:
+        raw = bytearray()
+        async for block in request.stream():
+            if len(raw) + len(block) > 256:
+                raise HTTPException(status_code=400, detail="离线检查请求过长。")
+            raw.extend(block)
         try:
-            result = service.test_connection(agent_id)
+            if not raw:
+                return (await run_in_threadpool(service.test_connection, agent_id)).to_payload()
+            if request.headers.get("content-type", "").split(";")[0] != "application/json":
+                raise ModelConfigRejected("需要离线检查请求。")
+            try:
+                body = json.loads(raw, object_pairs_hook=_unique_fields)
+            except (ValueError, RecursionError):
+                raise ModelConfigRejected("离线检查请求无效。") from None
+            if (
+                not isinstance(body, dict)
+                or set(body) != {"mode", "revision"}
+                or body["mode"] != "OFFLINE"
+                or type(body["revision"]) is not int
+                or body["revision"] < 1
+            ):
+                raise ModelConfigRejected("仅支持已保存版本的离线检查。")
+            return await run_in_threadpool(check_offline, service, agent_id, body["revision"])
+        except ConfigChanged as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ModelConfigRejected as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except sqlite3.Error as exc:
             raise HTTPException(
                 status_code=503, detail="model config database unavailable"
             ) from exc
-        return result.to_payload()

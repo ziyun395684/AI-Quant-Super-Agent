@@ -467,7 +467,15 @@ class CallGate:
             ).scalar_one()
             if used + (0 if prior is not None else amount) > binding["budget_ceiling_minor"]:
                 raise CallRejected("cumulative approval ceiling exceeded")
-        # Reject any unresolved paid exposure; a merely reserved intent has a known bound.
+        # During the host's last check of its already consumed permit, only that
+        # same in-flight intent is expected. UNKNOWN always blocks, including our own.
+        inflight = (calls.c.bound_minor > 0) & (calls.c.state == "DISPATCH_INTENT")
+        if (
+            prior is not None
+            and prior["state"] == "DISPATCH_INTENT"
+            and prior["intent_key"] == request.intent_key
+        ):
+            inflight &= calls.c.intent_key != request.intent_key
         if amount and (
             conn.execute(
                 select(reservations.c.reservation_id)
@@ -476,12 +484,7 @@ class CallGate:
             ).first()
             is not None
             or conn.execute(
-                select(calls.c.intent_key)
-                .where(
-                    (calls.c.state == "UNKNOWN")
-                    | ((calls.c.bound_minor > 0) & (calls.c.state == "DISPATCH_INTENT"))
-                )
-                .limit(1)
+                select(calls.c.intent_key).where((calls.c.state == "UNKNOWN") | inflight).limit(1)
             ).first()
             is not None
         ):

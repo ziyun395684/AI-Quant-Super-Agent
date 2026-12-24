@@ -9,6 +9,7 @@ fixture transports can exercise the OpenAI-compatible protocol without network a
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -27,7 +28,6 @@ from poc.scheduler.agent_roster import ROLES, AgentId
 from poc.security.model_secret_store import (
     LocalModelSecretStore,
     SecretStoreError,
-    mask_api_key,
     validate_api_key,
 )
 
@@ -291,6 +291,39 @@ class RoleModelConfigService:
     def _server_ref(self, agent_id: str) -> str:
         return f"role-model-{agent_id}"
 
+    def _generation(self, ref: str) -> str:
+        return hashlib.sha256(json.dumps(self.secrets.generation(ref)).encode()).hexdigest()
+
+    def credential_generation(self, config: RoleModelConfig) -> str:
+        """Read file metadata only. Reject a revision between file and DB commits."""
+        ref = self._server_ref(config.agent_id)
+        generation = self._generation(ref)
+        with closing(
+            sqlite3.connect(self.database.resolve().as_uri() + "?mode=ro", uri=True)
+        ) as conn:
+            conn.execute("BEGIN")
+            row = conn.execute(
+                "SELECT revision,api_key_ref FROM role_model_configs WHERE agent_id=?",
+                (config.agent_id,),
+            ).fetchone()
+            if row != (config.revision, ref):
+                raise ModelConfigRejected("配置版本或密钥引用已变化。")
+            # Old databases have no binding until their first update. Pin the
+            # previous generation before replacing any legacy credential.
+            table = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='role_model_key_versions'"
+            ).fetchone()
+            if table:
+                bound = conn.execute(
+                    "SELECT revision,generation FROM role_model_key_versions WHERE agent_id=?",
+                    (config.agent_id,),
+                ).fetchone()
+                if bound and bound != (config.revision, generation):
+                    raise ModelConfigRejected("密钥与已保存的配置版本不一致。")
+        if generation != self._generation(ref):
+            raise ModelConfigRejected("密钥版本已变化。")
+        return generation
+
     def _connect(self) -> sqlite3.Connection:
         self.database.parent.mkdir(parents=True, exist_ok=True)
         connection = sqlite3.connect(self.database)
@@ -326,12 +359,18 @@ class RoleModelConfigService:
             )
             """
         )
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS role_model_key_versions ("
+            "agent_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, generation TEXT)"
+        )
         return connection
 
     def _read_row(self, agent_id: str) -> sqlite3.Row | None:
         if not self.database.exists():
             return None
-        with closing(sqlite3.connect(f"file:{self.database.as_posix()}?mode=ro", uri=True)) as conn:
+        with closing(
+            sqlite3.connect(self.database.resolve().as_uri() + "?mode=ro", uri=True)
+        ) as conn:
             connection = conn
             connection.row_factory = sqlite3.Row
             table = connection.execute(
@@ -420,7 +459,9 @@ class RoleModelConfigService:
         agent_filter = _validate_agent_id(agent_id).value if agent_id is not None else None
         if not self.database.exists():
             return []
-        with closing(sqlite3.connect(f"file:{self.database.as_posix()}?mode=ro", uri=True)) as conn:
+        with closing(
+            sqlite3.connect(self.database.resolve().as_uri() + "?mode=ro", uri=True)
+        ) as conn:
             connection = conn
             connection.row_factory = sqlite3.Row
             table = connection.execute(
@@ -465,7 +506,9 @@ class RoleModelConfigService:
         agent_filter = _validate_agent_id(agent_id).value if agent_id is not None else None
         if not self.database.exists():
             return 0
-        with closing(sqlite3.connect(f"file:{self.database.as_posix()}?mode=ro", uri=True)) as conn:
+        with closing(
+            sqlite3.connect(self.database.resolve().as_uri() + "?mode=ro", uri=True)
+        ) as conn:
             connection = conn
             table = connection.execute(
                 "SELECT name FROM sqlite_master "
@@ -527,6 +570,16 @@ class RoleModelConfigService:
         current = self.get_role(agent)
         ref = self._server_ref(agent.value)
         existing_key = self.secrets.exists(ref)
+        if (
+            existing_key
+            and cleaned_key is None
+            and not clear_api_key
+            and (
+                not current.configured
+                or (provider, normalized_base_url) != (current.provider, current.base_url)
+            )
+        ):
+            raise ModelConfigRejected("更换提供方或地址时，请明确清除旧密钥或提供新密钥。")
         if cleaned_key is not None:
             prospective_key = True
         elif clear_api_key:
@@ -536,36 +589,45 @@ class RoleModelConfigService:
         if enabled and bool(preset["requiresApiKey"]) and not prospective_key:
             raise ModelConfigRejected("api_key is required before enabling this role model")
 
-        previous_secret: str | None = None
-        if existing_key:
+        with closing(self._connect()) as conn:
+            # Existing stores are migrated before a file replacement so that a
+            # crash can never associate its new key with the previous endpoint.
+            if current.api_key_configured:
+                with conn:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO role_model_key_versions VALUES (?,?,?)",
+                        (agent.value, current.revision, self._generation(ref)),
+                    )
+            conn.execute("BEGIN IMMEDIATE")
+            latest = self.get_role(agent)
+            if latest != current or self.secrets.exists(ref) != existing_key:
+                raise ModelConfigRejected("配置已变化，请重新读取后再保存。")
+            if existing_key and not clear_api_key and cleaned_key is None:
+                self.credential_generation(current)
+            now = self._now()
+            revision = current.revision + 1
+            changing = cleaned_key is not None or clear_api_key
+            previous_secret = None
+            if existing_key and changing:
+                try:
+                    self.credential_generation(current)
+                    previous_secret = self.secrets.get(ref)
+                except (SecretStoreError, ModelConfigRejected, OSError):
+                    pass
+            conn.execute("SAVEPOINT role_update")
             try:
-                previous_secret = self.secrets.get(ref)
-            except SecretStoreError:
-                previous_secret = None
-        secret_changed = False
-        try:
-            if cleaned_key is not None:
-                hint: str | None = self.secrets.put(ref, cleaned_key)
-                secret_changed = True
-            elif clear_api_key:
-                self.secrets.delete(ref)
-                hint = None
-                secret_changed = existing_key
-            elif existing_key:
-                hint = mask_api_key(previous_secret) if previous_secret else current.api_key_hint
-            else:
-                hint = None
-        except (SecretStoreError, OSError) as exc:
-            raise ModelConfigRejected(f"failed to store api key: {exc}") from exc
-
-        now = self._now()
-        revision = current.revision + 1
-        if hint is None:
-            api_key_ref: str | None = None
-        else:
-            api_key_ref = ref
-        try:
-            with closing(self._connect()) as conn, conn:
+                if cleaned_key is not None:
+                    hint = self.secrets.put(ref, cleaned_key)
+                elif clear_api_key:
+                    self.secrets.delete(ref)
+                    hint = None
+                else:
+                    hint = current.api_key_hint if existing_key else None
+                api_key_ref = ref if hint else None
+                conn.execute(
+                    "INSERT OR REPLACE INTO role_model_key_versions VALUES (?,?,?)",
+                    (agent.value, revision, self._generation(ref) if api_key_ref else None),
+                )
                 conn.execute(
                     """
                         INSERT INTO role_model_configs (
@@ -629,16 +691,26 @@ class RoleModelConfigService:
                         now,
                     ),
                 )
-        except sqlite3.Error as exc:
-            if secret_changed:
-                try:
-                    if previous_secret is not None:
-                        self.secrets.put(ref, previous_secret)
-                    else:
-                        self.secrets.delete(ref)
-                except (SecretStoreError, OSError):
-                    pass
-            raise ModelConfigRejected(f"failed to save role model config: {exc}") from exc
+                conn.commit()
+            except (sqlite3.Error, SecretStoreError, OSError) as exc:
+                # Keep the writer lock until compensation completes. Never erase
+                # an existing unreadable secret while handling a failed save.
+                if changing:
+                    try:
+                        if previous_secret is not None and conn.in_transaction:
+                            conn.execute("ROLLBACK TO role_update")
+                            self.secrets.put(ref, previous_secret)
+                            conn.execute(
+                                "UPDATE role_model_key_versions SET generation=? "
+                                "WHERE agent_id=? AND revision=?",
+                                (self._generation(ref), agent.value, current.revision),
+                            )
+                            conn.commit()
+                        elif not existing_key and conn.in_transaction:
+                            self.secrets.delete(ref)
+                    except (SecretStoreError, OSError, sqlite3.Error):
+                        pass
+                raise ModelConfigRejected("配置保存失败，请核对配置和密钥版本。") from exc
 
         return self.get_role(agent)
 

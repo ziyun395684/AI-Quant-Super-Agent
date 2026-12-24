@@ -1,0 +1,209 @@
+"""One bounded exchange on a trusted host's already connected, exclusive channel.
+
+The host owns endpoint identity, credentials, one-shot dispatch and independent
+metering. This module has no connection factory, proxy lookup or retry path.
+"""
+
+from __future__ import annotations
+
+import re
+import socket
+import threading
+import time
+from contextlib import suppress
+from http.client import HTTPConnection, HTTPException, HTTPResponse
+
+from poc.model_gateway.call_gate import CallReference, CallRejected, CallRequest
+from poc.model_gateway.research_roles import SCHEMA, ResearchRoleRejected, _decision, _load
+from poc.model_gateway.x02_protocol import (
+    CONTEXT,
+    INPUT_BYTES,
+    OUTPUT_BYTES,
+    RESPONSE_BYTES,
+    build_request,
+    digest,
+)
+from poc.security.model_secret_store import validate_api_key
+
+_PATH = re.compile(r"(?:/[a-zA-Z0-9_-][a-zA-Z0-9._-]*)*/chat/completions")
+
+
+def _require(condition: object) -> None:
+    if not condition:
+        raise CallRejected("invalid controlled A02 exchange")
+
+
+class _BoundedResponse(HTTPResponse):
+    """Constrain chunk lengths before http.client turns them into read sizes."""
+
+    def _read_next_chunk_size(self) -> int:
+        size = super()._read_next_chunk_size()
+        _require(0 <= size <= RESPONSE_BYTES)
+        return size
+
+
+def _read_json(response: HTTPResponse) -> bytes:
+    _require(response.status == 200 and not response.headers.defects)
+    headers = response.headers
+    _require(len(headers.get_all("Content-Type", ())) == 1)
+    _require(headers.get_content_type() == "application/json")
+    _require("Content-Encoding" not in headers and "Location" not in headers)
+    lengths = headers.get_all("Content-Length", [])
+    transfers = headers.get_all("Transfer-Encoding", [])
+    if transfers:
+        _require(not lengths and len(transfers) == 1 and response.chunked)
+    if lengths:
+        _require(len(lengths) == 1 and re.fullmatch("[0-9]{1,6}", lengths[0]))
+        _require(0 < int(lengths[0]) <= RESPONSE_BYTES)
+    raw = response.read(RESPONSE_BYTES + 1)
+    _require(0 < len(raw) <= RESPONSE_BYTES and (not lengths or len(raw) == int(lengths[0])))
+    return raw
+
+
+def send_once(
+    connection: HTTPConnection, path: str, raw: bytes, api_key: str | None, timeout_seconds: float
+) -> bytes:
+    """Consume the supplied connection, including on invalid input or timeout."""
+    started = time.monotonic()
+    timer = None
+    try:
+        sock = connection.sock
+        _require(sock is not None and not connection._tunnel_host)
+        _require(type(path) is str and len(path) <= 520 and _PATH.fullmatch(path))
+        _require(type(timeout_seconds) in (int, float) and 0 < timeout_seconds <= 300)
+        _require(type(raw) is bytes and 0 < len(raw) <= INPUT_BYTES)
+        body = _load(raw)
+        _require(raw == build_request(body["model"], body["max_tokens"]))
+        headers = {"Content-Type": "application/json", "Connection": "close"}
+        if api_key is not None:
+            _require(validate_api_key(api_key) == api_key and re.fullmatch("[!-~]+", api_key))
+            headers["Authorization"] = "Bearer " + api_key
+        connection.auto_open = False
+        connection.set_debuglevel(0)
+        connection.response_class = _BoundedResponse
+
+        def expire() -> None:
+            # A per-read timeout alone does not stop a slow stream of header bytes.
+            with suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+
+        remaining = timeout_seconds - (time.monotonic() - started)
+        _require(remaining > 0)
+        sock.settimeout(remaining)
+        timer = threading.Timer(remaining, expire)
+        timer.start()
+        connection.request("POST", path, raw, headers)
+        with connection.getresponse() as response:
+            reply = _read_json(response)
+        _require(time.monotonic() - started < timeout_seconds)
+        return reply
+    except (HTTPException, OSError, KeyError, TypeError, ValueError, RuntimeError, OverflowError):
+        # Neither an HTTP status line nor an exception from the socket is safe to log.
+        raise CallRejected("controlled A02 transport did not return a bounded reply") from None
+    finally:
+        if timer is not None:
+            timer.cancel()
+        with suppress(OSError):
+            connection.close()
+
+
+def _counter(value: object, limit: int) -> bool:
+    return type(value) is int and 0 <= value <= limit
+
+
+def _check_usage(usage: dict, request: CallRequest, meter: dict) -> None:
+    incoming, outgoing = meter["input_tokens"], meter["output_tokens"]
+    _require(_counter(incoming, request.max_input_tokens) and incoming > 0)
+    _require(_counter(outgoing, request.max_output_tokens))
+    for name, count in (
+        ("prompt_tokens", incoming),
+        ("completion_tokens", outgoing),
+        ("total_tokens", incoming + outgoing),
+    ):
+        _require(type(usage[name]) is int and usage.pop(name) == count)
+    for name, limit, allowed in (
+        ("prompt_tokens_details", incoming, {"cached_tokens", "audio_tokens"}),
+        (
+            "completion_tokens_details",
+            outgoing,
+            {
+                "reasoning_tokens",
+                "audio_tokens",
+                "accepted_prediction_tokens",
+                "rejected_prediction_tokens",
+            },
+        ),
+    ):
+        details = usage.pop(name, None)
+        if details is not None:
+            _require(type(details) is dict and details.keys() <= allowed)
+            _require(all(_counter(v, limit) for v in details.values()))
+    _require(not usage)
+
+
+def verify_reply(raw: bytes, request: CallRequest, meter: dict) -> dict:
+    """Bind the exact wire reply to the host's meter, keeping invalid decisions billable."""
+    try:
+        _require(type(raw) is bytes and 0 < len(raw) <= RESPONSE_BYTES and type(meter) is dict)
+        sent = build_request(request.model, request.max_output_tokens)
+        _require(request.role == "A02" and request.attempt == 1)
+        _require(request.message_digest == digest(sent))
+        obj = _load(raw)
+        _require(obj.pop("object") == "chat.completion" and obj.pop("model") == request.model)
+        service_id = obj.pop("id")
+        _require(re.fullmatch(r"[a-zA-Z0-9._:-]{1,96}", service_id))
+        _require(_counter(obj.pop("created", 0), 2**63 - 1))
+        for name in ("system_fingerprint", "service_tier"):
+            value = obj.pop(name, None)
+            _require(value is None or re.fullmatch(r"[a-zA-Z0-9._:-]{1,96}", value))
+        _check_usage(obj.pop("usage"), request, meter)
+        choices = obj.pop("choices")
+        _require(not obj and type(choices) is list and len(choices) == 1)
+        choice = choices[0]
+        _require(_counter(choice.pop("index"), 0) and choice.pop("finish_reason") == "stop")
+        _require(choice.pop("logprobs", None) is None)
+        message = choice.pop("message")
+        _require(not choice and message.pop("role") == "assistant")
+        _require(message.pop("refusal", None) is None and message.pop("annotations", []) == [])
+        text = message.pop("content").encode()
+        _require(not message and len(text) <= OUTPUT_BYTES and (not text or meter["output_tokens"]))
+        _require(_counter(meter["actual_minor"], 2**63 - 1))
+        _require(re.fullmatch("[A-Z0-9_]{1,64}", meter["charge_basis"]))
+        _require(
+            meter
+            == {
+                "intent": request.intent_key,
+                "request_digest": request.message_digest,
+                "response_digest": digest(raw),
+                "service_id": service_id,
+                "input_tokens": meter["input_tokens"],
+                "output_tokens": meter["output_tokens"],
+                "actual_minor": meter["actual_minor"],
+                "charge_basis": meter["charge_basis"],
+            }
+        )
+    except (
+        AttributeError,
+        KeyError,
+        IndexError,
+        TypeError,
+        ValueError,
+        RecursionError,
+    ):
+        raise CallRejected("invalid A02 completion or independent meter") from None
+    try:
+        decision = _decision(CONTEXT, text)
+    except ResearchRoleRejected:
+        decision = None
+    return {
+        **meter,
+        "request_binding": CallReference.from_request(request).request_hash,
+        "content_digest": digest(text),
+        "decision": decision,
+        "model": request.model,
+        "role": "A02",
+        "schema": SCHEMA,
+        "input_bytes": len(sent),
+        "output_bytes": len(text),
+        "response_bytes": len(raw),
+    }

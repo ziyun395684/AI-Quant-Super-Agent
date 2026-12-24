@@ -1,6 +1,12 @@
 # AI Quant Super Agent — 开发接管检查点
 
-## 最新接管检查点（2026-12-24 T32，本机合成 HOST 内部通过，待主审）
+## 最新接管检查点（2026-12-24 T12 配置与受控测试，DEV 主审通过）
+
+[本轮交接](../artifacts/v33/T12/config-261224-1520/FINAL.md) · [收据](../artifacts/v33/T12/config-261224-1520/result.json) · [独审](../artifacts/v33/T12/config-261224-1520/independent/REVIEW.md) · [调用边界与恢复](T08-MODEL-EGRESS.md)
+
+页面复用角色配置和本机密钥存储。离线测试只核对已保存修订，A02 另跑独占合成回环。独立宿主适配器通过审批、受控传输、用量、费用与恢复的合成联验。真实宿主未安装，真实 X-02 未运行。T12 保持 WAIT_EXT。不得从页面、已有密钥或环境标志推断已授权。下一步仅在另行授权和独立核验后验证一次 A02 无行情调用。
+
+## 2026-12-24 T32 本机合成 HOST 内部通过，待主审
 
 [交接与复算](../artifacts/v33/AUTO-HOST32/T32/BATCH.md) · [收据](../artifacts/v33/T32/host-261224-1035/result.json) · [独审](../artifacts/v33/T32/host-261224-1035/independent/REVIEW.md) · [现场曲线](../artifacts/v33/T32/host-261224-1035/watch.svg)
 

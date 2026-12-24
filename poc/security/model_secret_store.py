@@ -146,6 +146,11 @@ class LocalModelSecretStore:
     def exists(self, secret_id: str) -> bool:
         return self._path(secret_id).is_file()
 
+    def generation(self, secret_id: str) -> tuple[int, int, int, int]:
+        """Identify the current atomic file replacement without opening the credential."""
+        info = self._path(secret_id).stat()
+        return info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns
+
     def get(self, secret_id: str) -> str:
         path = self._path(secret_id)
         if not path.is_file():

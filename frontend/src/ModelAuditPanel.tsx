@@ -21,6 +21,23 @@ function auditSummary(entry: ModelCallAudit): string {
   }
   const status = auditNumber(d.statusCode);
   const latency = auditNumber(d.latencyMs);
+  if (entry.action === 'tested' && d.mode === 'OFFLINE') {
+    const loopback = entry.agentId === 'A02' && d.modelSource === 'TEST_TRANSPORT';
+    const configOnly = entry.agentId !== 'A02' && d.modelSource === 'NONE';
+    const scope = loopback ? 'A02 合成回环' : configOnly ? '仅核对配置' : null;
+    const validState = d.state === undefined || d.state === (loopback ? 'SETTLED' : 'CONFIG_ONLY');
+    let outcome = '未通过';
+    if (d.stale === true) outcome = '结果已过期';
+    else if (d.state === 'UNKNOWN') outcome = '结果待核对';
+    else if (d.state === 'DENIED' || d.state === 'BUSY') outcome = '未执行';
+    else if (scope && validState && ok && status === null) outcome = '通过';
+    else if (!scope || ok) outcome = '回执异常';
+    return [
+      scope, outcome,
+      typeof d.revision === 'number' && Number.isSafeInteger(d.revision) && d.revision > 0 ? `修订 ${d.revision}` : null,
+      latency !== null ? `${latency} ms` : null,
+    ].filter(Boolean).join(' · ');
+  }
   if (entry.action === 'tested') {
     return [
       ok ? '成功' : '失败',
@@ -96,19 +113,18 @@ export function ModelAudits() {
     </div><button type="button" onClick={() => setTick((value) => value + 1)}
       disabled={audits.kind === 'loading'}>重新读取调用记录</button></div>
     <p className="notice">
-      只读展示本地配置库的操作审计摘要：配置更新、连通测试与角色模型调用（A02 研究假设生成、本地角色讨论发言）；
-      按时间倒序分页，记录角色、动作、提供方/模型、HTTP 状态、耗时、Token 用量与失败原因码。
-      不记录 API 密钥、提示词原文或模型回答正文；公共群聊消息目前不调用角色模型，因此不在此处出现。
+      按时间倒序显示本机配置更新、离线检查和历史调用。离线检查不验证密钥或真实连通性。
+      旧版连通测试保留原记录。
     </p>
     {audits.kind === 'loading' && <p role="status">正在读取调用记录…</p>}
     {audits.kind === 'error' && <p role="alert">调用记录暂不可用。</p>}
     {audits.kind === 'ready' && (audits.items.length === 0
-      ? <p className="muted">暂无配置、连通测试或模型调用记录。</p>
+      ? <p className="muted">暂无配置、检查或模型调用记录。</p>
       : <>
         <ul className="audit-list">{audits.items.map((entry) => <li key={entry.auditId}>
           <span className="badge">{entry.agentId}</span>
           <span>{entry.action === 'invoked' ? '调用'
-            : entry.action === 'tested' ? '连通测试' : '配置更新'}</span>
+            : entry.action === 'tested' ? (entry.detail.mode === 'OFFLINE' ? '离线检查' : '连通测试') : '配置更新'}</span>
           <span>{auditSummary(entry)}</span>
           <span className="muted">{entry.actor} · {entry.createdAt}</span>
         </li>)}</ul>

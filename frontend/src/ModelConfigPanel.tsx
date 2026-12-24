@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   modelConfigPath, parseModelConfigSnapshot,
   type AgentModelConfig, type ModelConfigSnapshot, type ModelProviderPreset,
@@ -16,13 +16,6 @@ type FormState = {
   clearApiKey: boolean;
 };
 
-type TestReply = {
-  ok: boolean;
-  latencyMs: number | null;
-  statusCode: number | null;
-  message: string;
-};
-
 function draftFrom(agent: AgentModelConfig): FormState {
   return {
     provider: agent.provider,
@@ -37,47 +30,75 @@ function draftFrom(agent: AgentModelConfig): FormState {
   };
 }
 
-function errorDetail(value: unknown): string | null {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return null;
-  const detail = (value as { detail?: unknown }).detail;
-  return typeof detail === 'string' ? detail : null;
+function passedOfflineCheck(value: unknown, agent: AgentModelConfig): boolean {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const r = value as Record<string, unknown>;
+  return r.ok === true && r.mode === 'OFFLINE' && r.revision === agent.revision &&
+    r.model === agent.model && r.modelSource === (agent.agentId === 'A02' ? 'TEST_TRANSPORT' : 'NONE') &&
+    typeof r.message === 'string' && r.message.trim().length > 0 &&
+    typeof r.testedAt === 'string' && Number.isFinite(Date.parse(r.testedAt)) &&
+    (r.latencyMs === null || (typeof r.latencyMs === 'number' && Number.isSafeInteger(r.latencyMs) && r.latencyMs >= 0)) &&
+    r.statusCode === null;
 }
 
-function parseTestReply(value: unknown): TestReply | null {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return null;
-  const item = value as Record<string, unknown>;
-  if (typeof item.ok !== 'boolean' || !(item.latencyMs === null || typeof item.latencyMs === 'number') ||
-      !(item.statusCode === null || typeof item.statusCode === 'number') ||
-      typeof item.message !== 'string') {
-    return null;
-  }
-  return {
-    ok: item.ok, latencyMs: item.latencyMs, statusCode: item.statusCode, message: item.message,
-  };
-}
-
-function AgentModelCard({ agent, providers, onSaved }:
-  { agent: AgentModelConfig; providers: ModelProviderPreset[]; onSaved: () => void }) {
+function AgentModelCard({ agent, providers, refreshing, onSaved }: {
+  agent: AgentModelConfig; providers: ModelProviderPreset[]; refreshing: boolean; onSaved: () => void;
+}) {
   const [draft, setDraft] = useState<FormState>(() => draftFrom(agent));
   const [expanded, setExpanded] = useState(false);
   const [busy, setBusy] = useState<'save' | 'test' | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [stale, setStale] = useState(false);
+  const generation = useRef(0);
+  const active = useRef<AbortController | null>(null);
 
-  useEffect(() => {
-    setDraft(draftFrom(agent));
+  function invalidate() {
+    generation.current += 1;
     setNotice(null);
     setError(null);
+  }
+
+  useLayoutEffect(() => {
+    invalidate();
+    setDraft(draftFrom(agent));
+    setStale(false);
   }, [agent]);
 
+  useLayoutEffect(() => {
+    if (refreshing) invalidate();
+    return () => { active.current?.abort(); };
+  }, [refreshing]);
+
+  function edit(changes: Partial<FormState>) {
+    invalidate();
+    setDraft((previous) => ({ ...previous, ...changes }));
+  }
+
   const update = <K extends keyof FormState>(key: K, value: FormState[K]) => {
-    setDraft((previous) => ({ ...previous, [key]: value }));
+    edit({ [key]: value });
   };
 
   const provider = providers.find((item) => item.id === draft.provider);
+  const saved = draftFrom(agent);
+  const dirty = (Object.keys(saved) as (keyof FormState)[]).some((key) => draft[key] !== saved[key]);
+  const ready = agent.configured && agent.enabled && agent.revision > 0 && /^A0[0-9]$/.test(agent.agentId);
+  const canTest = ready && !dirty && !stale && !refreshing && busy === null;
+
+  const routeChanged = agent.provider !== draft.provider || agent.baseUrl !== draft.baseUrl.trim();
+  const newKey = draft.apiKey.trim() !== '';
+  const missingKey = !newKey && (!agent.apiKeyConfigured || draft.clearApiKey);
+  const keyIssue = routeChanged && agent.apiKeyConfigured && !draft.clearApiKey && !newKey
+    ? '提供方或地址已更换，请明确清除旧密钥或输入新密钥。'
+    : missingKey && draft.enabled && provider?.requiresApiKey
+      ? '该提供方需要密钥。请停用角色后保存，或输入新密钥。' : null;
 
   async function save() {
-    setBusy('save'); setNotice(null); setError(null);
+    if (active.current || refreshing || keyIssue) return;
+    const controller = new AbortController();
+    active.current = controller;
+    invalidate();
+    setBusy('save');
     const body: Record<string, unknown> = {
       provider: draft.provider,
       base_url: draft.baseUrl,
@@ -92,50 +113,66 @@ function AgentModelCard({ agent, providers, onSaved }:
     if (draft.clearApiKey) body.clear_api_key = true;
     try {
       const response = await fetch(`${modelConfigPath}/${agent.agentId}`, {
-        method: 'PUT', cache: 'no-store', redirect: 'error',
+        method: 'PUT', cache: 'no-store', redirect: 'error', signal: controller.signal,
         headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
         body: JSON.stringify(body),
       });
-      const payload: unknown = await response.json().catch(() => null);
+      if (controller.signal.aborted) return;
       if (!response.ok) {
-        setError(`保存失败：${errorDetail(payload) ?? `HTTP ${response.status}`}`);
+        setError(`保存失败（HTTP ${response.status}），请核对配置。`);
         return;
       }
-      setNotice('配置已保存。');
+      setStale(true);
       onSaved();
     } catch {
-      setError('保存失败：无法连接本地控制台服务。');
+      if (!controller.signal.aborted) setError('保存失败，无法连接本地控制台服务。');
     } finally {
+      active.current = null;
       setBusy(null);
     }
   }
 
   async function test() {
+    if (!canTest || active.current) return;
+    const controller = new AbortController();
+    active.current = controller;
+    const version = generation.current;
+    const current = () => version === generation.current && !controller.signal.aborted;
     setBusy('test'); setNotice(null); setError(null);
+    const timer = window.setTimeout(() => {
+      if (current()) setError('离线检查超时，未能确认结果。');
+      controller.abort();
+    }, 15000);
     try {
       const response = await fetch(`${modelConfigPath}/${agent.agentId}/test`, {
-        method: 'POST', cache: 'no-store', redirect: 'error',
-        headers: { Accept: 'application/json' },
+        method: 'POST', cache: 'no-store', redirect: 'error', signal: controller.signal,
+        credentials: 'omit', referrerPolicy: 'no-referrer',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ mode: 'OFFLINE', revision: agent.revision }),
       });
-      const payload: unknown = await response.json().catch(() => null);
-      if (!response.ok) {
-        setError(`测试失败：${errorDetail(payload) ?? `HTTP ${response.status}`}`);
+      if (!current()) return;
+      if (response.status === 409) {
+        setStale(true);
+        setError('已保存的配置发生变化，请重新读取配置。');
         return;
       }
-      const reply = parseTestReply(payload);
-      if (reply === null) {
-        setError('测试失败：响应格式无效。');
+      if (!response.ok || response.headers.get('content-type')?.split(';')[0]?.trim() !== 'application/json') {
+        setError('离线检查未完成，请核对配置和本地服务状态。');
         return;
       }
-      const latency = reply.latencyMs === null ? '' : `，耗时 ${reply.latencyMs} ms`;
-      if (reply.ok) {
-        setNotice(`连接成功${latency}：${reply.message}`);
-      } else {
-        setError(`连接失败${latency}：${reply.message}`);
+      const result: unknown = await response.json();
+      if (!current()) return;
+      if (!passedOfflineCheck(result, agent)) {
+        setError('离线检查未通过，请重新读取配置并核对检查记录。');
+        return;
       }
+      const scope = agent.agentId === 'A02' ? '配置与合成回环' : '仅核对配置';
+      setNotice(`离线检查通过 · ${scope} · 修订 ${agent.revision}。未验证密钥有效性和真实连通性。`);
     } catch {
-      setError('测试失败：无法连接本地控制台服务。');
+      if (current()) setError('离线检查未完成，无法获取有效回执。');
     } finally {
+      window.clearTimeout(timer);
+      active.current = null;
       setBusy(null);
     }
   }
@@ -176,7 +213,7 @@ function AgentModelCard({ agent, providers, onSaved }:
         : '尚未配置；点击“配置”填写提供方、Base URL、模型与密钥。'}
     </p>}
     {expanded && <div id={detailsId} className="model-details">
-      <div className="model-form">
+      <fieldset className="model-form" disabled={busy === 'save' || refreshing} aria-label="角色模型设置">
       <label htmlFor={`${idPrefix}-provider`}>提供方
         <select
           id={`${idPrefix}-provider`}
@@ -184,12 +221,11 @@ function AgentModelCard({ agent, providers, onSaved }:
           onChange={(event) => {
             const nextId = event.target.value;
             const preset = providers.find((item) => item.id === nextId);
-            setDraft((previous) => ({
-              ...previous,
+            edit({
               provider: nextId,
-              baseUrl: preset ? preset.baseUrl : previous.baseUrl,
-              model: preset ? preset.defaultModel : previous.model,
-            }));
+              baseUrl: preset?.baseUrl ?? draft.baseUrl,
+              model: preset?.defaultModel ?? draft.model,
+            });
           }}
         >
           {providers.map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}
@@ -220,8 +256,8 @@ function AgentModelCard({ agent, providers, onSaved }:
       </label>
       <label className="full" htmlFor={`${idPrefix}-api-key`}>API 密钥（仅本地加密保存）
         <input id={`${idPrefix}-api-key`} type="password" autoComplete="off" spellCheck={false}
-          value={draft.apiKey}
-          placeholder={agent.apiKeyConfigured
+          value={draft.apiKey} disabled={draft.clearApiKey}
+          placeholder={routeChanged && agent.apiKeyConfigured ? '更换提供方或地址后需重新确认密钥' : agent.apiKeyConfigured
             ? `已配置（${agent.apiKeyHint ?? '已配置'}），留空保持不变`
             : (provider?.requiresApiKey === false ? '该提供方不需要密钥' : '输入 API 密钥')}
           onChange={(event) => update('apiKey', event.target.value)} />
@@ -232,18 +268,24 @@ function AgentModelCard({ agent, providers, onSaved }:
         启用该角色模型
       </label>
       {agent.apiKeyConfigured && <label className="check">
-        <input type="checkbox" checked={draft.clearApiKey}
+        <input type="checkbox" checked={draft.clearApiKey} disabled={newKey}
           onChange={(event) => update('clearApiKey', event.target.checked)} />
         清除已保存的密钥
       </label>}
-    </div>
+      </fieldset>
+      {keyIssue && <p className="notice" role="status">{keyIssue}</p>}
       <div className="model-actions">
-        <button type="button" onClick={save} disabled={busy !== null}>
+        <button type="button" onClick={save} disabled={busy !== null || refreshing || keyIssue !== null}>
           {busy === 'save' ? '正在保存…' : '保存配置'}
         </button>
-        <button type="button" onClick={test} disabled={busy !== null || !agent.configured}>
-          {busy === 'test' ? '正在测试…' : '测试连接'}
+        <button type="button" onClick={test} disabled={!canTest} aria-describedby={`${idPrefix}-scope`}>
+          {busy === 'test' ? '正在检查…' : '测试连接'}
         </button>
+        <span className="model-check-hint" id={`${idPrefix}-scope`}>
+          仅离线检查{refreshing ? ' · 正在读取配置' : stale ? ' · 请重新读取配置'
+            : dirty ? ' · 请先保存更改' : !ready ? ' · 请先启用并保存配置'
+            : agent.agentId === 'A02' ? ' · 含 A02 合成回环' : ' · 仅核对已保存的配置'}
+        </span>
       </div>
       {notice !== null && <p className="notice" role="status">{notice}</p>}
       {error !== null && <p role="alert">{error}</p>}
@@ -264,6 +306,11 @@ export function ModelConfig() {
     | { kind: 'error'; message: string }
   >({ kind: 'loading' });
   const [tick, setTick] = useState(0);
+  const [refreshing, setRefreshing] = useState(false);
+  const refresh = () => {
+    setRefreshing(true);
+    setTick((value) => value + 1);
+  };
 
   useEffect(() => {
     let disposed = false;
@@ -284,6 +331,8 @@ export function ModelConfig() {
         if (!disposed) {
           setState({ kind: 'error', message: '模型配置暂不可用，请检查本地服务后重试。' });
         }
+      } finally {
+        if (!disposed) setRefreshing(false);
       }
     })();
     return () => {
@@ -296,13 +345,11 @@ export function ModelConfig() {
     <div className="section-top"><div>
       <p className="eyebrow">ROLE MODEL CONFIG</p>
       <h1 id="models-title">模型配置</h1>
-    </div><button type="button" onClick={() => setTick((value) => value + 1)}
-      disabled={state.kind === 'loading'}>重新读取配置</button></div>
+    </div><button type="button" onClick={refresh}
+      disabled={state.kind === 'loading' || refreshing}>重新读取配置</button></div>
     <p className="notice">
-      按 Agent 角色分别配置模型 API；API 密钥仅在本机加密保存，不入数据库、不进日志，页面只显示掩码。
-      连通测试只发送一条最小请求，不参与任何研究结论。
-      启用后，A02 假设生成与讨论参与角色发言会按各自配置调用模型：输出经严格 JSON 校验，假设生成失败会确定性回退本地模板，讨论发言失败则直接拒绝，调用审计不记录密钥或正文。
-      配置、连通测试与模型调用记录见左侧“调用记录”页。
+      <b>当前仅做离线检查</b>。保存或启用配置不会调用真实模型。密钥只显示掩码，提供方和地址不变时，留空可保留原密钥。
+      “测试连接”核对已保存的配置，A02 还会使用合成请求检查本机回环。未验证密钥有效性和真实连通性。
     </p>
     {state.kind === 'loading' && <p role="status">正在读取模型配置…</p>}
     {state.kind === 'error' && <p role="alert">{state.message}</p>}
@@ -313,7 +360,8 @@ export function ModelConfig() {
           key={agent.agentId}
           agent={agent}
           providers={state.snapshot.providers}
-          onSaved={() => setTick((value) => value + 1)}
+          refreshing={refreshing}
+          onSaved={refresh}
         />)}
       </div>
     </>}
