@@ -1,6 +1,12 @@
 # AI Quant Super Agent — 开发接管检查点
 
-## 最新接管检查点（2026-12-24 T12 X-01，内部通过，待主审）
+## 最新接管检查点（2026-12-24 T29，合成本机 HOST 内部通过，待主审）
+
+[交接及重放](../artifacts/v33/AUTO-HOST32/T29/BATCH.md) · [收据](../artifacts/v33/T29/host-261224-0923/result.json) · [容器记录](../artifacts/v33/T29/host-261224-0923/live02/events.jsonl) · [独审](../artifacts/v33/T29/host-261224-0923/independent3/REVIEW.md)。[X-01 主审](../artifacts/v33/REVIEW-HOST32-T12-X01-db9f36e/REVIEW.md)通过，T12 仍为 REAL / WAIT_EXT。
+
+T29 用 MissionWorker 和不同身份的 V2 解释器实测。正常、错误输入和实例中断三组分别完成、失败、冻结。研究方仅获正常和拒绝两项的状态与结论。独立审计明细留本机。严禁复用已消费的样例或重试未知曝光。只验证合成环境，未做物理断电、正式盲测、G6 或 R。主审后再决定 T32，本会话停止。
+
+## 历史接管检查点（2026-12-24 T12 X-01，内部通过，待主审）
 
 [T12 交接](../artifacts/v33/AUTO-HOST32/T12-X01/BATCH.md) · [收据](../artifacts/v33/T12/x01-261224-0856/result.json) · [实机记录](../artifacts/v33/T12/x01-261224-0856/host/report.json) · [独立复核](../artifacts/v33/T12/x01-261224-0856/independent/REVIEW.md)
 

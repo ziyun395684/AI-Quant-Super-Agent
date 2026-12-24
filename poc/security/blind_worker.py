@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import socket
 import sqlite3
@@ -322,9 +323,39 @@ def _probe_main() -> int:
     return 0 if all(checks.values()) else 1
 
 
+def _run_v2(*, interrupt_after_compute=False) -> None:
+    from poc.security.blind_v2 import interpret
+
+    run = _read_run()
+    # One output directory per durable host reservation. Claim it before
+    # reading any blind snapshots, even for a process restarted without a result.
+    with (OUTPUT_DIR / "consumed").open("xb") as handle:
+        handle.write(b"one")
+        handle.flush()
+        os.fsync(handle.fileno())
+    attempt = str(run["attempt_id"])
+    try:
+        result = interpret(
+            run,
+            _read(INPUT_DIR / "input_code", MAX_INPUT),
+            _read(INPUT_DIR / "input_parameters", MAX_RUN),
+            _read_blind_set,
+        )
+    except Exception as exc:  # noqa: BLE001 - only categories leave the blind process
+        category = exc.category if isinstance(exc, WorkerReject) else "EVAL_REJECTED"
+        _write_result(attempt, "NOT_EVALUATED", None, category, _failure_digest(run, category, exc))
+        return
+    if interrupt_after_compute:
+        os._exit(74)
+    _write_result(attempt, result.status, result.outcome, None, result.evidence_digest)
+
+
 def main() -> int:
     args = sys.argv[1:]
     try:
+        if args == ["v2"]:
+            _run_v2()
+            return 0
         if args == ["worker"]:
             _run_worker()
             return 0

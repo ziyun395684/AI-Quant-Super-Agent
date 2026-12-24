@@ -365,6 +365,14 @@ class BlindExecutionService:
                     created_at TEXT NOT NULL,
                     completed_at TEXT
                 );
+                CREATE TABLE IF NOT EXISTS blind_sample (
+                    attempt_id TEXT NOT NULL REFERENCES blind_attempt(attempt_id),
+                    symbol TEXT NOT NULL,
+                    session TEXT NOT NULL,
+                    snapshot TEXT NOT NULL,
+                    PRIMARY KEY(attempt_id, session)
+                );
+                CREATE INDEX IF NOT EXISTS blind_sample_snapshot ON blind_sample(snapshot);
                 CREATE INDEX IF NOT EXISTS blind_attempt_windows
                     ON blind_attempt (lineage_id, series_id, starts, stops);
                 """
@@ -420,8 +428,20 @@ class BlindExecutionService:
                     "starts, stops, kind) VALUES (?, ?, ?, ?, ?, ?)",
                     exposure,
                 ).rowcount
-                # Check after BOTH inserts. A trigger on the second write can
-                # change or remove the first even when both row counts are one.
+                samples = [
+                    (attempt_id, blind_set.symbol, day.isoformat(), ref)
+                    for day, ref in zip(blind_set.sessions, blind_set.refs, strict=True)
+                ]
+                conn.executemany(
+                    "INSERT INTO blind_sample(attempt_id,symbol,session,snapshot) VALUES(?,?,?,?)",
+                    samples,
+                )
+                stored = conn.execute(
+                    "SELECT attempt_id,symbol,session,snapshot FROM blind_sample "
+                    "WHERE attempt_id=? ORDER BY session",
+                    (attempt_id,),
+                ).fetchall()
+                # Re-read every fact after the last write, before granting permission.
                 overlap = " WHERE lineage_id=? AND series_id=? AND stops>? AND starts<?"
                 attempts = conn.execute(
                     "SELECT attempt_id, blind_set_id, authorization_id, blind_scope_digest, "
@@ -438,6 +458,7 @@ class BlindExecutionService:
                 if (
                     written != 1
                     or logged != 1
+                    or stored != samples
                     or attempts != [(*attempt, None, None, None, None)]
                     or exposures != [exposure]
                 ):
@@ -471,6 +492,29 @@ class BlindExecutionService:
         authorization_id: str,
     ) -> None:
         window = blind_set.window
+        # Use the actual UTC sessions and content, independent of paths, set IDs,
+        # declared windows, strategy revisions or caller-assigned series names.
+        first = blind_set.sessions[0].date().isoformat()
+        last = blind_set.sessions[-1].date().isoformat()
+        overlap = conn.execute(
+            "SELECT 1 FROM blind_sample WHERE symbol=? GROUP BY attempt_id "
+            "HAVING min(substr(session,1,10))<=? AND max(substr(session,1,10))>=? LIMIT 1",
+            (blind_set.symbol, last, first),
+        ).fetchone()
+        shared = conn.execute(
+            "SELECT 1 FROM blind_sample WHERE snapshot IN (SELECT value FROM json_each(?)) LIMIT 1",
+            (json.dumps(blind_set.refs),),
+        ).fetchone()
+        # Old ledgers do not contain normalized sessions. Retain the original
+        # reservation and freeze overlapping legacy windows even under new labels.
+        legacy = conn.execute(
+            "SELECT 1 FROM blind_attempt a WHERE blind_set_sha256=? OR "
+            "(starts<=? AND stops>? AND NOT EXISTS "
+            "(SELECT 1 FROM blind_sample s WHERE s.attempt_id=a.attempt_id)) LIMIT 1",
+            (blind_set.sha256, last, first),
+        ).fetchone()
+        if overlap or shared or legacy:
+            raise BlindExecutionRejected("blind content or coverage already consumed")
         exposure = conn.execute(
             "SELECT 1 FROM synthetic_blind_exposure WHERE lineage_id = ? AND series_id = ? "
             "AND starts < ? AND stops > ? LIMIT 1",

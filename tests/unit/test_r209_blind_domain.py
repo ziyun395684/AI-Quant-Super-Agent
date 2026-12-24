@@ -315,3 +315,261 @@ def test_worker_reports_only_category_on_input_tamper(tmp_path, monkeypatch) -> 
     assert result.outcome is None
     assert result.evidence_digest != sha256(raw).hexdigest()
     service.complete(authorization, result)
+
+
+# T29. Exercise durable identities independently of the container lifecycle.
+def _t29_claim(path, data, value="a"):
+    return BlindExecutionService(path).reserve(
+        data, candidate_id=CANDIDATE, submission_digest=value * 64
+    )
+
+
+def _t29_changed(delta=0):
+    from dataclasses import replace
+
+    change = timedelta(days=delta)
+    old = _blind_set()
+    return replace(
+        old,
+        blind_set_id="SYNTH-OTHER-SET",
+        lineage_id="SYNTH-OTHER-LINE",
+        protocol_id="SYNTH-OTHER-PROTOCOL",
+        sha256="5" * 64,
+        window=SyntheticBlindWindow(
+            "SYNTH-OTHER-SERIES", old.window.start + change, old.window.stop + change
+        ),
+        sessions=tuple(t + change for t in old.sessions),
+        refs=("6" * 64, "7" * 64, "8" * 64),
+    )
+
+
+@pytest.mark.parametrize("kind", ["same", "range", "revision", "actual", "shared_snapshot", "file"])
+def test_v33_t29_coverage_survives_identity_changes(tmp_path, kind):
+    from dataclasses import replace
+
+    path = tmp_path / "authority.db"
+    first = _blind_set()
+    _t29_claim(path, first)
+    alt = _t29_changed(2)
+    if kind == "same":
+        alt = replace(_t29_changed(), refs=first.refs)
+    elif kind == "revision":
+        alt = _t29_changed()
+    elif kind == "actual":
+        alt = replace(_t29_changed(9), sessions=first.sessions)
+    elif kind == "shared_snapshot":
+        alt = replace(_t29_changed(9), refs=(first.refs[-1], "7" * 64, "8" * 64))
+    elif kind == "file":
+        alt = replace(_t29_changed(9), sha256=first.sha256)
+    with pytest.raises(BlindExecutionRejected):
+        _t29_claim(path, alt, "b")
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("SELECT status FROM blind_attempt").fetchall() == [("RESERVED",)]
+        assert db.execute("SELECT count(*) FROM synthetic_blind_exposure").fetchone() == (1,)
+
+
+@pytest.mark.parametrize("finish", ["failed", "completed", "unknown"])
+def test_v33_t29_consumed_after_exit_independent_data_still_eligible(tmp_path, finish):
+    path = tmp_path / "authority.db"
+    first = _t29_claim(path, _blind_set())
+    if finish == "failed":
+        BlindExecutionService(path).fail(first, "EXECUTION_FAILED")
+    elif finish == "completed":
+        BlindExecutionService(path).complete(
+            first,
+            BlindResult(first.attempt_id, "COMPLETED", "SUPPORTED_ON_FIXTURE", None, "f" * 64),
+        )
+    with pytest.raises(BlindExecutionRejected):
+        _t29_claim(path, _t29_changed(1), "b")
+    assert _t29_claim(path, _t29_changed(3), "b").attempt_id != first.attempt_id
+
+
+def test_v33_t29_alias_concurrency(tmp_path):
+    path = tmp_path / "authority.db"
+    BlindExecutionService(path)
+    barrier = Barrier(2, timeout=10)
+
+    def claim(item):
+        barrier.wait()
+        try:
+            return _t29_claim(path, item).attempt_id
+        except BlindExecutionRejected:
+            return None
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        ids = list(pool.map(claim, [_blind_set(), _t29_changed(2)]))
+    assert ids.count(None) == 1
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("SELECT attempt_id FROM blind_attempt").fetchall() == [
+            (next(i for i in ids if i),)
+        ]
+        assert db.execute("SELECT count(*) FROM synthetic_blind_exposure").fetchone() == (1,)
+
+
+def test_v33_t29_v2_worker_fixed_disclosure(tmp_path, monkeypatch):
+    from poc.security import blind_v2
+
+    _, auth, _ = _worker_fixture(tmp_path, monkeypatch)
+    with pytest.raises(ValueError):
+        blind_v2.submission(b"arbitrary text", b"{}")
+    assert blind_v2.disclose(
+        BlindResult(auth.attempt_id, "NOT_EVALUATED", None, "DATA_REJECTED", "f" * 64)
+    ) == {"status": "NOT_EVALUATED", "outcome": None}
+
+
+def _v2_artifact(tmp_path):
+    from poc.research import strategy_spec_v2 as ss
+    from poc.research.local_strategy_registry import LocalStrategyRegistry, register_artifact_v2
+    from poc.research.strategy_runtime import _self_test_digest
+    from poc.security import blind_v2
+
+    spec = {
+        "schema": "StrategySpec.v2",
+        "market": "STOCK",
+        "period": "1d",
+        "entry": ["gt", ["field", "volume_lots"], ["int", 1]],
+        "exit": ["ge", ["held_sessions"], ["int", 4]],
+        "sizing": {"kind": "target_weight_bps", "value": 5000},
+        "execution_ref": "next-close-v2",
+        "risk_ref": "host-policy-fixture-v2",
+    }
+    compiled = ss.compile_strategy_spec(spec)
+    registry = LocalStrategyRegistry(tmp_path / "registry.db")
+    artifact, _ = register_artifact_v2(
+        registry,
+        "stock-t29",
+        spec,
+        compiler_version=compiled.compiler,
+        tests_digest=_self_test_digest(compiled),
+        model_call_ref="fixture-t29",
+    )
+    return blind_v2.package(registry, artifact)
+
+
+@pytest.mark.parametrize(
+    "invalid", ["none", "code", "manifest", "compiler", "candidate", "symbol", "db"]
+)
+def test_v33_t29_controlled_v2_interpreter(tmp_path, monkeypatch, invalid):
+    from poc.security import blind_v2
+
+    _, old, stage = _worker_fixture(tmp_path, monkeypatch)
+    code, params = _v2_artifact(tmp_path)
+    candidate, artifacts, _ = blind_v2.submission(code, params)
+    db = tmp_path / "second.db"
+    token = SyntheticAuditSubmissions(db).freeze(old.protocol_id, candidate, artifacts)
+    data = _blind_set(sha256_hex=old.blind_set_sha256)
+    host = BlindExecutionService(db)
+    auth = host.reserve(data, candidate_id=candidate, submission_digest=token)
+    run = build_run_manifest(auth, code=code, parameters=params)
+    if invalid == "code":
+        code = b"invalid"
+    elif invalid == "compiler":
+        params = params.replace(b'"compiler":', b'"extra":')
+        run["parameters_sha256"] = sha256(params).hexdigest()
+    elif invalid == "manifest":
+        run["submission_digest"] = "0" * 64
+    elif invalid == "db":
+        run["blind_set_sha256"] = "0" * 64
+    elif invalid == "candidate":
+        run["candidate_id"] = "SYNTH-ALIAS"
+    elif invalid == "symbol":
+        load = blind_worker._read_blind_set
+        monkeypatch.setattr(
+            blind_worker, "_read_blind_set", lambda manifest: ("BAD", load(manifest)[1])
+        )
+    for name, body in [
+        ("input_run", encode_run_manifest(run)),
+        ("input_code", code),
+        ("input_parameters", params),
+    ]:
+        (stage.inputs / name).write_bytes(body)
+    blind_worker._run_v2()
+    raw = (stage.outputs / "output_result").read_bytes()
+    result = parse_blind_result(raw, expected_attempt_id=auth.attempt_id)
+    assert result.status == ("COMPLETED" if invalid == "none" else "NOT_EVALUATED")
+    if invalid == "none":
+        assert result.outcome == "SUPPORTED_ON_FIXTURE"
+    else:
+        assert result.outcome is None
+    assert set(blind_v2.disclose(result)) == {"status", "outcome"}
+    host.complete(auth, result)
+    with pytest.raises(BlindExecutionRejected):
+        _t29_claim(db, _t29_changed())
+
+
+def test_v33_t29_sample_write_rollback_and_legacy(tmp_path):
+    path = tmp_path / "authority.db"
+    BlindExecutionService(path)
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute(
+            "CREATE TRIGGER no_sample BEFORE INSERT ON blind_sample BEGIN SELECT RAISE(IGNORE); END"
+        )
+    with pytest.raises(BlindExecutionRejected):
+        _t29_claim(path, _blind_set())
+    with closing(sqlite3.connect(path)) as db, db:
+        assert db.execute("SELECT count(*) FROM blind_attempt").fetchone() == (0,)
+        assert db.execute("SELECT count(*) FROM synthetic_blind_exposure").fetchone() == (0,)
+        db.execute("DROP TRIGGER no_sample")
+    _t29_claim(path, _blind_set())
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("DROP TABLE blind_sample")
+    with pytest.raises(BlindExecutionRejected):
+        _t29_claim(path, _t29_changed(1))
+    assert _t29_claim(path, _t29_changed(4))
+
+
+def test_v33_t29_worker_cannot_repeat_after_compute(tmp_path, monkeypatch):
+    from poc.security import blind_v2
+
+    _, old, stage = _worker_fixture(tmp_path, monkeypatch)
+    code, params = _v2_artifact(tmp_path)
+    candidate, artifacts, _ = blind_v2.submission(code, params)
+    db = tmp_path / "crash.db"
+    token = SyntheticAuditSubmissions(db).freeze(old.protocol_id, candidate, artifacts)
+    auth = BlindExecutionService(db).reserve(
+        _blind_set(sha256_hex=old.blind_set_sha256), candidate_id=candidate, submission_digest=token
+    )
+    run = build_run_manifest(auth, code=code, parameters=params)
+    for name, raw in (
+        ("input_run", encode_run_manifest(run)),
+        ("input_code", code),
+        ("input_parameters", params),
+    ):
+        (stage.inputs / name).write_bytes(raw)
+    calls = []
+    load = blind_worker._read_blind_set
+
+    def counted(run):
+        calls.append(1)
+        return load(run)
+
+    def interrupt(*values):
+        assert values[1] == "COMPLETED"
+        raise InterruptedError
+
+    monkeypatch.setattr(blind_worker, "_read_blind_set", counted)
+    monkeypatch.setattr(blind_worker, "_write_result", interrupt)
+    with pytest.raises(InterruptedError):
+        blind_worker._run_v2()
+    with pytest.raises(FileExistsError):
+        blind_worker._run_v2()
+    assert calls == [1] and not (stage.outputs / "output_result").exists()
+
+
+def test_v33_t29_staging_does_not_include_audit_generator(tmp_path):
+    from scripts.t29_blind_domain import stage
+
+    stage(tmp_path)
+    inventory = json.loads((tmp_path / "sources.json").read_bytes())
+    assert "scripts/t29_blind_domain.py" not in inventory
+    assert not (tmp_path / "runtime/scripts/t29_blind_domain.py").exists()
+    assert "scripts/t29_research_worker.py" in inventory
+    symbols = set()
+    for case in ("normal", "invalid", "interrupted"):
+        with closing(sqlite3.connect(tmp_path / case / "blind" / "blind.sqlite")) as conn:
+            symbol = json.loads(conn.execute("SELECT manifest FROM blind_set").fetchone()[0])[
+                "symbol"
+            ]
+        symbols.add(symbol)
+        assert len(symbol) >= 16
+    assert len(symbols) == 1

@@ -108,7 +108,7 @@ if (Test-Path .\tools\aqs_v33\check_plan.py) { python .\tools\aqs_v33\check_plan
 | T26 | DEV | T23 T24 T25 | PASS | fix1-261223-1454 | [完成 R2-11S 股票增强闭环](#v33-t26) |
 | T27 | DEV | T19 T20 T21 T22 | PASS | fix1-261223-1454 | [预注册四组研究对照与负对照](#v33-t27) |
 | T28 | REAL | T18 T26 T27 | PENDING | - | [实测 AI 与记忆的增量价值](#v33-t28) |
-| T29 | HOST | T24 T26 | PENDING | - | [让实际研究进程与独立盲域真正隔离](#v33-t29) |
+| T29 | HOST | T24 T26 | PASS | host-261224-0923 | [让实际研究进程与独立盲域真正隔离](#v33-t29) |
 | T30 | DEV | T24 T25 T26 | PASS | fix1-261223-1657 | [股票研究级准入结构与证据失效](#v33-t30) |
 | T31 | DEV | T17 T20 | PASS | fix2-261223-1906 | [持久运行、恢复与防止空转](#v33-t31) |
 | T32 | HOST | T08 T26 T31 | PENDING | - | [对真实进程做故障注入和资源验证](#v33-t32) |
