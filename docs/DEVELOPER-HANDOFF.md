@@ -1,6 +1,14 @@
 # AI Quant Super Agent — 开发接管检查点
 
-## 最新接管检查点（2026-12-24 T12 本机受控宿主已断网部署）
+## 最新接管检查点（2026-12-24 T12 本机账号受控交接通过）
+
+[验收与命令](../artifacts/v33/T12/enroll-261224-2248/FINAL.md) · [签收核验](../artifacts/v33/T12/enroll-261224-2248/main/verify.log) · [交接后阻断](../artifacts/v33/T12/enroll-261224-2248/main/post.log) · [运维说明](T12-CONTROLLED-HOST.md)
+
+当前超级管理员的 A02 已绑定并完成实际安装。只读验证返回 BOUND_AND_VERIFIED。保留工作台、本机 DPAPI 登记、独立系统签署卷及原待命四卷。禁止再次运行 init 或 bind。后续仅在相同 Windows 用户环境执行只读 verify。源码与冻结镜像、待命实例和卷归属见验收记录。实跑去重 157 项，另验临时账号和本人实际签收。
+
+下一项仍为 T12 X-02。当前只核对固定官方地址的无凭据 TLS 握手，执行网络仍关闭。安装签署不提供 request 或 readiness，正式执行前另需计划与安装关联、受限运行和停机证据、当期费率及全新授权。REAL 为 WAIT_EXT。普通用户注册、保存本人配置不依赖本机超级管理员签署，普通用户网页交接尚未实现。
+
+## 上一检查点（2026-12-24 T12 本机受控宿主已断网部署）
 
 [复核与重放](../artifacts/v33/T12/host-261224-2224/FINAL.md) · [收据](../artifacts/v33/T12/host-261224-2224/result.json) · [独审](../artifacts/v33/T12/host-261224-2224/independent/DEPLOY.md) · [运维说明](T12-CONTROLLED-HOST.md)
 

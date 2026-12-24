@@ -86,6 +86,10 @@ def origin_digest(fields: dict) -> str:
 def intent(registry: dict) -> dict:
     """Public information to be signed separately by the requester and system."""
     try:
+        if registry.get("schema") == "AQS.T12.LocalEnrollment.1":
+            from poc.model_gateway.x02_enrollment import validate
+
+            return validate(registry)
         _validate(registry)
         require(registry["schema"] == USER_SCHEMA and registry["source"] == "CONTROLLED_HOST")
         policy = registry["custody"]
@@ -182,8 +186,13 @@ def _private_folder(folder):
         require(info.st_uid == os.geteuid() and info.st_mode & 0o077 == 0)
 
 
-def _installed(root, registry):
-    body = intent(registry)
+def _installed(root, registry, *, historical=False):
+    if historical:
+        from poc.model_gateway.x02_enrollment import validate
+
+        body = validate(registry, historical=True)
+    else:
+        body = intent(registry)
     _private_folder(root)
     owner = root / "owners" / registry["account_id"]
     store = owner / ".secrets"
