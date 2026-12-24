@@ -1,9 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+const root = process.env.AQS_WORKSPACE_DIST
+  ? pathToFileURL(resolve(process.env.AQS_WORKSPACE_DIST) + '/')
+  : new URL('../dist-workspace/', import.meta.url);
 
 test('independent workspace entry publishes local assets only', () => {
-  const root = new URL('../dist-workspace/', import.meta.url);
   const html = readFileSync(new URL('workspace.html', root), 'utf-8');
   const assets = Array.from(html.matchAll(/(?:src|href)="(.+?)"/g), ([, path]) => path);
   assert.ok(assets.length >= 2);
@@ -21,7 +26,6 @@ test('independent workspace entry publishes local assets only', () => {
 });
 
 test('workspace has an offline A02 preflight without privileged account controls', () => {
-  const root = new URL('../dist-workspace/', import.meta.url);
   const html = readFileSync(new URL('workspace.html', root), 'utf-8');
   const entry = html.match(/src="\/(assets\/[\w.-]+\.js)"/)?.[1];
   assert.ok(entry);
@@ -33,7 +37,6 @@ test('workspace has an offline A02 preflight without privileged account controls
 });
 
 test('workspace usage routes cover personal, read-only admin and synthetic sample flows', () => {
-  const root = new URL('../dist-workspace/', import.meta.url);
   const html = readFileSync(new URL('workspace.html', root), 'utf-8');
   const entry = html.match(/src="\/(assets\/[\w.-]+\.js)"/)?.[1];
   assert.ok(entry);
@@ -41,5 +44,22 @@ test('workspace usage routes cover personal, read-only admin and synthetic sampl
   for (const marker of ['/usage/example', '/admin/accounts/', 'estimatedCny', 'unknownCalls',
     'unpricedCalls', 'cacheHitTokens', 'cacheMissTokens', 'priceVersion']) {
     assert.ok(code.includes(marker), marker);
+  }
+});
+
+test('workspace bundles the complete research console through its authenticated gateway', () => {
+  const html = readFileSync(new URL('workspace.html', root), 'utf-8');
+  const entry = html.match(/src="\/(assets\/[\w.-]+\.js)"/)?.[1];
+  assert.ok(entry);
+  const source = readFileSync(new URL(entry, root), 'utf-8');
+  for (const marker of ['/api/workspace/console', '/dashboard/overview', '/dashboard/research',
+    '/dashboard/evaluation', '/dashboard/audit', '/dashboard/replay', '/dashboard/assets',
+    '/dashboard/memory', '/dashboard/data', '/dashboard/resources', '/dashboard/safety',
+    '/dashboard/model-config/audits', '/research/missions', '/research/stock-reference',
+    '/chat/messages', '/ws/events', '/dashboard/events', 'hashchange', 'pushState', 'replaceState']) {
+    assert.ok(source.includes(marker), marker);
+  }
+  for (const path of ['/api/chat/messages', '/api/v1/research/missions', '/api/v1/dashboard/events']) {
+    assert.ok(!source.includes(path), path);
   }
 });

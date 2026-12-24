@@ -80,6 +80,7 @@ export class Session {
   readonly user: User;
   #token: string;
   #expire: (session: Session) => void;
+  #streams = new Set<WebSocket>();
 
   constructor(data: {token: string; user: User}, expire: (session: Session) => void) {
     this.user = data.user;
@@ -87,13 +88,42 @@ export class Session {
     this.#expire = expire;
   }
 
-  request = async (path: string, init: RequestInit) => {
+  #clear() {
+    this.#token = '';
+    for (const socket of this.#streams) socket.close();
+    this.#streams.clear();
+  }
+
+  // Session credentials are sent only in the first frame of an allowed same-origin stream.
+  socket = (path: string) => {
+    if (!this.#token || !/^\/api\/workspace\/console\/(?:ws|dashboard|research\/missions\/[\w-]+)\/events$/.test(path)) {
+      throw new RequestError('实时连接不可用。');
+    }
+    const url = new URL(path, location.href);
+    url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+    const socket = new WebSocket(url);
+    this.#streams.add(socket);
+    socket.addEventListener('open', () => {
+      if (!this.#token || !this.#streams.has(socket)) return socket.close();
+      socket.send(JSON.stringify({token: this.#token}));
+    }, {once:true});
+    socket.addEventListener('close', event => {
+      this.#streams.delete(socket);
+      if (event.code === 4401 && this.#token) {
+        this.#clear();
+        this.#expire(this);
+      }
+    }, {once:true});
+    return socket;
+  };
+
+  request = async (path: string, init: RequestInit = {}) => {
     if (!this.#token) throw new RequestError('请重新登录。');
     const headers = new Headers(init.headers);
     headers.set('Authorization', 'Bearer ' + this.#token);
     const response = await send(path, { ...init, headers });
     if (response.status === 401 && this.#token) {
-      this.#token = '';
+      this.#clear();
       this.#expire(this);
     }
     return response;
@@ -109,7 +139,7 @@ export class Session {
 
   async logout() {
     const pending = this.request(base + '/logout', { ...json({}), keepalive: true });
-    this.#token = '';
+    this.#clear();
     return (await pending).ok;
   }
 }

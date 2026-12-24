@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
@@ -146,7 +147,24 @@ def create_app(
     tdx_futures_dir: Path | str | None = None,
     stock_csv_dir: Path | str | None = None,
     research_out_dir: Path | str | None = None,
+    workspace_command: Callable[[str], str | None] | None = None,
 ) -> FastAPI:
+    workspace = workspace_command is not None
+    if workspace and (
+        not callable(workspace_command)
+        or tasks_database is None
+        or any(
+            option is not None
+            for option in (
+                model_router,
+                worker_loop_interval,
+                tdx_futures_dir,
+                stock_csv_dir,
+                research_out_dir,
+            )
+        )
+    ):
+        raise ValueError("workspace chat only accepts isolated synthetic tasks")
     if poll_seconds <= 0:
         raise ValueError("poll_seconds must be positive")
     if worker_loop_interval is not None and tasks_database is None:
@@ -181,17 +199,18 @@ def create_app(
         journal = SyntheticTaskJournal(create_engine(f"sqlite+pysqlite:///{Path(tasks_database)}"))
         journal.initialize()
         gateway = LocalChatCommandGateway(journal, chat, research_database=research_database)
-        research_executor = LocalResearchExecutor(
-            tdx_futures_dir=futures_dir,
-            stock_csv_dir=csv_dir,
-            register_database=register_database,
-            out_dir=out_dir,
-        )
+        if not workspace:
+            research_executor = LocalResearchExecutor(
+                tdx_futures_dir=futures_dir,
+                stock_csv_dir=csv_dir,
+                register_database=register_database,
+                out_dir=out_dir,
+            )
         runner = LocalTaskRunner(
             journal,
             chat,
             work_type=worker_work_type,
-            request_executor=research_executor.execute,
+            request_executor=research_executor.execute if research_executor else None,
         )
         if model_router is not None:
             natural_language = LocalNaturalLanguageChat(
@@ -204,6 +223,7 @@ def create_app(
         task_loop = LocalTaskLoop(
             runner,
             interval_seconds=5.0 if worker_loop_interval is None else worker_loop_interval,
+            max_background_ticks=12 if workspace else None,
         )
 
     auto_loop = worker_loop_interval is not None and task_loop is not None
@@ -218,7 +238,12 @@ def create_app(
             if auto_loop and task_loop is not None:
                 task_loop.stop()
 
-    app = FastAPI(title="AQS Public Chat (local)", lifespan=lifespan if auto_loop else None)
+    app = FastAPI(
+        title="AQS Public Chat (local)",
+        lifespan=lifespan if auto_loop else None,
+        openapi_url=None if workspace else "/openapi.json",
+        redirect_slashes=not workspace,
+    )
     app.state.chat = chat
     app.state.human_id = human_id
     app.state.gateway = gateway
@@ -279,6 +304,13 @@ def create_app(
 
     @app.post("/api/chat/messages")
     def post_message(body: MessageIn, background_tasks: BackgroundTasks) -> dict:
+        if workspace and (
+            body.message_type is not MessageType.TEXT
+            or body.card is not None
+            or body.execution_status is not None
+            or body.model_call_id is not None
+        ):
+            raise ChatRejected("仅服务端可提交研究卡片、回执和调用记录")
         message = chat.post(
             Sender.human(human_id),
             body.content,
@@ -296,6 +328,30 @@ def create_app(
             model_call_id=body.model_call_id,
         )
         if body.message_type is MessageType.TEXT:
+            if workspace_command is not None:
+                # The tenant's controller resolves the exact scope and confirms mutations.
+                status = None
+                try:
+                    result = workspace_command(message["content"])
+                except (ValueError, RuntimeError, OSError, HTTPException):
+                    result = "未取得研究任务回执，请在研究任务中核对状态。"
+                    status = ExecutionStatus.FAILED
+                if result is not None:
+                    chat.post(
+                        Sender.system(),
+                        result[:1200],
+                        message_type=MessageType.CONTROL_CARD,
+                        references=(Reference("message", message["message_id"]),),
+                        topic_id=message["topic_id"],
+                        card={"command_id": message["message_id"], "result": result[:500]},
+                        execution_status=status,
+                    )
+                    return message
+                try:
+                    parse_commands(message["content"])
+                except CommandRejected:
+                    # Ordinary conversation never starts an implicit model request.
+                    return message
             if gateway is not None and natural_language is not None:
                 try:
                     parse_commands(body.content)
@@ -342,6 +398,8 @@ def create_app(
     ) -> dict:
         if runner is None:
             raise HTTPException(status_code=400, detail="tasks_database is not configured")
+        if workspace and task_now is not None:
+            raise ChatRejected("工作台时间由服务端提供")
         stamp = int(time.time()) if task_now is None else task_now
         return runner.tick(task_now=stamp, max_tasks=max_tasks).as_dict()
 
@@ -407,6 +465,8 @@ def create_app(
 
     @app.post("/api/chat/read-state", status_code=204)
     def read_state(body: ReadStateIn) -> None:
+        if workspace and body.sequence > _latest_version(chat):
+            raise ChatRejected("消息序号超过当前群聊范围")
         chat.mark_read(human_id, body.sequence)
 
     @app.websocket("/ws/events")

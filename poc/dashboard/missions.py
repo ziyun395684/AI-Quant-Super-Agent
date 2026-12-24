@@ -44,6 +44,12 @@ def _evidence(entry):
 class MissionConsole(MissionControl):
     reference = None
 
+    def ids(self):
+        return tuple(self.worker.projects)
+
+    def listing(self):
+        return [self.snapshot(mid) for mid in self.ids()]
+
     def snapshot(self, mid):
         with self.worker.engine.connect() as conn:
             conn.exec_driver_sql("BEGIN")
@@ -155,7 +161,7 @@ def mount_missions(app, console):
 
     def require(mid=None):
         console.auth.require(console.credential, Action.VIEW_AUTHORIZED_PROGRESS)
-        if mid is not None and mid not in console.worker.projects:
+        if mid is not None and mid not in console.ids():
             raise HTTPException(404, "MISSION_NOT_FOUND")
 
     @app.exception_handler(PermissionError)
@@ -192,7 +198,7 @@ def mount_missions(app, console):
     @app.get(_PATH)
     def listing():
         require()
-        return {"missions": [console.snapshot(mid) for mid in console.worker.projects]}
+        return {"missions": console.listing()}
 
     @app.get(_PATH + "/{mid}")
     def mission(mid: str):
@@ -213,7 +219,7 @@ def mount_missions(app, console):
     @app.websocket(_PATH + "/{mid}/events")
     async def updates(socket: WebSocket, mid: str):
         # Notification only. On reconnect the client always fetches the complete journal.
-        if not _local(socket, True) or mid not in console.worker.projects:
+        if not _local(socket, True) or mid not in await run_in_threadpool(console.ids):
             await socket.close(code=1008)
             return
         await socket.accept()

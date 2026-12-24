@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import sqlite3
@@ -25,6 +26,12 @@ _LIMITS = {
 }
 _METRICS = ("returnPct", "drawdownPct", "sharpe")
 _USAGE = ("requests", "tokens", "costMinor")
+
+
+def _view_digest(owner, sid, run, payload):
+    return hashlib.sha256(
+        json.dumps([owner, sid, run, payload], ensure_ascii=False).encode()
+    ).hexdigest()
 
 
 def _time():
@@ -117,6 +124,10 @@ class Library:
                 latest INTEGER NOT NULL, requests INTEGER,tokens INTEGER,costMinor INTEGER
             );
             CREATE INDEX IF NOT EXISTS owner_strategy ON strategies(ownerId,id);
+            CREATE TABLE IF NOT EXISTS research_views (
+                strategy TEXT PRIMARY KEY REFERENCES strategies(id), run TEXT UNIQUE NOT NULL,
+                payload TEXT NOT NULL,digest TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS versions (
                 strategy TEXT NOT NULL REFERENCES strategies(id), version INTEGER NOT NULL,
                 updatedAt TEXT NOT NULL,title TEXT NOT NULL,returnPct REAL,drawdownPct REAL,
@@ -249,11 +260,34 @@ class Library:
         with self.transaction() as db:
             return _detail(db, user, sid)
 
-    def _write(self, user, drafts, *, usage=None, sid=None, expected=None):
+    def _write(self, user, drafts, *, usage=None, sid=None, expected=None, views=None, run=None):
         for draft in drafts:
             _validate(draft)
         source = "MANUAL" if usage is None else "SYNTHETIC"
         with self.transaction() as db:
+            if run is not None:
+                previous = db.execute(
+                    "SELECT v.strategy,v.payload,v.digest,s.requests,s.tokens,s.costMinor FROM research_views v JOIN strategies s ON s.id=v.strategy "
+                    "WHERE v.run=? AND s.ownerId=?",
+                    (run, user["id"]),
+                ).fetchone()
+                if previous:
+                    sid = previous["strategy"]
+                    saved = [
+                        json.loads(r[0])
+                        for r in db.execute(
+                            "SELECT payload FROM versions WHERE strategy=? ORDER BY version", (sid,)
+                        )
+                    ]
+                    if (
+                        previous["digest"]
+                        != _view_digest(user["id"], sid, run, previous["payload"])
+                        or json.loads(previous["payload"]) != views
+                        or saved != drafts
+                        or tuple(previous[key] for key in _USAGE) != usage
+                    ):
+                        raise ValueError("研究任务与已归档版本不一致")
+                    return _detail(db, user, sid)
             if sid is None:
                 sid = uuid4().hex
                 first = 1
@@ -293,6 +327,12 @@ class Library:
                         json.dumps(draft, ensure_ascii=False, allow_nan=False),
                     ),
                 )
+            if views is not None:
+                payload = json.dumps(views, ensure_ascii=False, allow_nan=False)
+                digest = _view_digest(user["id"], sid, run or sid, payload)
+                db.execute(
+                    "INSERT INTO research_views VALUES(?,?,?,?)", (sid, run or sid, payload, digest)
+                )
             _audit(db, user, "保存策略版本" if usage is None else "归档合成研究", sid)
             return _detail(db, user, sid)
 
@@ -305,13 +345,30 @@ class Library:
                 raise HTTPException(400, "请指定有效的原版本")
         return self._write(user, [draft], sid=sid, expected=expected)
 
-    def archive(self, user, result):
+    def archive(self, user, result, *, run=None):
         usage = tuple(result[k] for k in _USAGE)
         if not result["versions"] or any(
             v is not None and (type(v) is not int or v < 0) for v in usage
         ):
             raise ValueError("invalid archive")
-        return self._write(user, result["versions"], usage=usage)
+        return self._write(
+            user, result["versions"], usage=usage, views=result.get("views"), run=run
+        )
+
+    def research_views(self, user):
+        owner = user["id"]
+        results = {}
+        with closing(sqlite3.connect(self.database)) as db:
+            for sid, run, payload, digest in db.execute(
+                """SELECT s.id,v.run,v.payload,v.digest FROM research_views v
+                   JOIN strategies s ON v.strategy=s.id
+                   WHERE s.ownerId=? AND s.source='SYNTHETIC' ORDER BY v.rowid DESC""",
+                (owner,),
+            ):
+                if _view_digest(owner, sid, run, payload) != digest:
+                    raise ValueError("研究档案校验失败")
+                results[run] = json.loads(payload)
+        return results
 
     def accounts(self, user, users):
         require_admin(user)

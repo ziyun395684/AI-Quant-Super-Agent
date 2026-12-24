@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { useConsole } from './consoleTransport';
 import { eventsPath, invalidatedRevision, overviewPath, parseSnapshot, type Snapshot } from './contract';
 
 type Overview =
@@ -10,6 +11,7 @@ const snapshotRetryDelays = [500, 1000] as const;
 type Stream = 'idle' | 'connecting' | 'syncing' | 'open' | 'unsynced' | 'offline' | 'denied';
 
 export function useOverview() {
+  const api = useConsole();
   const [overview, setOverview] = useState<Overview>({ kind: 'loading' });
   const [stream, setStream] = useState<Stream>('idle');
   const [attempt, setAttempt] = useState(0);
@@ -48,7 +50,7 @@ export function useOverview() {
       const timeout = window.setTimeout(() => operation.abort(), 5000);
       const current = () => !disposed && !halted && request === operation;
       try {
-        const response = await fetch(overviewPath, {
+        const response = await api.request(overviewPath, {
           signal: operation.signal,
           cache: 'no-store',
           redirect: 'error',
@@ -91,9 +93,7 @@ export function useOverview() {
     function connect() {
       if (disposed || halted) return;
       setStream('connecting');
-      const endpoint = new URL(eventsPath, location.href);
-      endpoint.protocol = endpoint.protocol === 'https:' ? 'wss:' : 'ws:';
-      const transport = new WebSocket(endpoint);
+      const transport = api.socket(eventsPath);
       socket = transport;
       const current = () => !disposed && !halted && socket === transport;
       let synchronization = 0;
@@ -154,7 +154,7 @@ export function useOverview() {
         socket.close();
       }
     };
-  }, [attempt]);
+  }, [api, attempt]);
 
   return { overview, stream, reload: () => setAttempt((value) => value + 1) };
 }

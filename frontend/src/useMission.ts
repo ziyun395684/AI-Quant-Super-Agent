@@ -1,9 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
+import { useConsole } from './consoleTransport';
 import { missionIds, missionsPath, parseMission, type Mission } from './contract';
 
 type Status = 'loading'|'ready'|'sync'|'offline'|'denied'|'unavailable'|'empty';
 
 export function useMission() {
+  const api = useConsole();
   const [ids, setIds] = useState<string[]>([]);
   const [selected, select] = useState('');
   const [version, reload] = useState(0);
@@ -51,7 +53,7 @@ export function useMission() {
       if (!navigator.onLine) return retry();
       const seq = generation;
       try {
-        const list = await fetch(missionsPath, {cache:'no-store',signal:AbortSignal.timeout(6000)});
+        const list = await api.request(missionsPath, {cache:'no-store',signal:AbortSignal.timeout(6000)});
         if (stale(seq)) return;
         if (list.status === 403) return deny();
         if (!list.ok) throw new Error();
@@ -60,12 +62,17 @@ export function useMission() {
         setIds(registry);
         const mid = selected || registry[0];
         if (!mid || !registry.includes(mid)) {
+          last.current = undefined;
           setMission(undefined);
           setStatus('empty');
           return;
         }
+        if (known && known.id !== mid) {
+          known = last.current = undefined;
+          setMission(undefined);
+        }
         const path = missionsPath + '/' + encodeURIComponent(mid);
-        const ws = new WebSocket('ws://' + location.host + path + '/events');
+        const ws = api.socket(path + '/events');
         socket = ws;
         // A new connection revalidates the optional archive even at the same revision.
         const session = ++sessionCounter.current;
@@ -80,7 +87,7 @@ export function useMission() {
           const ticket = ++generation;
           setStatus('sync');
           try {
-            const res = await fetch(path,{cache:'no-store',signal:AbortSignal.timeout(6000)});
+            const res = await api.request(path,{cache:'no-store',signal:AbortSignal.timeout(6000)});
             if (stale(ticket)) return;
             if (res.status === 403) return deny();
             if (!res.ok) throw new Error();
@@ -112,6 +119,6 @@ export function useMission() {
       window.removeEventListener('offline',retry);
       window.removeEventListener('online',connect);
     };
-  }, [selected,version]);
+  }, [api, selected,version]);
   return {mission,ids,select,status,referenceSession,refresh: () => reload(n => n+1)};
 }

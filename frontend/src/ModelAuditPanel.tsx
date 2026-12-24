@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { useConsole } from './consoleTransport';
 import {
   MODEL_AUDIT_PAGE_SIZE, modelAuditPath, parseModelAuditPage,
   type ModelCallAudit,
@@ -64,6 +65,7 @@ function auditSummary(entry: ModelCallAudit): string {
 }
 
 export function ModelAudits() {
+  const api = useConsole();
   const [audits, setAudits] = useState<
     | { kind: 'loading' }
     | { kind: 'ready'; items: ModelCallAudit[]; total: number; limit: number; offset: number }
@@ -78,7 +80,7 @@ export function ModelAudits() {
     setAudits({ kind: 'loading' });
     (async () => {
       try {
-        const response = await fetch(modelAuditPath(auditPage * MODEL_AUDIT_PAGE_SIZE, MODEL_AUDIT_PAGE_SIZE), {
+        const response = await api.request(modelAuditPath(auditPage * MODEL_AUDIT_PAGE_SIZE, MODEL_AUDIT_PAGE_SIZE), {
           signal: controller.signal, cache: 'no-store', redirect: 'error',
           headers: { Accept: 'application/json' },
         });
@@ -101,7 +103,7 @@ export function ModelAudits() {
       disposed = true;
       controller.abort();
     };
-  }, [tick, auditPage]);
+  }, [api, tick, auditPage]);
 
   const auditPages = audits.kind === 'ready'
     ? Math.max(1, Math.ceil(audits.total / audits.limit)) : 1;

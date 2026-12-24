@@ -8,7 +8,8 @@ if (!run || !Number.isInteger(port) || port < 1024 || port > 65535) {
 }
 
 export default defineConfig({
-  testDir: '.', testMatch: process.env.AQS_BROWSER_ACCESS === '1' ? 'access.spec.ts' : 'accounts.spec.ts',
+  testDir: '.', testMatch: process.env.AQS_BROWSER_UNIFIED === '1' ? 'unified.spec.ts'
+    : process.env.AQS_BROWSER_ACCESS === '1' ? 'access.spec.ts' : 'accounts.spec.ts',
   workers: 1, retries: 0, timeout: 240000,
   outputDir: resolve(run, 'playwright'),
   reporter: [['list'], ['junit', { outputFile: resolve(run, 'browser.xml') }]],

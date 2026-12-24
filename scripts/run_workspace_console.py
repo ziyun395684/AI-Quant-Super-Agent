@@ -114,7 +114,8 @@ def main():
             proxy_headers=False,
             access_log=False,
             server_header=False,
-            ws="none",
+            ws="websockets-sansio",
+            ws_max_size=4096,
         )
     except AccountError as exc:
         parser.error(str(exc))

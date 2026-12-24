@@ -96,6 +96,7 @@ class LocalTaskLoop:
         max_tasks: int = 5,
         max_expiries: int = 2,
         utcnow: Callable[[], datetime] | None = None,
+        max_background_ticks: int | None = None,
     ) -> None:
         if not isinstance(runner, LocalTaskRunner):
             raise LocalTaskLoopRejected("typed local task runner required")
@@ -103,6 +104,11 @@ class LocalTaskLoop:
         self._interval_seconds = _positive_seconds(interval_seconds, "interval_seconds")
         self._max_tasks = _positive_int(max_tasks, "max_tasks")
         self._max_expiries = _positive_int(max_expiries, "max_expiries")
+        self._tick_limit = (
+            None
+            if max_background_ticks is None
+            else _positive_int(max_background_ticks, "max_background_ticks")
+        )
         clock = (lambda: datetime.now(UTC)) if utcnow is None else utcnow
         if not callable(clock):
             raise LocalTaskLoopRejected("utcnow must be callable")
@@ -240,11 +246,16 @@ class LocalTaskLoop:
         return tuple(results)
 
     def _background_serve(self) -> None:
+        remaining = self._tick_limit
         while not self._stop_event.is_set():
             try:
                 self.tick()
             except Exception as exc:  # noqa: BLE001 - record and keep the daemon alive
                 self._record_error(exc)
+            if remaining is not None:
+                remaining -= 1
+                if remaining == 0:
+                    break
             if self._stop_event.wait(self._interval_seconds):
                 break
 

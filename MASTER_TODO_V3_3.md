@@ -113,7 +113,7 @@ if (Test-Path .\tools\aqs_v33\check_plan.py) { python .\tools\aqs_v33\check_plan
 | T31 | DEV | T17 T20 | PASS | fix2-261223-1906 | [持久运行、恢复与防止空转](#v33-t31) |
 | T32 | HOST | T08 T26 T31 | PASS | host-261224-1035 | [对真实进程做故障注入和资源验证](#v33-t32) |
 | T33 | DEV | T20 T24 T27 T31 | PASS | fix2-261223-2037 | [用独立验证控制知识和能力升级](#v33-t33) |
-| T34 | DEV | T26 T31 | PASS | accounts-261224-2018 | [实现看得见且能停止的最小控制台](#v33-t34) |
+| T34 | DEV | T26 T31 | PASS | merge-261224-2358 | [实现看得见且能停止的最小控制台](#v33-t34) |
 | T35 | REAL | T18 T26 T29 T30 T32 T34 | PENDING | - | [股票真实增强闭环与长期观察](#v33-t35) |
 | T36 | DEV | T10 T14 T15 T21 | PASS | fix1-261223-2325 | [期货独立策略、合约与逐日结算](#v33-t36) |
 | T37 | HOST | T36 | PENDING | - | [核实期货 B12 的真实证据](#v33-t37) |

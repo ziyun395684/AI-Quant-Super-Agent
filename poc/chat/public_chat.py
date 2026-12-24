@@ -364,6 +364,7 @@ class PublicChat:
             raise ChatRejected("invalid project identifier")
         stamp = _now(now)
         with self.engine.begin() as conn:
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
             if topic_id is None:
                 count = conn.execute(select(func.count()).select_from(topics_t)).scalar_one()
                 topic_id = f"TOPIC-{count + 1:03d}"
@@ -487,6 +488,9 @@ class PublicChat:
         message_id = f"MSG-{uuid.uuid4().hex[:16]}"
 
         with self.engine.begin() as conn:
+            # Reserve the SQLite writer before reading the room and outbox sequence.
+            # Two tabs, or a tab and an Agent, can otherwise choose the same number.
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
             if (
                 conn.execute(
                     select(members_t.c.member_id).where(members_t.c.member_id == sender.member_id)
@@ -841,6 +845,7 @@ class PublicChat:
             raise ChatRejected("sequence must be a non-negative integer")
         stamp = _now(now)
         with self.engine.begin() as conn:
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
             if (
                 conn.execute(
                     select(members_t.c.member_id).where(members_t.c.member_id == member)

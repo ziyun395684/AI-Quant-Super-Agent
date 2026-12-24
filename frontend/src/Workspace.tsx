@@ -1,5 +1,8 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { createRoot } from 'react-dom/client';
+import { ChatPanel } from './ChatPanel';
+import { ConsolePage, pages, type PageId } from './ConsolePages';
+import { ConsoleTransport } from './consoleTransport';
 import { WorkspaceModels } from './WorkspaceModels';
 import { Accounts, AuditTrail, ModelOverview } from './WorkspaceAdmin';
 import { Board, DetailView, Editor } from './WorkspaceStrategies';
@@ -51,7 +54,7 @@ function Entry({ enter, status }: { enter: (result: Awaited<ReturnType<typeof si
       <Brand />
       <div><p className="kicker">QUANTITATIVE RESEARCH</p>
         <h1>量化研究工作台</h1>
-        <p>整理策略版本、核对回测记录，跟踪每次研究的判断与变化。</p>
+        <p>启动自主研究，和团队讨论假设，核对每轮试验与策略版本。</p>
       </div>
       <svg aria-hidden="true" className="strata" viewBox="0 0 500 180" fill="none">
         {Array.from({length: 21}, (_, i) =>
@@ -89,14 +92,26 @@ function Entry({ enter, status }: { enter: (result: Awaited<ReturnType<typeof si
   </main>;
 }
 
-type Menu = 'mine' | 'models' | 'usage' | 'ranking' | 'accounts' | 'audit';
-const labels: Record<Menu,string> = {
-  mine: '我的策略', models: '模型配置', usage: '模型用量', ranking: '策略排行', accounts: '用户研究', audit: '访问审计',
+type Menu = PageId | 'mine' | 'usage' | 'ranking' | 'accounts' | 'access-log';
+const labels = {
+  ...Object.fromEntries(pages) as Record<PageId,string>,
+  mine: '我的策略', usage: '模型用量', ranking: '策略排行', accounts: '用户研究', 'access-log': '访问审计',
 };
+
+// Bookmarks identify a center only. Filters, users, drafts and object IDs stay in memory.
+const adminPages = new Set<Menu>(['ranking','accounts','access-log']);
+function bookmarkedPage(admin:boolean): Menu {
+  const key = location.hash.slice(1) as Menu;
+  return Object.hasOwn(labels,key) && (admin || !adminPages.has(key)) ? key : 'overview';
+}
+
+function resetLocation() {
+  history.replaceState(null,'',location.pathname);
+}
 
 function Console({ session, leave }: { session: Session; leave: () => void }) {
   const { user } = session;
-  const [menu, setMenu] = useState<Menu>(user.admin ? 'ranking' : 'mine');
+  const [menu, setMenu] = useState<Menu>(()=>bookmarkedPage(user.admin));
   const [detail, setDetail] = useState('');
   const [creating, setCreating] = useState(false);
   const [account, setAccount] = useState<{user: User; view: 'models' | 'usage'}>();
@@ -127,9 +142,25 @@ function Console({ session, leave }: { session: Session; leave: () => void }) {
     };
   }, [session, user]);
 
-  function navigate(next: Menu, filter = '') {
+  function show(next: Menu, filter = '') {
     setMenu(next); setVisit(v => v + 1); setOwner(filter);
     setCreating(false); setDetail(''); setAccount(undefined);
+  }
+  useEffect(()=>{
+    const restore = () => {
+      const next = bookmarkedPage(user.admin);
+      if (location.hash && location.hash !== '#'+next) resetLocation();
+      show(next);
+    };
+    if (location.hash && location.hash !== '#'+bookmarkedPage(user.admin)) resetLocation();
+    window.addEventListener('hashchange',restore);
+    return ()=>window.removeEventListener('hashchange',restore);
+  },[user.admin]);
+
+  function navigate(next: Menu, filter = '') {
+    if (adminPages.has(next) && !user.admin) return;
+    if (bookmarkedPage(user.admin)!==next) history.pushState(null, '', location.pathname+'#'+next);
+    show(next,filter);
   }
   const items = (keys: Menu[]) => keys.map(key =>
     <button key={key} aria-current={menu === key ? 'page' : undefined}
@@ -137,7 +168,7 @@ function Console({ session, leave }: { session: Session; leave: () => void }) {
   const back = () => navigate(menu, owner);
   const open = (id: string) => { setCreating(false); setDetail(id); };
 
-  return <div className="console">
+  return <ConsoleTransport.Provider value={session}><div className="console">
     <header>
       <Brand/><span>量化研究工作台</span><small className="offline">本机离线</small>
       <div className="identity"><b>{user.username}</b>
@@ -146,8 +177,10 @@ function Console({ session, leave }: { session: Session; leave: () => void }) {
       </div>
     </header>
     <nav aria-label="工作台导航">
-      <div><p className="kicker">个人空间</p>{items(['mine','models','usage'])}</div>
-      {user.admin && <div><p className="kicker">平台管理</p>{items(['ranking','accounts','audit'])}</div>}
+      <div><p className="kicker">研究中心</p>{items(['overview','missions','research','mine'])}</div>
+      <div><p className="kicker">验证与归档</p>{items(['evaluation','audit','replay','assets','memory','data'])}</div>
+      <div><p className="kicker">模型与控制</p>{items(['models','usage','model-audits','resources','safety'])}</div>
+      {user.admin && <div><p className="kicker">平台管理</p>{items(['ranking','accounts','access-log'])}</div>}
     </nav>
     <main key={visit}>
       {lost ? <p role="alert">暂时无法确认登录状态，请重新登录。</p>
@@ -163,9 +196,12 @@ function Console({ session, leave }: { session: Session; leave: () => void }) {
           : account?.view === 'usage' ? <ModelUsage session={session} inspect={account.user} back={back}/>
           : <Accounts session={session} show={(user,view) => setAccount({user,view})}
             strategies={name => navigate('ranking',name)}/>
-        : user.admin && menu === 'audit' ? <AuditTrail session={session}/> : null}
+        : menu === 'access-log' ? user.admin && <AuditTrail session={session}/>
+        : menu !== 'accounts' && menu !== 'ranking' && <ConsolePage page={menu} onMissions={()=>navigate('missions')}/>}
     </main>
-  </div>;
+  </div>
+    {!lost && <ChatPanel tenant={user.id}/>}
+  </ConsoleTransport.Provider>;
 }
 
 function App() {
@@ -175,6 +211,7 @@ function App() {
   function open(data: Awaited<ReturnType<typeof signIn>>) {
     current.current = new Session(data, closed => {
       if (current.current !== closed) return;
+      resetLocation();
       current.current = undefined; setSession(undefined);
       setStatus('登录已失效，请重新登录。');
     });
@@ -183,6 +220,7 @@ function App() {
   }
   function leave() {
     if (!session) return;
+    resetLocation();
     current.current = undefined;
     setSession(undefined);
     setStatus('');
@@ -190,7 +228,7 @@ function App() {
       if (!ok && !current.current) setStatus('页面已清空，未能确认服务端会话已注销。');
     });
   }
-  return session ? <Console session={session} leave={leave}/> : <Entry enter={open} status={status}/>;
+  return session ? <Console key={session.user.id} session={session} leave={leave}/> : <Entry enter={open} status={status}/>;
 }
 
 createRoot(document.getElementById('root')!).render(<App />);

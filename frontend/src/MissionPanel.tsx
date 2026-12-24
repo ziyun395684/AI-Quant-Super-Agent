@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
-import { missionsPath, stockReferencePath, type Mission, type MissionAction } from './contract';
+import { missionsPath, stockReferencePath, workspaceBuild, type Mission, type MissionAction } from './contract';
+import { useConsole } from './consoleTransport';
 import { useMission } from './useMission';
 import './missions.css';
 
@@ -7,7 +8,7 @@ const connection = {loading:'正在读取', ready:'已同步', sync:'重新同�
   denied:'无权查看研究任务', empty:'没有已登记的任务', unavailable:'任务服务不可用'};
 const modes = {GUIDED:'人工指导',APPROVAL:'逐轮审批',AUTONOMOUS:'自主研究'};
 const labels: Record<MissionAction,string> = {
-  START:'启动研究',PAUSE:'暂停任务',RESUME:'恢复任务',STOP:'全局停止',APPROVE:'批准本轮',REJECT:'拒绝提案',
+  START:'启动研究',PAUSE:'暂停任务',RESUME:'恢复任务',STOP:workspaceBuild?'停止本租户研究':'全局停止',APPROVE:'批准本轮',REJECT:'拒绝提案',
 };
 const phrases: Record<string,string> = {
   WAITING:'等待中', RUNNING:'运行中', STOPPING:'停止已受理', STOPPED:'已停止', FAILED:'失败',
@@ -38,6 +39,7 @@ function nextStep(m:Mission) {
 }
 
 function Controls({m, ready, refresh}:{m:Mission; ready:boolean; refresh:()=>void}) {
+  const api = useConsole();
   const [direction,setDirection] = useState('');
   const [busy,setBusy] = useState(false);
   const [alert,setAlert] = useState('');
@@ -45,14 +47,15 @@ function Controls({m, ready, refresh}:{m:Mission; ready:boolean; refresh:()=>voi
   const proposal = m.proposal;
   async function invoke(action:MissionAction) {
     if (!ready || busy || !m.actions.includes(action)) return;
-    if (action === 'STOP' && !confirm('停止本地工作区的全部研究？需等待调度服务确认。')) return;
+    if (action === 'STOP' && !confirm(workspaceBuild ? '停止当前租户的离线研究？需等待调度服务确认。' :
+      '停止本地工作区的全部研究？需等待调度服务确认。')) return;
     const body = {action,version:m.version,mode:m.mode,
       direction: guided && action === 'START' ? direction : undefined,
       proposal: action === 'APPROVE' || action === 'REJECT' ? proposal?.id : undefined};
     setBusy(true);
     setAlert('');
     try {
-      const response = await fetch(missionsPath+'/'+m.id+'/actions',{
+      const response = await api.request(missionsPath+'/'+m.id+'/actions',{
         method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body),
         signal:AbortSignal.timeout(12000),
       });
@@ -152,12 +155,13 @@ function Evidence({m,referenceSession}:{m:Mission;referenceSession?:number}) {
 
 type Reference = {id:string;rounds:{round:number;method:string;decision:string;graph:string}[]};
 function StockReference() {
+  const api = useConsole();
   const [data,setData] = useState<Reference>();
   const [error,setError] = useState(false);
   useEffect(()=>{
     const controller = new AbortController();
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]);
-    fetch(stockReferencePath,{signal,cache:'no-store'}).then(async res=>{
+    api.request(stockReferencePath,{signal,cache:'no-store'}).then(async res=>{
       if (res.status === 404 && (await res.json()).detail === 'NO_REFERENCE') return;
       if (!res.ok) throw new Error();
       const value: Reference = await res.json();
@@ -166,7 +170,7 @@ function StockReference() {
       if (!controller.signal.aborted) setData(value);
     }).catch(()=>{if(!controller.signal.aborted) setError(true);});
     return ()=>controller.abort();
-  },[]);
+  },[api]);
   if (error) return <p role="alert">独立股票档案无法核验</p>;
   if (!data) return null;
   return <article><h2>独立股票档案 · {data.id}</h2>
@@ -174,6 +178,81 @@ function StockReference() {
     {data.rounds.map(r=><p key={r.graph}>第 {r.round} 轮 · {r.method} · {translate(r.decision)}
       <br/><code>{r.graph}</code></p>)}
   </article>;
+}
+
+function CreateMission({select, enabled}:{select:(id:string)=>void; enabled:boolean}) {
+  const api = useConsole();
+  const [mode,setMode] = useState('AUTONOMOUS');
+  const [rounds,setRounds] = useState(2);
+  const [pending,setPending] = useState('');
+  const [busy,setBusy] = useState(false);
+  const [error,setError] = useState('');
+  async function submit() {
+    if (busy || !enabled) return;
+    const requestId = pending || crypto.randomUUID();
+    setBusy(true);
+    setError('');
+    setPending(requestId);
+    try {
+      const res = await api.request(missionsPath,{
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({mode, rounds, requestId}), signal:AbortSignal.timeout(30000),
+      });
+      if (!res.ok && res.status >= 400 && res.status < 500) {
+        setPending('');
+        setError(res.status === 409 ? '已有在途研究或任务状态已变化，请刷新核对。' : '暂不能创建任务，请核对权限和研究模式。');
+        return;
+      }
+      if (!res.ok) throw new Error();
+      const data = await res.json();
+      if (typeof data.id !== 'string' || !/^[\w-]+$/.test(data.id)) throw new Error();
+      setPending('');
+      select(data.id);
+    } catch {
+      setError('尚未确认创建结果。请刷新核对，重试时将沿用本次请求。');
+    } finally { setBusy(false); }
+  }
+  return <div className="mc-control">
+    <div className="mc-row">
+      <div><h2>新建离线研究</h2><p className="mc-meta">合成股票日线 · 模拟模型 · 每次启动最多两轮</p></div>
+      <div className="mc-actions">
+        <label>研究模式 <select value={mode} disabled={busy || !!pending} onChange={e=>setMode(e.target.value)}>
+          {Object.entries(modes).map(([key,name])=><option key={key} value={key}>{name}</option>)}
+        </select></label>
+        <label>轮次上限 <select value={rounds} disabled={busy || !!pending} onChange={e=>setRounds(Number(e.target.value))}>
+          <option value={2}>2 轮</option>
+          <option value={4}>4 轮</option>
+        </select></label>
+        <button className="primary" type="button" disabled={!enabled || busy} onClick={()=>void submit()}>
+          {busy?'正在创建…':pending?'重试创建':'新建研究任务'}
+        </button>
+      </div>
+    </div>
+    {error && <p role="alert">{error}</p>}
+  </div>;
+}
+
+export function MissionSummary({open}:{open:()=>void}) {
+  const {mission, status, refresh} = useMission();
+  const evidence = mission?.evidence.at(-1);
+  return <section className="mc mission-overview" aria-label="我的研究">
+    <div className="mission-start">
+      <div>
+        <span className="kicker">STOCK　/　LAB OFFLINE</span>
+        <h2>{mission ? '最近任务 · '+modes[mission.mode] : '自主研究'}</h2>
+        {mission ? <>
+          <p>{mission.direction} · {translate(mission.state)} · 已归档 {mission.rounds} / {mission.budget.roundLimit} 轮</p>
+          {evidence?.hypothesis && <p className="mc-hypothesis">{evidence.hypothesis}</p>}
+          <p className="mc-meta">{mission.id} · {connection[status]}</p>
+        </> : <p>{status==='empty'
+          ? '选择研究模式和轮次上限，新建任务后点击启动。研究期间可以暂停、恢复或停止，关闭页面不影响后台执行。'
+          : connection[status]}</p>}
+      </div>
+      <button type="button" className="primary" onClick={open}>进入研究任务 →</button>
+    </div>
+    {status==='empty' && <CreateMission select={open} enabled/>}
+    {mission && <Controls key={mission.id} m={mission} ready={status==='ready'} refresh={refresh}/>}
+  </section>;
 }
 
 export function MissionPanel() {
@@ -186,6 +265,7 @@ export function MissionPanel() {
         <button type="button" onClick={refresh}>刷新</button>
       </div>
     </div>
+    {workspaceBuild && <CreateMission select={select} enabled={status === 'empty' || status === 'ready'}/>}
     {m && <>
       <div className="mc-row mc-ident">
         <div className="mc-actions">{ids.map(id=><button key={id} aria-pressed={id===m.id}

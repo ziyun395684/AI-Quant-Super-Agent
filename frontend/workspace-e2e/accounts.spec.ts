@@ -95,6 +95,7 @@ test('独立界面在切换账户时清空状态，管理员对比策略与访�
     await expect(page.getByText(/管理员.*策略/).first()).toBeVisible();
     await label('我已阅读并同意以上告知').check();
     await button('创建账号').click();
+    await button('我的策略').click();
     await expect(page.getByRole('heading', {name: '我的策略'})).toBeVisible();
     await expect(button('刷新列表')).toBeEnabled();
     await expect(button('策略排行')).toHaveCount(0);
@@ -206,6 +207,7 @@ test('页面收到 401 后清空会话（前端故障注入）', async ({page}) 
   await page.getByLabel('密码', {exact:true}).fill('test-only-' + randomUUID());
   await page.getByLabel('我已阅读并同意以上告知').check();
   await button('创建账号').click();
+  await button('我的策略').click();
   await expect(button('新建策略')).toBeVisible();
   await expect(button('刷新列表')).toBeEnabled();
   // UI-only fault injection. Real logout and account isolation are exercised separately.
@@ -229,6 +231,7 @@ test('本机合成研究归档两轮代码，只读回看和管理员合成用�
   await page.getByLabel('密码', {exact:true}).fill('test-only-' + randomUUID());
   await page.getByLabel('我已阅读并同意以上告知').check();
   await button('创建账号').click();
+  await button('我的策略').click();
   await button('运行合成研究').click();
   await expect(button('版本 2')).toHaveAttribute('aria-pressed', 'true', {timeout: 90000});
   const code = page.locator('article').filter({has: page.getByRole('heading', {name:'策略代码'})}).locator('pre');

@@ -1,5 +1,10 @@
-export const messagesPath = '/api/chat/messages';
-export const chatEventsPath = '/ws/events';
+import { consoleBase, workspaceBuild } from './contract';
+import type { ConsoleRequest } from './consoleTransport';
+
+const base = workspaceBuild ? consoleBase : '/api';
+export const chatBase = base + '/chat';
+export const messagesPath = base + '/chat/messages';
+export const chatEventsPath = (workspaceBuild ? consoleBase : '') + '/ws/events';
 
 export interface ChatCardValue {
   [key: string]: string | number | boolean;
@@ -11,6 +16,7 @@ export interface ChatMessage {
   sender_id: string;
   sender_type: string;
   message_type: string;
+  topic_id?: string;
   content: string;
   mentions: string[];
   card: ChatCardValue | null;
@@ -51,6 +57,7 @@ export function parseMessage(value: unknown): ChatMessage {
     sender_id: text(raw.sender_id, 'sender'),
     sender_type: text(raw.sender_type, 'sender type'),
     message_type: text(raw.message_type, 'message type'),
+    topic_id: typeof raw.topic_id === 'string' ? raw.topic_id : undefined,
     content: text(raw.content, 'content'),
     mentions: raw.mentions as string[],
     card,
@@ -72,22 +79,23 @@ export interface PageRequest {
   limit?: number;
 }
 
-export async function readMessages(signal: AbortSignal, page: PageRequest): Promise<ChatMessage[]> {
+export async function readMessages(request: ConsoleRequest, signal: AbortSignal, page: PageRequest): Promise<ChatMessage[]> {
   const params = new URLSearchParams();
   params.set('limit', String(page.limit ?? 50));
   if (page.latest) params.set('latest', 'true');
   if (page.before !== undefined) params.set('before_sequence', String(page.before));
   if (page.after !== undefined) params.set('after_sequence', String(page.after));
-  const response = await fetch(`${messagesPath}?${params}`, { signal });
+  const response = await request(`${messagesPath}?${params}`, { signal });
   if (!response.ok) throw new Error(`chat read failed: ${response.status}`);
   return parseMessages(await response.json());
 }
 
-export async function postText(content: string): Promise<ChatMessage> {
-  const response = await fetch(messagesPath, {
+export async function postText(request: ConsoleRequest, content: string, topic?: string): Promise<ChatMessage> {
+  const response = await request(messagesPath, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ content }),
+    body: JSON.stringify({ content, topic_id: topic || undefined }),
+    signal: AbortSignal.timeout(20000),
   });
   if (!response.ok) throw new Error(`chat send failed: ${response.status}`);
   return parseMessage(await response.json());

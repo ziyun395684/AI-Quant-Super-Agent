@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { useConsole } from './consoleTransport';
+import { workspaceBuild } from './contract';
 import {
   chatEventsPath,
   type ChatMessage,
@@ -17,13 +19,16 @@ function merge(current: ChatMessage[], incoming: ChatMessage[]): ChatMessage[] {
 }
 
 export function useChat() {
+  const api = useConsole();
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [status, setStatus] = useState<ChatStatus>('loading');
   const [stream, setStream] = useState<ChatStream>('connecting');
   const [draft, setDraft] = useState('');
+  const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const latestSequence = useRef(0);
   const syncing = useRef(false);
+  const dirty = useRef(false);
 
   const absorb = useCallback((incoming: ChatMessage[]) => {
     if (!incoming.length) return;
@@ -33,25 +38,28 @@ export function useChat() {
 
   const syncAfterLast = useCallback(
     async (signal?: AbortSignal) => {
+      dirty.current = true;
       if (syncing.current) return;
       syncing.current = true;
       try {
-        const page =
-          latestSequence.current > 0
-            ? await readMessages(signal ?? new AbortController().signal, {
-                after: latestSequence.current,
-              })
-            : await readMessages(signal ?? new AbortController().signal, { latest: true });
-        absorb(page);
+        // A burst of outbox notices can overlap a read. Drain outstanding pages in order.
+        while (dirty.current && !signal?.aborted) {
+          dirty.current = false;
+          const after = latestSequence.current;
+          const page = await readMessages(api.request, signal ?? AbortSignal.timeout(10000),
+            after ? {after} : {latest:true});
+          if (signal?.aborted) return;
+          absorb(page);
+          if (after && page.length >= 50 && latestSequence.current > after) dirty.current = true;
+        }
         setStatus('ready');
-        setError(null);
       } catch {
         setStatus((current) => (current === 'loading' ? 'unavailable' : current));
       } finally {
         syncing.current = false;
       }
     },
-    [absorb],
+    [absorb, api],
   );
 
   useEffect(() => {
@@ -62,21 +70,29 @@ export function useChat() {
     let disposed = false;
 
     const connect = () => {
-      const url = new URL(chatEventsPath, window.location.href);
-      url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
-      socket = new WebSocket(url);
+      socket = api.socket(chatEventsPath);
       socket.onopen = () => {
-        failures = 0;
-        setStream('open');
+        if (!workspaceBuild) setStream('open');
         void syncAfterLast(controller.signal);
       };
       socket.onmessage = (event) => {
         const parsed = typeof event.data === 'string' ? parseChatEvent(event.data) : null;
-        if (parsed) void syncAfterLast(controller.signal);
+        if (parsed) {
+          failures = 0;
+          setStream('open');
+          void syncAfterLast(controller.signal);
+        }
       };
-      socket.onclose = () => {
+      socket.onclose = event => {
         if (disposed) return;
         setStream('offline');
+        if ([1008,4401,4403].includes(event.code)) {
+          setMessages([]);
+          setDraft('');
+          setStatus('unavailable');
+          controller.abort();
+          return;
+        }
         failures += 1;
         timer = window.setTimeout(connect, Math.min(1000 * 2 ** Math.min(failures, 4), 8000));
       };
@@ -94,31 +110,34 @@ export function useChat() {
       if (timer !== undefined) window.clearTimeout(timer);
       socket?.close();
     };
-  }, [syncAfterLast]);
+  }, [syncAfterLast, api]);
 
-  const send = useCallback(async () => {
+  const send = useCallback(async (topic?: string) => {
     const content = draft.trim();
-    if (!content) return;
+    if (!content || sending) return;
+    setSending(true);
     try {
-      const message = await postText(content);
-      absorb([message]);
+      const message = await postText(api.request, content, topic);
+      // Only an ordered history page may advance the cursor. A peer may have posted first.
+      setMessages(current => merge(current, [message]));
       setDraft('');
       setError(null);
+      void syncAfterLast();
     } catch {
-      setError('发送失败，草稿已保留。');
-    }
-  }, [absorb, draft]);
+      setError('未确认发送结果，草稿已保留。请先核对记录。');
+    } finally { setSending(false); }
+  }, [api, draft, sending, syncAfterLast]);
 
   const loadEarlier = useCallback(async () => {
     const first = messages[0]?.sequence;
     if (first === undefined || first <= 1) return;
     try {
-      const page = await readMessages(new AbortController().signal, { before: first });
+      const page = await readMessages(api.request, AbortSignal.timeout(10000), { before: first });
       if (page.length) setMessages((current) => merge(current, page));
     } catch {
       setError('读取更早消息失败。');
     }
-  }, [messages]);
+  }, [messages, api]);
 
   return {
     messages,
@@ -128,6 +147,7 @@ export function useChat() {
     error,
     setDraft,
     send,
+    sending,
     loadEarlier,
     hasEarlier: (messages[0]?.sequence ?? 1) > 1,
   };

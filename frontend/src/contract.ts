@@ -1,14 +1,17 @@
-export const overviewPath = '/api/v1/dashboard/overview';
-export const researchPath = '/api/v1/dashboard/research';
-export const memoryPath = '/api/v1/dashboard/memory';
-export const dataPath = '/api/v1/dashboard/data';
-export const assetsPath = '/api/v1/dashboard/assets';
-export const auditPath = '/api/v1/dashboard/audit';
-export const replayPath = '/api/v1/dashboard/replay';
-export const resourcesPath = '/api/v1/dashboard/resources';
-export const safetyPath = '/api/v1/dashboard/safety';
-export const evaluationPath = '/api/v1/dashboard/evaluation';
-export const eventsPath = '/api/v1/dashboard/events';
+declare const __AQS_WORKSPACE__: boolean;
+export const workspaceBuild = typeof __AQS_WORKSPACE__ !== 'undefined' && __AQS_WORKSPACE__;
+export const consoleBase = workspaceBuild ? '/api/workspace/console' : '/api/v1';
+export const overviewPath = consoleBase + '/dashboard/overview';
+export const researchPath = consoleBase + '/dashboard/research';
+export const memoryPath = consoleBase + '/dashboard/memory';
+export const dataPath = consoleBase + '/dashboard/data';
+export const assetsPath = consoleBase + '/dashboard/assets';
+export const auditPath = consoleBase + '/dashboard/audit';
+export const replayPath = consoleBase + '/dashboard/replay';
+export const resourcesPath = consoleBase + '/dashboard/resources';
+export const safetyPath = consoleBase + '/dashboard/safety';
+export const evaluationPath = consoleBase + '/dashboard/evaluation';
+export const eventsPath = consoleBase + '/dashboard/events';
 
 export type Snapshot = { revision: number; researchProjects: number; activeExperiments: number };
 
@@ -422,7 +425,7 @@ export function modelAuditPath(offset = 0, limit = MODEL_AUDIT_PAGE_SIZE): strin
   const safeLimit = Number.isSafeInteger(limit) && limit >= 1 && limit <= 100
     ? limit : MODEL_AUDIT_PAGE_SIZE;
   const safeOffset = Number.isSafeInteger(offset) && offset > 0 ? offset : 0;
-  return `/api/v1/dashboard/model-config/audits?limit=${safeLimit}&offset=${safeOffset}`;
+  return `${consoleBase}/dashboard/model-config/audits?limit=${safeLimit}&offset=${safeOffset}`;
 }
 
 export function parseModelAuditPage(value: unknown): ModelCallAuditPage {
@@ -446,8 +449,8 @@ export function parseModelAuditPage(value: unknown): ModelCallAuditPage {
   return { items, total, limit, offset };
 }
 
-export const missionsPath = '/api/v1/research/missions';
-export const stockReferencePath = '/api/v1/research/stock-reference';
+export const missionsPath = consoleBase + '/research/missions';
+export const stockReferencePath = consoleBase + '/research/stock-reference';
 export const missionActions = ['START','PAUSE','RESUME','STOP','APPROVE','REJECT'] as const;
 export type MissionAction = typeof missionActions[number];
 export type Mission = {

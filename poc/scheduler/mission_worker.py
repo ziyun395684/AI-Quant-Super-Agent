@@ -426,7 +426,7 @@ class MissionWorker:
             (self.owner, self.epoch, now + self.ttl, now),
         )
 
-    def release(self):
+    def release(self, *, completed_batch=False):
         with self._write() as conn:
             session = self._session(conn)
             if session.owner != self.owner or self.epoch != session.generation:
@@ -434,7 +434,23 @@ class MissionWorker:
             self._require_full_registry(conn)
             now = self._now()
             for mid in self.projects:
-                self._interrupt(conn, self._load(conn, mid), now, "PAUSED", "RESTART_REVIEW")
+                doc = self._load(conn, mid)
+                # A clean interactive batch can leave an operator pause or wait for
+                # another approval intact. Never skip review for a pending dispatch,
+                # outstanding grant, crashed lease, or an autonomous CLI session.
+                if (
+                    completed_batch is True
+                    and "console" in doc
+                    and doc["state"] in ("PAUSED", "WAITING")
+                    and not self._has_pending(doc)
+                    and (
+                        doc["state"] == "PAUSED"
+                        or str(doc["rounds"] + 1) not in doc["console"]["grants"]
+                    )
+                ):
+                    self._owned(conn, now)
+                    continue
+                self._interrupt(conn, doc, now, "PAUSED", "RESTART_REVIEW")
             conn.exec_driver_sql(
                 "UPDATE m04_worker_session SET owner=NULL,expires=0 WHERE singleton=1"
             )

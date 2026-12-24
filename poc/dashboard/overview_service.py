@@ -55,7 +55,7 @@ def _overview(database: Path) -> dict[str, int]:
     empty = {"revision": 0, "researchProjects": 0, "activeExperiments": 0}
     if not database.exists():
         return empty
-    with closing(sqlite3.connect(f"file:{database.as_posix()}?mode=ro", uri=True)) as conn:
+    with closing(sqlite3.connect(database.absolute().as_uri() + "?mode=ro", uri=True)) as conn:
         tables = {
             row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
         }
@@ -93,7 +93,7 @@ def _research(database: Path) -> dict[str, object]:
     empty: dict[str, object] = {"revision": 0, "protocols": []}
     if not database.exists():
         return empty
-    with closing(sqlite3.connect(f"file:{database.as_posix()}?mode=ro", uri=True)) as conn:
+    with closing(sqlite3.connect(database.absolute().as_uri() + "?mode=ro", uri=True)) as conn:
         tables = {
             row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
         }
@@ -135,7 +135,7 @@ def _memory(database: Path) -> dict[str, object]:
     empty: dict[str, object] = {"revision": 0, "memories": []}
     if not database.exists():
         return empty
-    with closing(sqlite3.connect(f"file:{database.as_posix()}?mode=ro", uri=True)) as conn:
+    with closing(sqlite3.connect(database.absolute().as_uri() + "?mode=ro", uri=True)) as conn:
         tables = {
             row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
         }
@@ -164,7 +164,7 @@ def _data(database: Path) -> dict[str, object]:
     empty: dict[str, object] = {"revision": 0, "snapshots": []}
     if not database.exists():
         return empty
-    with closing(sqlite3.connect(f"file:{database.as_posix()}?mode=ro", uri=True)) as conn:
+    with closing(sqlite3.connect(database.absolute().as_uri() + "?mode=ro", uri=True)) as conn:
         tables = {
             row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
         }
@@ -203,7 +203,7 @@ def _assets(database: Path) -> dict[str, object]:
     empty: dict[str, object] = {"revision": 0, "assets": []}
     if not database.exists():
         return empty
-    with closing(sqlite3.connect(f"file:{database.as_posix()}?mode=ro", uri=True)) as conn:
+    with closing(sqlite3.connect(database.absolute().as_uri() + "?mode=ro", uri=True)) as conn:
         tables = {
             row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
         }
@@ -231,7 +231,7 @@ def _audit(database: Path) -> dict[str, object]:
     empty: dict[str, object] = {"revision": 0, "reviews": []}
     if not database.exists():
         return empty
-    with closing(sqlite3.connect(f"file:{database.as_posix()}?mode=ro", uri=True)) as conn:
+    with closing(sqlite3.connect(database.absolute().as_uri() + "?mode=ro", uri=True)) as conn:
         tables = {
             row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
         }
@@ -288,7 +288,7 @@ def _replay(database: Path) -> dict[str, object]:
     empty: dict[str, object] = {"revision": 0, "accounts": []}
     if not database.exists():
         return empty
-    with closing(sqlite3.connect(f"file:{database.as_posix()}?mode=ro", uri=True)) as conn:
+    with closing(sqlite3.connect(database.absolute().as_uri() + "?mode=ro", uri=True)) as conn:
         tables = {
             row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
         }
@@ -355,7 +355,7 @@ def _resources(database: Path) -> dict[str, object]:
     empty: dict[str, object] = {"revision": 0, "accounts": [], "circuits": []}
     if not database.exists():
         return empty
-    with closing(sqlite3.connect(f"file:{database.as_posix()}?mode=ro", uri=True)) as conn:
+    with closing(sqlite3.connect(database.absolute().as_uri() + "?mode=ro", uri=True)) as conn:
         tables = {
             row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
         }
@@ -403,7 +403,7 @@ def _safety(database: Path) -> dict[str, object]:
     empty: dict[str, object] = {"revision": 0, "state": None, "mode": None, "audits": []}
     if not database.exists():
         return empty
-    with closing(sqlite3.connect(f"file:{database.as_posix()}?mode=ro", uri=True)) as conn:
+    with closing(sqlite3.connect(database.absolute().as_uri() + "?mode=ro", uri=True)) as conn:
         tables = {
             row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
         }
@@ -515,7 +515,7 @@ def _evaluation(database: Path) -> dict[str, object]:
     empty: dict[str, object] = {"revision": 0, "evaluations": []}
     if not database.exists():
         return empty
-    with closing(sqlite3.connect(f"file:{database.as_posix()}?mode=ro", uri=True)) as conn:
+    with closing(sqlite3.connect(database.absolute().as_uri() + "?mode=ro", uri=True)) as conn:
         tables = {
             row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
         }

@@ -8,6 +8,7 @@ import os
 from hashlib import sha256
 from pathlib import Path
 
+from poc.dashboard.tenant_projection import stock_views
 from poc.replay.stock_plan import load_plan
 from scripts.mission_worker_host import _workspace
 from scripts.stock_e2e_fixture import prepare_stock_case
@@ -154,6 +155,7 @@ def run_synthetic(root: Path) -> dict:
             raise ValueError("INCOMPLETE_SYNTHETIC_RESEARCH")
         incoming, outgoing = usage["input_tokens"], usage["output_tokens"]
         return {
+            "views": stock_views(root, report, history),
             "versions": [
                 _version(scope, root, row, entry)
                 for row, entry in zip(report["rounds"], history["archives"], strict=True)

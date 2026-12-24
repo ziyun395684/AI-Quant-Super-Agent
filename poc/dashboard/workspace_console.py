@@ -1,4 +1,4 @@
-"""Opt-in account console. No shared dashboard, privileged control or provider routes."""
+"""Local authenticated console. No anonymous dashboard or real provider routes."""
 
 from __future__ import annotations
 
@@ -322,7 +322,16 @@ def create_workspace(root, *, dist=None, runner=None, installer=None):
             raise ValueError("请单独构建多用户控制台")
     accounts = Accounts(root / "accounts.sqlite3")
     library = Library(root / "library.sqlite3")
-    app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None, redirect_slashes=False)
+    from poc.dashboard.tenant_console import ConsoleGateway, attach_console
+
+    gateway = ConsoleGateway(root, accounts, library)
+    app = FastAPI(
+        openapi_url=None,
+        docs_url=None,
+        redoc_url=None,
+        redirect_slashes=False,
+        lifespan=gateway.lifespan,
+    )
     _protect(app)
     slot = threading.Lock()
 
@@ -417,6 +426,7 @@ def create_workspace(root, *, dist=None, runner=None, installer=None):
         return library.audit(user)
 
     _model_routes(app, root, accounts, library, auth, installer)
+    attach_console(app, gateway, auth)
     if dist is not None:
 
         @app.get("/")

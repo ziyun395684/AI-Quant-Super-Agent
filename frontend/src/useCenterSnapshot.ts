@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { useConsole } from './consoleTransport';
 import { centerInvalidation, eventsPath, type CenterId } from './contract';
 
 type LoadState<T> =
@@ -8,6 +9,7 @@ type LoadState<T> =
 const retryDelays = [500, 1000, 2000, 4000, 8000] as const;
 
 export function useCenterSnapshot<T>(center: CenterId, path: string, parse: (value: unknown) => T) {
+  const api = useConsole();
   const [state, setState] = useState<LoadState<T>>({ kind: 'loading' });
   const [fetchTick, setFetchTick] = useState(0);
   const [reloadTick, setReloadTick] = useState(0);
@@ -20,7 +22,7 @@ export function useCenterSnapshot<T>(center: CenterId, path: string, parse: (val
     const timeout = window.setTimeout(() => controller.abort(), 5000);
     (async () => {
       try {
-        const response = await fetch(path, {
+        const response = await api.request(path, {
           signal: controller.signal, cache: 'no-store', redirect: 'error',
           headers: { Accept: 'application/json' },
         });
@@ -47,7 +49,7 @@ export function useCenterSnapshot<T>(center: CenterId, path: string, parse: (val
       window.clearTimeout(timeout);
       controller.abort();
     };
-  }, [fetchTick, path, parse]);
+  }, [api, fetchTick, path, parse]);
 
   useEffect(() => {
     let disposed = false;
@@ -56,9 +58,7 @@ export function useCenterSnapshot<T>(center: CenterId, path: string, parse: (val
     let latest = '';
     function connect() {
       if (disposed || halted.current) return;
-      const endpoint = new URL(eventsPath, location.href);
-      endpoint.protocol = endpoint.protocol === 'https:' ? 'wss:' : 'ws:';
-      const transport = new WebSocket(endpoint);
+      const transport = api.socket(eventsPath);
       socketRef.current = transport;
       const current = () => !disposed && !halted.current && socketRef.current === transport;
       transport.onmessage = ({ data }) => {
@@ -93,7 +93,7 @@ export function useCenterSnapshot<T>(center: CenterId, path: string, parse: (val
         socket.close();
       }
     };
-  }, [center, reloadTick]);
+  }, [api, center, reloadTick]);
 
   return {
     state,

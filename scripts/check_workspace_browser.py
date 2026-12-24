@@ -51,7 +51,8 @@ def verify(output: Path, *, access=False, dist=None):
                 port=port,
                 proxy_headers=False,
                 access_log=False,
-                ws="none",
+                ws="websockets-sansio",
+                ws_max_size=4096,
                 log_level="error",
             )
         )
