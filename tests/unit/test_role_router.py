@@ -805,3 +805,335 @@ def test_v33_t12_isolated_fixture_requires_offline(monkeypatch):
     monkeypatch.setenv("LAB_OFFLINE", "0")
     with pytest.raises(ValueError):
         offline()
+
+
+@pytest.fixture
+def v33_t12_x02(monkeypatch):
+    from poc.model_gateway import x02_offline
+
+    monkeypatch.setenv("LAB_OFFLINE", "1")
+    monkeypatch.setenv("AQS_PROFILE", "LAB_OFFLINE")
+    monkeypatch.delenv("AQS_V33_LAB_HOST", raising=False)
+    monkeypatch.setattr(LocalModelSecretStore, "get", lambda *_: pytest.fail("secret access"))
+    return x02_offline
+
+
+def test_v33_t12_x02_success_replay_and_provenance(tmp_path, v33_t12_x02):
+    x = v33_t12_x02
+    root = tmp_path / "one"
+    with x.OfflineA02(root) as host:
+        req = host.approve()
+        result = host.invoke(req)
+        assert result["state"] == "SETTLED" and result["decision"]["method"] == "MOMENTUM"
+        assert result["source"] == "TEST_TRANSPORT" and result["data"] == "SYNTHETIC"
+        assert result["actual_minor"] == 0
+        assert result["intent"] == req.intent_key
+        assert result["request_digest"] == req.message_digest
+        assert result["service_id"] == host.endpoint.meter["service_id"]
+        assert result["response_digest"] == host.endpoint.meter["response_digest"]
+        assert result["input_tokens"] == len(x.payload()) > 0
+        assert 0 < result["output_tokens"] <= req.max_output_tokens
+        assert all(v == 0 for scope in host.accounts().values() for v in scope.values())
+        assert len(host.accounts()) == 4
+        assert host.invoke(req) == result
+        with pytest.raises(x.CallRejected):
+            host.approve()
+        assert host.endpoint.received == 1
+    assert x.recover(root, req) == result
+    with pytest.raises(FileExistsError):
+        x.OfflineA02(root)
+    assert x.payload() not in (root / "x02.db").read_bytes()
+
+
+@pytest.mark.parametrize(
+    "case", ["wrong_ref", "bad_method", "duplicate", "repair", "self_report", "empty"]
+)
+def test_v33_t12_x02_settle_invalid_decision_no_repair(tmp_path, v33_t12_x02, case):
+    x = v33_t12_x02
+    root = tmp_path / "one"
+    with x.OfflineA02(root, case) as host:
+        req = host.approve()
+        report = host.invoke(req)
+        assert report["state"] == "SETTLED" and report["outcome"] == "INVALID_ROLE"
+        assert report["decision"] is None and report["actual_minor"] == 0
+        assert report["service_id"] and report["input_tokens"] > 0
+        assert host.invoke(req) == report and host.endpoint.received == 1
+    assert x.recover(root, req) == report
+    assert b"X02-UNTRUSTED" not in (root / "x02.db").read_bytes()
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "redirect",
+        "refused",
+        "missing_usage",
+        "bad_usage",
+        "wrong_id",
+        "wrong_model",
+        "timeout",
+        "broken",
+        "over_limit",
+        "oversize",
+        "fee_unknown",
+        "fee_positive",
+        "reply_mismatch",
+        "lost",
+    ],
+)
+def test_v33_t12_x02_uncertain_response_stops(tmp_path, v33_t12_x02, case):
+    x = v33_t12_x02
+    with x.OfflineA02(tmp_path / "one", case) as host:
+        req = host.approve()
+        result = host.invoke(req)
+        assert result["state"] == "UNKNOWN"
+        assert result["actual_minor"] is None and result["decision"] is None
+        assert host.control.snapshot().status != "RUNNING"
+        assert host.invoke(req) == result and host.endpoint.received == 1
+    assert x.recover(tmp_path / "one", req) == result
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"role": "A01"},
+        {"lease": "expired"},
+        {"actor": "other"},
+        {"endpoint": "other"},
+        {"approval_id": None},
+        {"permission_version": "old"},
+        {"fence": 999},
+        {"model": "other"},
+        {"attempt": 2},
+        {"purpose": "other"},
+        {"max_output_tokens": 1024},
+        {"max_input_tokens": 100000},
+        {"message_digest": "c" * 64},
+        {"stage": "elsewhere"},
+        {"mission": "other"},
+        {"round_id": "2"},
+    ],
+)
+def test_v33_t12_x02_reject_context_before_reserving(tmp_path, v33_t12_x02, change):
+    from dataclasses import replace
+
+    x = v33_t12_x02
+    with x.OfflineA02(tmp_path / "one") as host:
+        with pytest.raises(x.CallRejected):
+            host.invoke(None)
+        req = host.approve()
+        with pytest.raises(x.CallRejected):
+            host.invoke(replace(req, **change))
+        with pytest.raises(x.CallRejected):
+            host.gate.transport(req, x.payload())
+        with pytest.raises(x.CallRejected):
+            host.gate.reserve(req, b"user text")
+        assert host.gate.recorded_result(req) is None and host.endpoint.received == 0
+
+
+@pytest.mark.parametrize("change", ["revoke", "stop", "mode", "expired", "offline", "lease"])
+def test_v33_t12_x02_recheck_before_dispatch(tmp_path, v33_t12_x02, monkeypatch, change):
+    from datetime import timedelta
+
+    x = v33_t12_x02
+    with x.OfflineA02(tmp_path / "one") as host:
+        req = host.approve()
+        host.gate.reserve(req, x.payload())
+        if change == "stop":
+            host.stop()
+        elif change == "mode":
+            host.app.switch_global_mode("admin", mode="GUIDED", reason="test", confirmed=True)
+        elif change == "expired":
+            host.gate.clock = lambda: req.expires_at + timedelta(seconds=1)
+        elif change == "lease":
+            with host.engine.begin() as conn:
+                conn.exec_driver_sql("UPDATE x02_grant SET lease='other'")
+        elif change == "offline":
+            monkeypatch.delenv("LAB_OFFLINE")
+        else:
+            host.revoke()
+        assert host.invoke(req)["state"] == "CANCELLED"
+        assert host.endpoint.received == 0
+
+
+@pytest.mark.parametrize("where", ["reserved", "sent", "ack", "settled"])
+def test_v33_t12_x02_recover_crash_without_dispatch(tmp_path, v33_t12_x02, monkeypatch, where):
+    x = v33_t12_x02
+    root = tmp_path / "one"
+
+    def interrupt(*args, **kwargs):
+        raise SystemExit("simulated interruption")
+
+    with x.OfflineA02(root) as host:
+        req = host.approve()
+        if where == "reserved":
+            host.gate.reserve(req, x.payload())
+        else:
+            target, method = {
+                "sent": (host.gate, "_accept_receipt"),
+                "ack": (host.gate, "_settle"),
+                "settled": (host, "report"),
+            }[where]
+            monkeypatch.setattr(target, method, interrupt)
+            with pytest.raises(SystemExit):
+                host.invoke(req)
+        assert host.endpoint.received == int(where != "reserved")
+    recovered = x.recover(root, req)
+    assert (
+        recovered["state"]
+        == {"reserved": "CANCELLED", "sent": "UNKNOWN", "ack": "SETTLED", "settled": "SETTLED"}[
+            where
+        ]
+    )
+    assert x.recover(root, req) == recovered
+    assert host.endpoint.received == int(where != "reserved")
+
+
+def test_v33_t12_x02_race(tmp_path, v33_t12_x02):
+    from concurrent.futures import ThreadPoolExecutor
+
+    x = v33_t12_x02
+    with x.OfflineA02(tmp_path / "one") as host, ThreadPoolExecutor(4) as pool:
+        req = host.approve()
+        results = list(pool.map(host.invoke, [req] * 8))
+        assert all(r == results[0] for r in results)
+        assert results[0]["outcome"] == "VALID_ROLE" and host.endpoint.received == 1
+
+
+@pytest.mark.parametrize("damage", ["missing", "swap", "changed_receipt", "intent"])
+def test_v33_t12_x02_proof_not_interchangeable(tmp_path, v33_t12_x02, damage):
+    x = v33_t12_x02
+    one, two = tmp_path / "one", tmp_path / "two"
+    with x.OfflineA02(one) as first, x.OfflineA02(two) as second:
+        a, b = first.approve(), second.approve()
+        first.invoke(a)
+        second.invoke(b)
+        with pytest.raises(x.CallRejected):
+            first.invoke(b)
+    with closing(sqlite3.connect(one / "x02.db")) as conn, conn:
+        if damage == "missing":
+            conn.execute("DELETE FROM x02_proof")
+        elif damage == "swap":
+            with closing(sqlite3.connect(two / "x02.db")) as db:
+                other = db.execute("SELECT artifact FROM x02_proof").fetchone()[0]
+            conn.execute("UPDATE x02_proof SET artifact=?", (other,))
+        elif damage == "changed_receipt":
+            conn.execute("UPDATE aqs_model_call_intent SET receipt='{}'")
+        else:
+            conn.execute("UPDATE aqs_model_call_intent SET request_metadata='{}'")
+    with pytest.raises(x.CallRejected):
+        x.recover(one, a)
+    assert first.endpoint.received == second.endpoint.received == 1
+
+
+def test_v33_t12_x02_offline_only(tmp_path, v33_t12_x02, monkeypatch):
+    x = v33_t12_x02
+    with pytest.raises(x.CallRejected):
+        x.OfflineA02(tmp_path / "one", "arbitrary-url")
+    monkeypatch.delenv("LAB_OFFLINE")
+    with pytest.raises(x.CallRejected):
+        x.OfflineA02(tmp_path / "two")
+    assert not any(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "tokenized",
+        "meter_conflict",
+        "float_tokens",
+        "bool_tokens",
+        "negative_tokens",
+        "input_over",
+        "output_over",
+        "wrong_total",
+        "no_basis",
+        "wrong_basis",
+        "fee_bool",
+    ],
+)
+def test_v33_t12_x02_token_meter_separate_from_bytes(tmp_path, v33_t12_x02, case):
+    x = v33_t12_x02
+    root = tmp_path / "meter"
+    with x.OfflineA02(root, case) as host:
+        req = host.approve()
+        result = host.invoke(req)
+        assert host.endpoint.received == 1
+        if case == "tokenized":
+            assert result["outcome"] == "VALID_ROLE"
+            assert result["input_tokens"] == 37 and result["output_tokens"] == 11
+            assert result["input_bytes"] == len(x.payload()) != 37
+            assert result["output_bytes"] != 11 and result["output_bytes"] > 0
+            assert result["charge_basis"] == "X02_TEST_ZERO_V1" and result["actual_minor"] == 0
+            with closing(sqlite3.connect(root / "x02.db")) as db:
+                receipt = json.loads(
+                    db.execute("SELECT receipt FROM aqs_model_call_intent").fetchone()[0]
+                )
+            assert (receipt["input_tokens"], receipt["output_tokens"]) == (37, 11)
+        else:
+            assert result["state"] == "UNKNOWN" and result["actual_minor"] is None
+            assert host.control.snapshot().status != "RUNNING"
+    assert x.recover(root, req) == result
+
+
+@pytest.mark.parametrize(
+    "phase", ["NEW", "RESERVED", "DISPATCH_INTENT", "ACKNOWLEDGED", "SETTLED", "X02_ARTIFACT"]
+)
+def test_v33_t12_x02_event_write_atomicity(tmp_path, v33_t12_x02, phase):
+    x = v33_t12_x02
+    root = tmp_path / "event"
+    with x.OfflineA02(root) as host:
+        req = host.approve()
+        with host.engine.begin() as conn:
+            conn.exec_driver_sql(
+                f"CREATE TRIGGER ignore_event BEFORE INSERT ON aqs_model_call_events WHEN NEW.state='{phase}' BEGIN SELECT RAISE(IGNORE); END"
+            )
+        with pytest.raises(x.CallRejected):
+            host.invoke(req)
+        assert host.endpoint.received == int(phase in ("ACKNOWLEDGED", "SETTLED", "X02_ARTIFACT"))
+        with host.engine.begin() as conn:
+            conn.exec_driver_sql("DROP TRIGGER ignore_event")
+        prior = host.gate.recorded_result(req)
+        if phase in ("NEW", "RESERVED"):
+            assert prior is None
+            return
+        assert prior.state == {"DISPATCH_INTENT": "RESERVED", "SETTLED": "ACKNOWLEDGED"}.get(
+            phase, "DISPATCH_INTENT"
+        )
+    result = x.recover(root, req)
+    assert result["state"] == {"DISPATCH_INTENT": "CANCELLED", "SETTLED": "SETTLED"}.get(
+        phase, "UNKNOWN"
+    )
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "UPDATE aqs_model_call_intent SET state='CANCELLED'",
+        "UPDATE aqs_model_call_events SET evidence_hash='bad' WHERE state='SETTLED'",
+        "DELETE FROM aqs_model_call_events WHERE state='ACKNOWLEDGED'",
+        "UPDATE aqs_model_call_intent SET reason='PRE_DISPATCH_DENIED'",
+        "UPDATE x02_grant SET sent=0",
+    ],
+)
+def test_v33_t12_x02_event_reopen_consistency(tmp_path, v33_t12_x02, damage):
+    x = v33_t12_x02
+    with x.OfflineA02(tmp_path / "event") as host:
+        req = host.approve()
+        assert host.invoke(req)["outcome"] == "VALID_ROLE"
+        with host.engine.begin() as conn:
+            assert conn.exec_driver_sql(damage).rowcount == 1
+    with pytest.raises(x.CallRejected):
+        x.recover(tmp_path / "event", req)
+    assert host.endpoint.received == 1
+
+
+def test_v33_t12_x02_probe_output_and_environment(tmp_path, monkeypatch, v33_t12_x02):
+    from scripts.t12_x02_probe import evidence_directory
+
+    for name in ("..", "C:/external", "x02-dev-../alt", "other", "x02-dev-bad."):
+        with pytest.raises(ValueError):
+            evidence_directory(name, "probe")
+    monkeypatch.delenv("LAB_OFFLINE")
+    with pytest.raises(ValueError):
+        evidence_directory("x02-dev-test", "probe")
