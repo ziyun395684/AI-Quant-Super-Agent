@@ -9,12 +9,13 @@ import stat
 import threading
 from pathlib import Path
 
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from poc.dashboard.missions import _local
-from poc.dashboard.model_config_service import MODEL_CONFIG_PATH, build_model_config_service
+from poc.dashboard.model_access import Access, model_service
+from poc.dashboard.model_config_service import MODEL_CONFIG_PATH
 from poc.dashboard.workspace_library import Library, require_admin
 from poc.model_gateway._x02_loopback import offline
 from poc.model_gateway.connection_check import ConfigChanged, check_offline
@@ -25,7 +26,7 @@ from poc.model_gateway.role_model_config import (
     ModelConfigRejected,
 )
 from poc.model_gateway.usage import UsageEvent, example
-from poc.security.model_secret_store import LocalModelSecretStore, SecretStoreError
+from poc.security.model_secret_store import SecretStoreError
 from poc.security.workspace_accounts import (
     NOTICE,
     NOTICE_VERSION,
@@ -34,7 +35,7 @@ from poc.security.workspace_accounts import (
     require_activation_support,
     validate_credentials,
 )
-from poc.security.workspace_vault import WorkspaceVault, create_vault
+from poc.security.workspace_vault import create_vault
 
 _API = "/api/workspace"
 _CORE = {"model", "provider", "base_url"}
@@ -198,24 +199,27 @@ def _protect(app):
         return response
 
 
-def _model_routes(app, root, accounts, library, auth):
+def _model_routes(app, root, accounts, library, auth, installer):
     identity = Depends(auth)
-    master = LocalModelSecretStore(root / ".secrets")
+    access = Access(root, library, installer)
 
     def service(user, *, write=False):
-        owner = user["id"]
-        folder = root / "owners" / owner
-        if write:
-            folder.mkdir(mode=0o700, exist_ok=True)
-        if folder.exists():
-            _safe(folder, True)
-        database = folder / "models.sqlite3"
-        if database.exists():
-            _safe(database, False)
-        secrets = folder / ".secrets"
-        if secrets.exists():
-            _safe(secrets, True)
-        return build_model_config_service(database, secrets=WorkspaceVault(secrets, owner, master))
+        return model_service(root, user, write=write)
+
+    @app.get(_API + "/model-access")
+    def access_info(request: Request, user=identity):
+        if request.query_params:
+            raise HTTPException(400, "仅支持本人操作")
+        return access.view(user)
+
+    @app.post(_API + "/model-access")
+    def save_access(request: Request, background: BackgroundTasks, user=identity):
+        if request.query_params:
+            raise HTTPException(400, "仅支持本人操作")
+        result, job = access.save(user, _body(request, "monthFen", "key", "version", "revision"))
+        if job:
+            background.add_task(access.work, job)
+        return result
 
     def snapshot(user, target):
         library.record(user, "查看模型配置", target["username"])
@@ -290,7 +294,8 @@ def _model_routes(app, root, accounts, library, auth):
         data = request.state.payload
         if not _CORE <= data.keys() <= _SETTINGS:
             raise HTTPException(400, "模型配置字段不匹配")
-        updated = service(user, write=True).update_role(role, actor=user["username"], **data)
+        with library.transaction():
+            updated = service(user, write=True).update_role(role, actor=user["username"], **data)
         return {**updated.to_payload(), "apiKeyHint": None}
 
     @app.post(MODEL_CONFIG_PATH + "/{role}/test")
@@ -301,7 +306,7 @@ def _model_routes(app, root, accounts, library, auth):
         return check_offline(service(user), role, data["revision"])
 
 
-def create_workspace(root, *, dist=None, runner=None):
+def create_workspace(root, *, dist=None, runner=None, installer=None):
     root = _root(root)
     for folder in (root, root / ".secrets", root / "owners"):
         _safe(folder, True)
@@ -411,7 +416,7 @@ def create_workspace(root, *, dist=None, runner=None):
     def audit(user=identity):
         return library.audit(user)
 
-    _model_routes(app, root, accounts, library, auth)
+    _model_routes(app, root, accounts, library, auth, installer)
     if dist is not None:
 
         @app.get("/")

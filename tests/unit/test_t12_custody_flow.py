@@ -104,6 +104,35 @@ def test_workspace_to_protected_approval_preparation(site, tmp_path, monkeypatch
     with pytest.raises(CallRejected):
         draft(installation=h.sign("requester", "installed", proof))
     assert draft(installation=endorsement)["plan_digest"] == pending["plan_digest"]
+    # The workspace path must also enforce its own monthly ceiling. Independent
+    # role authentication by itself cannot grant budget.
+    from poc.dashboard.model_access import Access
+    from poc.dashboard.workspace_library import Library
+
+    personal = Access(root, Library(root / "library.sqlite3"))
+    owner = {"id": home.name, "username": "superadmin"}
+
+    def personal_check():
+        return personal.prepare_readiness(
+            plan,
+            pending,
+            h.sign("requester", "request", plan),
+            observations,
+            trusted_registry=h.r,
+            installation=endorsement,
+        )
+
+    with pytest.raises(CallRejected):
+        personal_check()
+    with personal.library.transaction() as db:
+        db.execute(
+            "INSERT INTO personal_model_access VALUES (?,1,?,?,'INSTALLED',?,NULL,0)",
+            (home.name, h.r["limit_fen"], h.r["custody"]["origin"], "2" * 32),
+        )
+    assert personal_check()["plan_digest"] == pending["plan_digest"]
+    assert personal.view(owner)["remainingFen"] == 0
+    with pytest.raises(CallRejected):
+        personal_check()
     master = root / ".secrets" / "accounts-v1.secret"
     info = master.stat()
     os.utime(master, ns=(info.st_atime_ns, info.st_mtime_ns - 10_000_000))

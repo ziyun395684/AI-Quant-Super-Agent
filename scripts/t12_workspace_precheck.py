@@ -161,14 +161,40 @@ def _model(folder, uid):
         }
 
 
-def _inspect(root):
+def _inspect(root, owner=None):
     try:
         _require(offline() and model_secret_store._dpapi_available(), "ENVIRONMENT")
         root = _root(root)
-        with _reader(
-            root / "accounts.sqlite3", {"workspace_account", "workspace_activation"}
-        ) as db:
-            uid = _owner(db)
+        required = {"workspace_account"}
+        if owner is None:
+            required.add("workspace_activation")
+        with _reader(root / "accounts.sqlite3", required) as db:
+            if owner is None:
+                uid = _owner(db)
+            else:
+                _require(type(owner) is str and re.fullmatch("[a-f0-9]{32}", owner), "OWNER")
+                _require(
+                    db.execute("PRAGMA application_id").fetchone()[0] == accounts._APP_ID
+                    and db.execute("PRAGMA user_version").fetchone()[0] == accounts._SCHEMA,
+                    "SCHEMA",
+                )
+                _require(
+                    db.execute(
+                        "SELECT count(*) FROM workspace_account WHERE id=?", (owner,)
+                    ).fetchone()[0]
+                    == 1,
+                    "OWNER",
+                )
+                if db.execute(
+                    "SELECT 1 FROM sqlite_schema WHERE name='workspace_activation'"
+                ).fetchone():
+                    _require(
+                        not db.execute(
+                            "SELECT 1 FROM workspace_activation WHERE account_id=?", (owner,)
+                        ).fetchone(),
+                        "ACTIVATION",
+                    )
+                uid = owner
             _check(root / ".secrets", directory=True)
             master = root / ".secrets" / "accounts-v1.secret"
             before = _check(master, reason="MASTER")
@@ -190,6 +216,13 @@ def _inspect(root):
 def workspace_binding(root: Path | str) -> dict | None:
     """In-process metadata only. Recheck before use. Neither a credential nor approval."""
     return _inspect(root)[0]
+
+
+def account_binding(root: Path | str, owner: str) -> dict | None:
+    """Only for the authenticated owner or a pinned installation task, never a URL parameter."""
+    if not isinstance(owner, str):
+        return None
+    return _inspect(root, owner)[0]
 
 
 def workspace_precheck(root: Path | str) -> dict:

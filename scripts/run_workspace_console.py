@@ -99,8 +99,13 @@ def main():
             parser.error("请选择 1024 至 65535 之间的本机端口")
         import uvicorn
 
+        from scripts.t12_workspace_install import launch
+
         app = create_workspace(
-            args.root, dist=_PROJECT / "frontend" / "dist-workspace", runner=run_fixture
+            args.root,
+            dist=_PROJECT / "frontend" / "dist-workspace",
+            runner=run_fixture,
+            installer=launch,
         )
         uvicorn.run(
             app,

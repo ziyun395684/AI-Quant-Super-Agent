@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ModelConfig } from './ModelConfigPanel';
+import { WorkspaceAccess } from './WorkspaceAccess';
 import { message, type Session } from './workspaceApi';
 
 type Result = {
@@ -44,6 +45,9 @@ function explain(value: Result) {
 }
 
 export function WorkspaceModels({session}: {session: Session}) {
+  const [advanced, setAdvanced] = useState(false);
+  const [quickVersion,setQuickVersion] = useState(0);
+  const [rolesVersion,setRolesVersion] = useState(0);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -54,9 +58,11 @@ export function WorkspaceModels({session}: {session: Session}) {
     setNotice(''); setError(''); setBusy(false);
   }, []);
   useEffect(() => () => current.current?.abort(), []);
-  const request = useCallback((path: string, init: RequestInit) => {
+  const request = useCallback(async (path: string, init: RequestInit) => {
     clear();
-    return session.request(path, init);
+    const response = await session.request(path, init);
+    if (response.ok && init.method === 'PUT' && path.endsWith('/A02')) setQuickVersion(v=>v+1);
+    return response;
   }, [session, clear]);
 
   async function verify() {
@@ -87,18 +93,30 @@ export function WorkspaceModels({session}: {session: Session}) {
   }
 
   return <>
-    <section className="panel flash-setup" aria-label="DeepSeek Flash 配置引导">
+    <WorkspaceAccess session={session} refresh={quickVersion} saved={changed=>{
+      clear();
+      if (changed) setRolesVersion(v=>v+1);
+    }}/>
+    <section className="model-advanced" aria-label="更多模型选项">
+    <button className="advanced-toggle" aria-expanded={advanced} aria-controls="advanced-models"
+      onClick={()=>setAdvanced(value=>!value)}>
+      <span>其他角色与高级设置</span>
+      <span aria-hidden="true">{advanced ? '收起  −' : '展开  ＋'}</span>
+    </button>
+    <div id="advanced-models" hidden={!advanced}>
+    {advanced && <section className="panel flash-setup" aria-label="DeepSeek Flash 配置引导">
       <div className="bar">
-        <h2>DeepSeek Flash · A02</h2>
+        <h2>A02 离线检查</h2>
         <button type="button" disabled={busy} onClick={() => void verify()}>
           {busy ? '正在本机预检…' : '预检已保存的 A02'}
         </button>
       </div>
-      <p>展开 A02 的「配置」，选择 DeepSeek，核对地址 <code>https://api.deepseek.com</code> 和模型 <code>deepseek-flash</code>，超时不超过 30 秒。</p>
-      <p>填写本人的 API Key，勾选「启用该角色模型」并保存。预检仅读取已保存的配置和密钥版本，不调用模型、不产生费用。</p>
+      <p>仅在修改角色、模型或地址时使用下方设置。更改 A02 后需重新确认个人预算。</p>
       {notice && <p role="status">{notice}</p>}
       {error && <p role="alert">{error}</p>}
+    </section>}
+    {advanced && <div onChangeCapture={clear}><ModelConfig key={rolesVersion} request={request}/></div>}
+    </div>
     </section>
-    <div onChangeCapture={clear}><ModelConfig request={request}/></div>
   </>;
 }

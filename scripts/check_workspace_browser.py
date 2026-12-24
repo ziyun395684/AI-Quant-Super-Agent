@@ -24,7 +24,7 @@ from poc.model_gateway._x02_loopback import offline
 from scripts.run_workspace_console import run_fixture
 
 
-def verify(output: Path):
+def verify(output: Path, *, access=False, dist=None):
     if not offline():
         raise RuntimeError("LAB_OFFLINE required")
     client = _PROJECT / "frontend"
@@ -34,7 +34,14 @@ def verify(output: Path):
     with tempfile.TemporaryDirectory(prefix="aqs-ui-") as temp, socket.socket() as listener:
         root = Path(temp) / "workspace"
         initialize_workspace(root, "superadmin", password)
-        app = create_workspace(root, dist=client / "dist-workspace", runner=run_fixture)
+        installer = None
+        if access:
+            from scripts.t12_workspace_install import launch
+
+            installer = launch
+        app = create_workspace(
+            root, dist=dist or client / "dist-workspace", runner=run_fixture, installer=installer
+        )
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
         server = uvicorn.Server(
@@ -61,6 +68,7 @@ def verify(output: Path):
                 "AQS_WORKSPACE_PORT": str(port),
                 "AQS_BROWSER_RUN": str(output),
                 "AQS_WORKSPACE_TEST_PASSWORD": password,
+                "AQS_BROWSER_ACCESS": "1" if access else "0",
             }
             return subprocess.run(
                 [
@@ -85,4 +93,7 @@ def verify(output: Path):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
-    raise SystemExit(verify(parser.parse_args().output))
+    parser.add_argument("--access", action="store_true", help="test isolated Docker enrollment")
+    parser.add_argument("--dist", type=Path, help="staging workspace build")
+    args = parser.parse_args()
+    raise SystemExit(verify(args.output, access=args.access, dist=args.dist))

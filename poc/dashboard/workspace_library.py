@@ -134,6 +134,15 @@ class Library:
                 cacheMissTokens INTEGER, estimatedMicroFen INTEGER
             );
             CREATE INDEX IF NOT EXISTS owner_usage ON model_usage(ownerId, day);
+            CREATE TABLE IF NOT EXISTS personal_model_access (
+                owner TEXT PRIMARY KEY, version INTEGER NOT NULL, monthFen INTEGER NOT NULL,
+                origin TEXT, state TEXT NOT NULL, binding TEXT, job TEXT, issued INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS personal_model_holds (
+                run TEXT PRIMARY KEY, owner TEXT NOT NULL, month TEXT NOT NULL, fen INTEGER NOT NULL,
+                version INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS personal_holds ON personal_model_holds(owner,month);
             """)
 
     @contextmanager

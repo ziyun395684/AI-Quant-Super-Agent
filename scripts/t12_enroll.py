@@ -62,7 +62,7 @@ def docker(*args):
     return p.stdout.decode().strip()
 
 
-def local():
+def engine():
     require(sys.platform == "win32" and sys.flags.isolated and not sys.flags.optimize)
     require(os.getenv("LAB_OFFLINE") == "1" and os.getenv("AQS_PROFILE") == "LAB_OFFLINE")
     require(
@@ -81,6 +81,10 @@ def local():
     if active:
         stats = docker("stats", "--no-stream", "--format", "{{.MemPerc}}", *active).split()
         require(len(stats) == len(active) and all(float(s.rstrip("%")) < 75 for s in stats))
+
+
+def local():
+    engine()
     root = ws._root(Path(os.environ["LOCALAPPDATA"]) / "AQS" / "workspaces-dev")
     meta = ws.workspace_binding(root)
     require(meta is not None)
@@ -256,12 +260,17 @@ def private_write(path, payload):
     publish(path, _dpapi_call(_encode(payload), protect=True))
 
 
-def transfer(root, owner, meta, vols, system, identity, user):
+def transfer(root, owner, meta, vols, system, identity, user, *, current=None):
     global STAGE
     origin = c.origin_digest(meta)
     require(once("empty", vols) == "EMPTY")
     require(once("public", vols, binding(owner, origin)) == system)
-    require(ws.workspace_binding(root) == meta)
+    if current is None:
+
+        def current():
+            return ws.workspace_binding(root)
+
+    require(current() == meta)
     with channel("sign", vols) as signer:
         with channel("receive", vols) as receiver:
             r = e.plan(
@@ -274,7 +283,6 @@ def transfer(root, owner, meta, vols, system, identity, user):
                 system,
                 receiver(),
             )
-            current = lambda: ws.workspace_binding(root)
             c.verify_origin(r, current)
             require(not identity.exists())
             signer_file = identity.with_name("requester.dpapi")

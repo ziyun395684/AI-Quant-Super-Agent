@@ -27,6 +27,7 @@ test('A02 本机引导、只读预检、陈旧结果和禁止调用', async ({ p
   await page.getByLabel('我已阅读并同意以上告知').check();
   await signIn(page, '创建账号').click();
   await signIn(page, '模型配置').click();
+  await signIn(page, '其他角色与高级设置').click();
   const a02 = page.getByRole('article', {name: /^A02/});
   const guide = page.getByRole('region', {name:'DeepSeek Flash 配置引导'});
   const verify = signIn(page, '预检已保存的 A02');
@@ -135,6 +136,7 @@ test('独立界面在切换账户时清空状态，管理员对比策略与访�
   await expect(page.getByText('return close_alpha', {exact: true})).toBeVisible();
   console.log('Workspace: both versions read');
   await button('模型配置').click();
+  await button('其他角色与高级设置').click();
   const a02 = page.getByRole('article', {name: /^A02/});
   await a02.getByRole('button', {name: '配置', exact: true}).click();
   await a02.getByLabel('提供方').first().selectOption('deepseek');
@@ -154,6 +156,7 @@ test('独立界面在切换账户时清空状态，管理员对比策略与访�
   await register(bob);
   await expect(page.getByText(trend,{exact: true})).toHaveCount(0);
   await button('模型配置').click();
+  await button('其他角色与高级设置').click();
   await expect(a02.getByText('无密钥', {exact: true})).toBeVisible();
   await button('我的策略').click();
   await create(mean, 'return beta_only', '9');

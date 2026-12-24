@@ -145,6 +145,39 @@ dt { color: var(--muted); }
 .flash-setup p { margin: 0; color: var(--muted); font-size: .92rem; }
 .flash-setup code, .flash-setup [role=status] { color: var(--accent); }
 .flash-setup [role=alert] { color: #ffaca1; }
+.model-access {
+  padding: clamp(1rem, 2vw, 1.55rem); margin-bottom: 1rem;
+  display: grid; gap: 1rem; min-width: 0; border-color: #335364;
+  background: linear-gradient(110deg, #10283a 0%, #101f30 70%);
+}
+.access-head, .access-balance { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem 1.4rem; }
+.access-head { justify-content: space-between; }
+.access-head h2 { font-size: 1.5rem; font-weight: 600; margin-top: .2rem; }
+.access-head small { font-weight: 400; }
+.access-state { border: 1px solid #446077; color: #c2d4e2; border-radius: 2rem; font-size: .88rem; padding: .22rem .8rem; }
+.state-INSTALLED { color: var(--accent); background: #113838; border-color: #317060; }
+.state-PENDING, .state-INSTALLING, .state-STALE { color: var(--sun); }
+.state-FAILED { color: #ffaca1; }
+.access-fields { display: grid; grid-template-columns: minmax(0, 2fr) minmax(10rem, 1fr) auto; gap: .9rem; align-items: end; }
+.access-fields button { min-height: 3rem; font-weight: 600; }
+.access-balance { padding-top: .85rem; border-top: 1px solid #304456; color: var(--muted); }
+.access-balance b { color: #edf5fa; margin-left: .35rem; font-size: 1.05rem; font-weight: 550; }
+.access-balance button { margin-left: auto; }
+.model-access p { font-size: .9rem; }
+.model-access [role=status]:is(p) { color: var(--accent); }
+.console main > .model-access { margin-bottom: 1.25rem; }
+.model-advanced .advanced-toggle {
+  display: flex; width: 100%; justify-content: space-between; align-items: center;
+  background: var(--panel); border-radius: .7rem; padding: .95rem 1.2rem;
+  color: #d2e2ee; font-size: .97rem;
+}
+.model-advanced .advanced-toggle span + span { color: var(--accent); font-size: .9rem; }
+.model-advanced .advanced-toggle:hover { background: #162a40; }
+#advanced-models { margin-top: 1rem; }
+@media (max-width: 960px) {
+  .access-fields { grid-template-columns: minmax(0,1fr); }
+  .access-balance { gap: .5rem 1rem; }
+}
 @media (max-width: 1080px) {
   .console { grid-template-columns: 11rem minmax(0,1fr); }
 }
