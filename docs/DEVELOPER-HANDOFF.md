@@ -1,6 +1,12 @@
 # AI Quant Super Agent — 开发接管检查点
 
-## 最新接管检查点（2026-12-24 T29-FIX1，本机合成 HOST 内部通过，待主审）
+## 最新接管检查点（2026-12-24 T32，本机合成 HOST 内部通过，待主审）
+
+[交接与复算](../artifacts/v33/AUTO-HOST32/T32/BATCH.md) · [收据](../artifacts/v33/T32/host-261224-1035/result.json) · [独审](../artifacts/v33/T32/host-261224-1035/independent/REVIEW.md) · [现场曲线](../artifacts/v33/T32/host-261224-1035/watch.svg)
+
+只在新建隔离实例上运行原生 MissionWorker 与回环假端点。11 组故障及对照核账通过。发送后无持久回执保留 UNKNOWN，禁止重发。停机项目已 STOPPED，控制面为 STOPPING。有效的连续观察仅取 [host-261224-1254](../artifacts/v33/T32/host-261224-1254/observation/timeline.jsonl) 的 181 个空闲样点。两个不完整实例单列，不重入旧工作目录。本批止于 T32 等主审。未验真实模型、收费、正式盲窗、72 小时或 M17-V。T12 仍 WAIT_EXT，T41 旧冻结不移用。
+
+## 历史接管检查点（2026-12-24 T29-FIX1，本机合成 HOST 内部通过，待主审）
 
 [交接及命令](../artifacts/v33/AUTO-HOST32/T29-FIX1/BATCH.md) · [收据](../artifacts/v33/T29/fix1-261224-1004/result.json) · [登记独审](../artifacts/v33/T29/fix1-261224-1004/independent/REVIEW.md) · [现场独审](../artifacts/v33/T29/fix1-261224-1004/independent-host/REVIEW.md)
 

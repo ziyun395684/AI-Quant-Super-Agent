@@ -224,3 +224,92 @@ def test_invalid_expiry_budget_is_rejected(tmp_path: Path) -> None:
                 recovery.scan_expired(100, max_expiries=value)
     finally:
         engine.dispose()
+
+
+@pytest.mark.parametrize("bad", ["gap", "spin", "request", "fee", "clock", "short", "work"])
+def test_v33_t32_idle_observation_requires_real_evidence(bad):
+    from scripts.t32_observe import validate_idle
+
+    rows = [
+        {
+            "elapsed": i * 10,
+            "utc": i * 10,
+            "calls": 5,
+            "tasks": 10,
+            "archives": 1,
+            "cost": 0,
+            "queue": 0,
+            "cpu": i / 100,
+        }
+        for i in range(181)
+    ]
+    validate_idle(rows)
+    if bad == "short":
+        rows.pop()
+    elif bad == "gap":
+        del rows[50:80]
+    else:
+        field = {"request": "calls", "fee": "cost", "clock": "utc", "spin": "cpu", "work": "tasks"}
+        rows[89][field[bad]] += 30
+    with pytest.raises(ValueError):
+        validate_idle(rows)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"sends": 2},
+        {"sends": 0},
+        {"gate": ["RESERVED"]},
+        {"cost": 1},
+        {"reserved": 1},
+        {"archives": 1},
+        {"acks": 1},
+        {"permits": 2},
+        {"state": "WAITING"},
+        {"duplicates": 1},
+    ],
+)
+def test_v33_t32_uncertain_delivery_must_be_frozen(change):
+    from scripts.t32_faults import verify_outcome
+
+    observation = {
+        "gate": ["UNKNOWN"],
+        "sends": 1,
+        "permits": 1,
+        "duplicates": 0,
+        "state": "STOPPED",
+        "cost": 0,
+        "reserved": 0,
+        "archives": 0,
+        "acks": 0,
+    }
+    verify_outcome("sent", observation)
+    with pytest.raises(ValueError):
+        verify_outcome("sent", observation | change)
+
+
+@pytest.mark.parametrize("reason", ["low", "ram", "disk"])
+def test_v33_t32_resource_hold_is_bounded(tmp_path, monkeypatch, reason):
+    from scripts import t32_observe as host
+
+    good = {"low": False, "available_kib": 3 * 1024 * 1024, "disk_free": 2**30}
+    shortage = (
+        good | {"low": {"low": True}, "ram": {"available_kib": 1}, "disk": {"disk_free": 1}}[reason]
+    )
+    clock = [0]
+    pauses = []
+
+    def delay(interval):
+        pauses.append(interval)
+        clock[0] += interval
+
+    monkeypatch.setattr(host, "pressure", lambda _: shortage)
+    with pytest.raises(TimeoutError):
+        host.admit(tmp_path, "blocked", clock=lambda: clock[0], sleep=delay)
+    assert 0 < sum(pauses) <= 60 and all(p > 0 for p in pauses)
+    readings = iter((shortage, good))
+    monkeypatch.setattr(host, "pressure", lambda _: next(readings))
+    host.admit(tmp_path, "restored", clock=lambda: clock[0], sleep=delay)
+    records = [json.loads(line) for line in (tmp_path / "admission.jsonl").read_text().splitlines()]
+    assert [x["action"] for x in records[-3:]] == ["timeout", "pause", "admit"]
