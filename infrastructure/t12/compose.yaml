@@ -1,0 +1,56 @@
+# Standalone operator service. No implicit build, persistent daemon or exposed port.
+name: aqs-t12
+services:
+  host:
+    profiles: ["controlled"]
+    image: "aqs-t12-host@sha256:${T12_HOST_SHA256:?pin the approved local host image by digest}"
+    pull_policy: never
+    command: ["status"]
+    restart: "no"
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 256m
+    cpus: 0.5
+    pids_limit: 32
+    logging:
+      driver: none
+    environment:
+      AQS_PROFILE: CONTROLLED_HOST
+    volumes:
+      - type: volume
+        source: config
+        target: /data
+        read_only: true
+        volume:
+          nocopy: true
+      - type: volume
+        source: state
+        target: /var/lib/aqs-t12
+        volume:
+          nocopy: true
+      - type: bind
+        source: "${T12_REGISTRY_DIR:?operator registry required}"
+        target: /etc/aqs-t12
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${T12_INBOX_DIR:?independent statement inbox required}"
+        target: /run/aqs-t12
+        read_only: true
+        bind:
+          create_host_path: false
+    networks: [controlled]
+networks:
+  controlled:
+    external: true
+    name: "${T12_FILTERED_NETWORK:?pre-provisioned restricted route required}"
+volumes:
+  config:
+    external: true
+    name: aqs-local-console-data
+  state:
+    external: true
+    name: aqs-t12-authority

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import re
+import sys
 import tomllib
 from pathlib import Path
 from types import ModuleType
@@ -218,20 +219,7 @@ TEST_REQUIREMENTS = ROOT / "requirements-test.txt"
 
 # Top-level third-party modules imported by the test suite. Standard library,
 # first-party packages and pytest itself are excluded from the manifest check.
-_STDLIB_AND_FIRST_PARTY = {
-    "__future__", "abc", "array", "ast", "asyncio", "base64", "binascii", "bisect",
-    "calendar", "collections", "concurrent", "configparser", "contextlib", "copy",
-    "csv", "ctypes", "dataclasses", "datetime", "decimal", "difflib", "enum",
-    "fnmatch", "fractions", "functools", "gc", "glob", "hashlib", "heapq", "hmac",
-    "html", "http", "importlib", "inspect", "io", "itertools", "json", "linecache",
-    "locale", "logging", "math", "mmap", "multiprocessing", "operator", "os",
-    "pathlib", "pickle", "platform", "pprint", "queue", "random", "re", "secrets",
-    "shlex", "shutil", "signal", "socket", "sqlite3", "stat", "string", "struct",
-    "subprocess", "sys", "tempfile", "threading", "time", "tomllib", "traceback",
-    "types", "typing", "unittest", "urllib", "uuid", "warnings", "weakref", "zlib",
-    "zoneinfo", "email", "xml", "codecs", "numbers", "graphlib", "contextvars",
-    "poc", "scripts", "tests", "pytest",
-}
+_STDLIB_AND_FIRST_PARTY = sys.stdlib_module_names | {"poc", "scripts", "tests", "pytest"}
 # import name -> canonical distribution name in requirements-test.txt
 _IMPORT_TO_DIST = {
     "yaml": "PyYAML",
@@ -298,7 +286,15 @@ def test_v33_t02_manifest_covers_all_third_party_imports():
 def test_v33_t02_manifest_pins_testclient_and_web_stack():
     pins = _test_requirements_pins()
     for name in (
-        "pytest", "pyyaml", "sqlalchemy", "pymysql", "redis",
-        "fastapi", "starlette", "pydantic", "httpx2", "uvicorn",
+        "pytest",
+        "pyyaml",
+        "sqlalchemy",
+        "pymysql",
+        "redis",
+        "fastapi",
+        "starlette",
+        "pydantic",
+        "httpx2",
+        "uvicorn",
     ):
         assert name in pins, name

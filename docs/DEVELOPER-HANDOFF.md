@@ -1,6 +1,16 @@
 # AI Quant Super Agent — 开发接管检查点
 
-## 最新接管检查点（2026-12-24 T12 DeepSeek Flash 离线适配，DEV 主审通过）
+## 最新接管检查点（2026-12-24 T12 独立受控宿主，离线主审通过）
+
+[主审与重放](../artifacts/v33/T12/host-261224-1901/FINAL.md) · [收据](../artifacts/v33/T12/host-261224-1901/result.json) · [独审](../artifacts/v33/T12/host-261224-1901/independent/REVIEW.md) · [部署及签署契约](T12-CONTROLLED-HOST.md)
+
+独立进程复用 A02 配置格式，验证外部签署件和独立费用，按单次许可控制连接及紧停。真实控制台和原密钥均未改动。T12 REAL 仍为 WAIT_EXT。现场须准备可信签发、受限通路、专用卷和可核对的独立账单，验证 X-01 适用性，另获单次运行许可。不得沿用旧授权或自动重试。
+
+## 2026-12-24 T12 DeepSeek Flash 真实调用前核验
+
+[发送前检查](../artifacts/v33/T12/flash-real-261224-1854/FINAL.md) · [收据](../artifacts/v33/T12/flash-real-261224-1854/result.json)。原 A02 的模型名与官方信息一致，已核对费率。已有用户限时限额许可，未部署独立受控宿主，无法绑定审批和核对真实账单。T12 REAL 仍为 WAIT_EXT，未发请求，未发生费用。下一步需补齐独立审批、受控连接、计量和停机，复核授权是否有效。禁止据此记录自动调用。
+
+## 2026-12-24 T12 DeepSeek Flash 离线适配，DEV 主审通过
 
 [本轮交接](../artifacts/v33/T12/flash-261224-1600/FINAL.md) · [收据](../artifacts/v33/T12/flash-261224-1600/result.json) · [独审](../artifacts/v33/T12/flash-261224-1600/independent/REVIEW.md) · [预检及费用规则](T08-MODEL-EGRESS.md)
 

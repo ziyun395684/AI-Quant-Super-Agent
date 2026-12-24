@@ -900,9 +900,15 @@ class SafetyControl:
                     )
                 except InvalidRecoveryEvidence as exc:
                     raise InvalidRecovery(str(exc)) from exc
-            conn.execute(
+            # A stop can commit during verification on SQLite, whose SELECT
+            # does not acquire a row lock. Never promote a superseded fence.
+            changed = conn.execute(
                 update(control_state)
-                .where(control_state.c.singleton_id == self._SINGLETON_ID)
+                .where(
+                    control_state.c.singleton_id == self._SINGLETON_ID,
+                    control_state.c.status == "STOPPED",
+                    control_state.c.fencing_token == state.fencing_token,
+                )
                 .values(
                     status="RECOVERING",
                     fencing_token=token,
@@ -911,6 +917,8 @@ class SafetyControl:
                     reason=reason.strip(),
                 )
             )
+            if changed.rowcount != 1:
+                raise InvalidRecovery("a newer stop superseded the recovery proof")
             conn.execute(
                 insert(service_release_ack),
                 [
@@ -1003,9 +1011,13 @@ class SafetyControl:
             if not self._state_audit_valid(conn, state):
                 raise AuditIntegrityError("recovering phase lacks valid audit evidence")
             now = _utc_now()
-            conn.execute(
+            changed = conn.execute(
                 update(control_state)
-                .where(control_state.c.singleton_id == self._SINGLETON_ID)
+                .where(
+                    control_state.c.singleton_id == self._SINGLETON_ID,
+                    control_state.c.status == "RECOVERING",
+                    control_state.c.fencing_token == state.fencing_token,
+                )
                 .values(
                     status="RUNNING",
                     fencing_token=state.fencing_token,
@@ -1014,6 +1026,8 @@ class SafetyControl:
                     reason=reason.strip(),
                 )
             )
+            if changed.rowcount != 1:
+                raise InvalidRecovery("a newer stop superseded the recovery release")
             self._append_audit(
                 conn,
                 operation="RECOVER",

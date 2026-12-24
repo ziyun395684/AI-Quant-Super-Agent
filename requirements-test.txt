@@ -11,6 +11,11 @@ iniconfig==2.3.1
 packaging==26.3
 pluggy==1.7.0
 
+# T12 independent host signatures and isolated TLS test certificates (PyPI).
+cryptography==50.0.2
+cffi==2.1.1
+pycparser==3.11
+
 # Web/app runtime used by tests that import FastAPI apps and TestClient
 fastapi==0.163.2
 starlette==1.10.0

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from poc.security.authz import Action, AuthorizationDenied, Principal, ServerAuthorizer
 from poc.security.control import (
     _APPLICATION_AUTHORITY,
@@ -130,5 +132,36 @@ class SafetyControlApplication:
             reason=reason,
             human_confirmed=confirmed,
             proof=proof,
+            _authority=_APPLICATION_AUTHORITY,
+        )
+
+
+class SingleServiceControlApplication(SafetyControlApplication):
+    """A sole worker may acknowledge only its own stop under its exclusive lock."""
+
+    def __init__(
+        self,
+        control: SafetyControl,
+        authorizer: ServerAuthorizer,
+        *,
+        service_id: str,
+        verify_idle: Callable[[], bool],
+        recovery_evidence: RecoveryEvidenceProvider,
+    ):
+        if control._services != (service_id,):
+            raise AuthorizationDenied("service manifest must name only this worker")
+        super().__init__(control, authorizer, recovery_evidence=recovery_evidence)
+        self._service_id = service_id
+        self._verify_idle = verify_idle
+
+    def confirm_single_service_stopped(
+        self, credential: str, *, fencing_token: int
+    ) -> ControlSnapshot:
+        self._authorizer.require(credential, Action.EMERGENCY_STOP)
+        if self._verify_idle() is not True:
+            raise AuthorizationDenied("no exclusive idle worker attestation")
+        return self._control.acknowledge_stopped(
+            service_id=self._service_id,
+            fencing_token=fencing_token,
             _authority=_APPLICATION_AUTHORITY,
         )

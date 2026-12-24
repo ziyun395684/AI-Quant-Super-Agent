@@ -1,0 +1,10 @@
+**
+!poc/**/*.py
+!scripts/t12_host.py
+!infrastructure/t12/requirements.txt
+!infrastructure/t12/wheels/*.whl
+**/__pycache__/
+**/*.secret
+**/*.pem
+**/*.sqlite*
+**/.env*
