@@ -35,6 +35,13 @@ from poc.model_gateway.call_gate import (
     events,
 )
 from poc.model_gateway.connection_check import saved_role
+from poc.model_gateway.flash_billing import FlashRates
+from poc.model_gateway.flash_preflight import (
+    FLASH_BASES,
+    FLASH_BASIS,
+    FLASH_ENDPOINT,
+    FLASH_MODELS,
+)
 from poc.model_gateway.research_roles import _encode, _load
 from poc.model_gateway.role_model_config import PROVIDER_PRESETS, RoleModelConfigService
 from poc.model_gateway.x02_protocol import CONTEXT, INPUT_BYTES, build_request, digest
@@ -64,9 +71,25 @@ class ProbeTarget:
     basis: str
     quote: PriceQuote
     source: str
+    flash_rates: FlashRates | None = None
 
     @classmethod
-    def freeze(cls, service, *, revision, peer, endpoint, basis, quote, source):
+    def register_flash(cls, service, *, revision, peer, source, rates: FlashRates):
+        """Create an inert registry snapshot. Neither connect nor issue a grant."""
+        _require(type(rates) is FlashRates)
+        return cls.freeze(
+            service,
+            revision=revision,
+            peer=peer,
+            endpoint=FLASH_ENDPOINT,
+            basis=FLASH_BASIS,
+            quote=rates.quote(),
+            source=source,
+            flash_rates=rates,
+        )
+
+    @classmethod
+    def freeze(cls, service, *, revision, peer, endpoint, basis, quote, source, flash_rates=None):
         config = saved_role(service, "A02", revision)
         peer_ip = ipaddress.ip_address(peer)
         url = urlsplit(config.base_url)
@@ -83,6 +106,25 @@ class ProbeTarget:
             and re.fullmatch("[A-Z0-9_]{1,64}", basis)
         )
         _require(re.fullmatch(r"[a-zA-Z0-9._-]{1,96}", endpoint) and type(quote) is PriceQuote)
+        if (
+            config.model in FLASH_MODELS
+            or flash_rates is not None
+            or endpoint == FLASH_ENDPOINT
+            or basis == FLASH_BASIS
+        ):
+            _require(
+                config.provider == "deepseek"
+                and config.model in FLASH_MODELS
+                and type(flash_rates) is FlashRates
+                and quote == flash_rates.quote()
+                and endpoint == FLASH_ENDPOINT
+                and basis == FLASH_BASIS
+                and (
+                    config.base_url in FLASH_BASES
+                    if source == "CONTROLLED_HOST"
+                    else url.path in ("", "/v1")
+                )
+            )
         if source == "TEST_TRANSPORT" or url.scheme == "http":
             _require(peer_ip.is_loopback and url.hostname == peer and url.scheme == "http")
         else:
@@ -108,10 +150,15 @@ class ProbeTarget:
             basis,
             quote,
             source,
+            flash_rates,
         )
 
     def prepare(self, *, actor, scopes, fence, lease, expires_at):
         """Draft for external approval. No approval is requested or created here."""
+        snapshot = asdict(self)
+        # Preserve historical non-Flash approvals and recovery references byte-for-byte.
+        if self.flash_rates is None:
+            del snapshot["flash_rates"]
         return CallRequest(
             CONTEXT.mission_id,
             "1",
@@ -124,7 +171,7 @@ class ProbeTarget:
             "A02_SYNTHETIC_CONNECTION",
             digest(build_request(self.model, self.output_limit)),
             scopes,
-            digest(_encode(asdict(self))),
+            digest(_encode(snapshot)),
             self.quote.version,
             fence,
             lease,
@@ -144,6 +191,7 @@ class ProbeTarget:
                 basis=self.basis,
                 quote=self.quote,
                 source=self.source,
+                flash_rates=self.flash_rates,
             )
             _require(actual == self)
         except (ValueError, OSError, KeyError, sqlite3.Error, CallRejected):
@@ -414,7 +462,7 @@ class ConfiguredProbe:
                 key = self.service.secrets.get(self.service._server_ref("A02"))
                 self._authorize_send(req)
             reply = send_once(conn, path, raw, key, remaining())
-        facts = verify_reply(reply, req, self.meter(req))
+        facts = verify_reply(reply, req, self.meter(req), flash_rates=self.target.flash_rates)
         _require(
             facts["charge_basis"] == self.target.basis
             and (not key or key not in facts["service_id"])

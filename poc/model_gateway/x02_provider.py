@@ -14,6 +14,8 @@ from contextlib import suppress
 from http.client import HTTPConnection, HTTPException, HTTPResponse
 
 from poc.model_gateway.call_gate import CallReference, CallRejected, CallRequest
+from poc.model_gateway.flash_billing import FlashRates
+from poc.model_gateway.flash_preflight import FLASH_BASIS, FLASH_ENDPOINT, FLASH_MODELS
 from poc.model_gateway.research_roles import SCHEMA, ResearchRoleRejected, _decision, _load
 from poc.model_gateway.x02_protocol import (
     CONTEXT,
@@ -141,7 +143,9 @@ def _check_usage(usage: dict, request: CallRequest, meter: dict) -> None:
     _require(not usage)
 
 
-def verify_reply(raw: bytes, request: CallRequest, meter: dict) -> dict:
+def verify_reply(
+    raw: bytes, request: CallRequest, meter: dict, *, flash_rates: FlashRates | None = None
+) -> dict:
     """Bind the exact wire reply to the host's meter, keeping invalid decisions billable."""
     try:
         _require(type(raw) is bytes and 0 < len(raw) <= RESPONSE_BYTES and type(meter) is dict)
@@ -156,7 +160,21 @@ def verify_reply(raw: bytes, request: CallRequest, meter: dict) -> dict:
         for name in ("system_fingerprint", "service_tier"):
             value = obj.pop(name, None)
             _require(value is None or re.fullmatch(r"[a-zA-Z0-9._:-]{1,96}", value))
-        _check_usage(obj.pop("usage"), request, meter)
+        usage = obj.pop("usage")
+        detail = {}
+        if request.model in FLASH_MODELS:
+            _require(
+                type(flash_rates) is FlashRates
+                and request.price_version == flash_rates.version
+                and request.endpoint == FLASH_ENDPOINT
+                and meter["charge_basis"] == FLASH_BASIS
+            )
+            detail = flash_rates.check(usage, meter)
+            _require(_counter(meter["input_tokens"], request.max_input_tokens))
+            _require(_counter(meter["output_tokens"], request.max_output_tokens))
+        else:
+            _require(flash_rates is None and request.endpoint != FLASH_ENDPOINT)
+            _check_usage(usage, request, meter)
         choices = obj.pop("choices")
         _require(not obj and type(choices) is list and len(choices) == 1)
         choice = choices[0]
@@ -164,6 +182,8 @@ def verify_reply(raw: bytes, request: CallRequest, meter: dict) -> dict:
         _require(choice.pop("logprobs", None) is None)
         message = choice.pop("message")
         _require(not choice and message.pop("role") == "assistant")
+        if flash_rates is not None:
+            _require(message.pop("reasoning_content", None) in (None, ""))
         _require(message.pop("refusal", None) is None and message.pop("annotations", []) == [])
         text = message.pop("content").encode()
         _require(not message and len(text) <= OUTPUT_BYTES and (not text or meter["output_tokens"]))
@@ -180,6 +200,7 @@ def verify_reply(raw: bytes, request: CallRequest, meter: dict) -> dict:
                 "output_tokens": meter["output_tokens"],
                 "actual_minor": meter["actual_minor"],
                 "charge_basis": meter["charge_basis"],
+                **detail,
             }
         )
     except (

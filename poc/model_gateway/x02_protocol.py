@@ -10,6 +10,7 @@ import re
 from hashlib import sha256
 
 from poc.model_gateway.call_gate import CallReference, CallRejected, CallRequest
+from poc.model_gateway.flash_preflight import FLASH_MODELS
 from poc.model_gateway.lab_roles import _PROMPTS
 from poc.model_gateway.research_roles import (
     SCHEMA,
@@ -52,6 +53,7 @@ def build_request(model: str, output_limit: int) -> bytes:
             "temperature": 0,
             "max_tokens": output_limit,
             "response_format": {"type": "json_object"},
+            **({"thinking": {"type": "disabled"}} if model in FLASH_MODELS else {}),
         }
     )
     _require(len(raw) <= INPUT_BYTES)

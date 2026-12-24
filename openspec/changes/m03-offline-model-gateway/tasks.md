@@ -5,6 +5,8 @@
 
 ## 2. 未完成验收（截止 M17-V）
 
+- [x] 2.6c T12 X-02 Flash 离线适配。只读预检 A02，保持原模型标识。合成回环核验单次授权、三档缓存计价、未知保留、停机与恢复。真实型号、凭据、价格及通路未验证，保留 2.7。[主审](../../../artifacts/v33/T12/flash-261224-1600/FINAL.md) · [收据](../../../artifacts/v33/T12/flash-261224-1600/result.json) · [独审](../../../artifacts/v33/T12/flash-261224-1600/independent/REVIEW.md)
+
 - [x] 2.6b T12 配置衔接 DEV。已保存角色配置、密钥版本、单次授权和预连接传输、独立用量核对、事件及四级账目恢复。仅合成环境通过。[证据](../../../artifacts/v33/T12/config-261224-1520/result.json) · [独审](../../../artifacts/v33/T12/config-261224-1520/independent/REVIEW.md)。保留 2.7。
 
 - [x] 2.6 V3.3 T12 X-01 实机切片。独立回环进程实收合成请求，核实审批、标记隔离、重定向拒绝、并发与 STOP。四级预留及实扣均为零。[现场](../../../artifacts/v33/T12/x01-261224-0856/host/report.json) · [独审](../../../artifacts/v33/T12/x01-261224-0856/independent/REVIEW.md)

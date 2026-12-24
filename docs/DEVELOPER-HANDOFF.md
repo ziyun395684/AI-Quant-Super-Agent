@@ -1,6 +1,14 @@
 # AI Quant Super Agent — 开发接管检查点
 
-## 最新接管检查点（2026-12-24 T12 配置与受控测试，DEV 主审通过）
+## 最新接管检查点（2026-12-24 T12 DeepSeek Flash 离线适配，DEV 主审通过）
+
+[本轮交接](../artifacts/v33/T12/flash-261224-1600/FINAL.md) · [收据](../artifacts/v33/T12/flash-261224-1600/result.json) · [独审](../artifacts/v33/T12/flash-261224-1600/independent/REVIEW.md) · [预检及费用规则](T08-MODEL-EGRESS.md)
+
+已只读核对 Docker 控制台的 A02 配置。保留模型原值和现有 API Key 存储，未读取密钥内容。旧配置缺少密钥版本记录。仅在合成环境验证专用请求、独立费率、单次授权、费用核对及异常停止。配置匹配不证明真实模型和密钥可用。未外发，未付费，未安装真实宿主。
+
+T12 REAL 仍为 WAIT_EXT。下一步须另行授权并复核 X-01、实际模型标识和协议、独立受控路由、身份和凭据版本、用途与期限、资源和费用上限、独立计量及账单。未满足条件前不发送真实请求，不推进 T18、T40。
+
+## 2026-12-24 T12 配置与受控测试，DEV 主审通过
 
 [本轮交接](../artifacts/v33/T12/config-261224-1520/FINAL.md) · [收据](../artifacts/v33/T12/config-261224-1520/result.json) · [独审](../artifacts/v33/T12/config-261224-1520/independent/REVIEW.md) · [调用边界与恢复](T08-MODEL-EGRESS.md)
 
