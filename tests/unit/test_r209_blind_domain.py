@@ -573,3 +573,86 @@ def test_v33_t29_staging_does_not_include_audit_generator(tmp_path):
         symbols.add(symbol)
         assert len(symbol) >= 16
     assert len(symbols) == 1
+
+
+def _t29_ledger(path):
+    with closing(sqlite3.connect(path)) as conn:
+        return tuple(
+            conn.execute(f"SELECT * FROM {table} ORDER BY 1").fetchall()
+            for table in ("synthetic_blind_exposure", "blind_attempt", "blind_sample")
+        )
+
+
+@pytest.mark.parametrize("history", [None, "data_seen", "feedback_used"])
+@pytest.mark.parametrize(("start", "stop", "prior"), [(3, 5, (1, 3)), (2, 4, (4, 6))])
+def test_v33_t29_fix1_missing_session_day_is_read_only(tmp_path, history, start, stop, prior):
+    from dataclasses import replace
+
+    from poc.security.synthetic_blind_exposure import ExposureKind, SyntheticBlindExposure
+
+    path = tmp_path / "ledger.sqlite"
+    data = _blind_set()
+    BlindExecutionService(path)
+    if history:
+        previous = SyntheticBlindWindow(data.window.series_id, *(date(2026, 2, d) for d in prior))
+        SyntheticBlindExposure(path).record(
+            "SYNTH-PRIOR", data.lineage_id, previous, ExposureKind(history)
+        )
+    claimed = replace(data.window, start=date(2026, 2, start), stop=date(2026, 2, stop))
+    before = _t29_ledger(path)
+    for digest in ("d", "e"):
+        with pytest.raises(BlindExecutionRejected):
+            _t29_claim(path, replace(data, window=claimed), digest)
+        assert _t29_ledger(path) == before
+    if history:
+        with pytest.raises(BlindExecutionRejected):
+            _t29_claim(path, data)
+        assert _t29_ledger(path) == before
+    else:
+        assert _t29_claim(path, data)
+
+
+@pytest.mark.parametrize("padding", [0, 1])
+def test_v33_t29_fix1_adjacent_exposure_uses_full_window_and_utc(tmp_path, padding):
+    from dataclasses import replace
+
+    from poc.security.synthetic_blind_exposure import ExposureKind, SyntheticBlindExposure
+
+    path = tmp_path / "ledger.sqlite"
+    data = _blind_set()
+    previous = replace(data.window, start=date(2026, 2, 1), stop=data.window.start)
+    SyntheticBlindExposure(path).record(
+        "SYNTH-PRIOR", data.lineage_id, previous, ExposureKind.FEEDBACK_USED
+    )
+    # The first local date is February 1, but the first UTC date is February 2.
+    sessions = tuple(t.astimezone(timezone(timedelta(hours=-10))) for t in SESSIONS)
+    window = replace(data.window, start=data.window.start - timedelta(days=padding))
+    claim = replace(data, sessions=sessions, window=window)
+    if padding:
+        with pytest.raises(BlindExecutionRejected):
+            _t29_claim(path, claim)
+        assert tuple(map(len, _t29_ledger(path))) == (1, 0, 0)
+    else:
+        assert _t29_claim(path, claim)
+        assert tuple(map(len, _t29_ledger(path))) == (2, 1, 3)
+
+
+def test_v33_t29_fix1_invalid_claim_cannot_win_race(tmp_path):
+    from dataclasses import replace
+
+    path = tmp_path / "ledger.sqlite"
+    BlindExecutionService(path)
+    data = _blind_set()
+    short = replace(data, window=replace(data.window, stop=date(2026, 2, 4)))
+    ready = Barrier(2)
+
+    def reserve(item):
+        ready.wait(timeout=10)
+        try:
+            return _t29_claim(path, item).window
+        except BlindExecutionRejected:
+            return None
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert list(pool.map(reserve, [short, data])) == [None, data.window]
+    assert tuple(map(len, _t29_ledger(path))) == (1, 1, 3)

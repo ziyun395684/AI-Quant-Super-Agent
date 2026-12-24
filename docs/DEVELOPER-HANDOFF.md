@@ -1,6 +1,12 @@
 # AI Quant Super Agent — 开发接管检查点
 
-## 最新接管检查点（2026-12-24 T29，合成本机 HOST 内部通过，待主审）
+## 最新接管检查点（2026-12-24 T29-FIX1，本机合成 HOST 内部通过，待主审）
+
+[交接及命令](../artifacts/v33/AUTO-HOST32/T29-FIX1/BATCH.md) · [收据](../artifacts/v33/T29/fix1-261224-1004/result.json) · [登记独审](../artifacts/v33/T29/fix1-261224-1004/independent/REVIEW.md) · [现场独审](../artifacts/v33/T29/fix1-261224-1004/independent-host/REVIEW.md)
+
+仅修复 [F01](../artifacts/v33/REVIEW-HOST32-T29-e0994a2/REVIEW.md)。在预留事务内核实实际 UTC 日期，再沿用完整申报窗口核对既有曝光。主审 6 例通过，独审 30 个新库，5 个新容器全部清理。禁止再消费样例或重试不确定曝光。登记覆盖修正与开发会话均为 2/2，资源诊断保守按 30/30 分钟记，已恢复达标。保留全部历史限额。仅交主审，T32 未启动。T12 仍 WAIT_EXT，正式盲窗、G6 和 R 未验。
+
+## 历史接管检查点（2026-12-24 T29，主审退回 F01）
 
 [交接及重放](../artifacts/v33/AUTO-HOST32/T29/BATCH.md) · [收据](../artifacts/v33/T29/host-261224-0923/result.json) · [容器记录](../artifacts/v33/T29/host-261224-0923/live02/events.jsonl) · [独审](../artifacts/v33/T29/host-261224-0923/independent3/REVIEW.md)。[X-01 主审](../artifacts/v33/REVIEW-HOST32-T12-X01-db9f36e/REVIEW.md)通过，T12 仍为 REAL / WAIT_EXT。
 

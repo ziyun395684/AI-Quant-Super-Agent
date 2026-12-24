@@ -494,8 +494,14 @@ class BlindExecutionService:
         window = blind_set.window
         # Use the actual UTC sessions and content, independent of paths, set IDs,
         # declared windows, strategy revisions or caller-assigned series names.
-        first = blind_set.sessions[0].date().isoformat()
-        last = blind_set.sessions[-1].date().isoformat()
+        first_day = min(blind_set.sessions).date()
+        last_day = max(blind_set.sessions).date()
+        # M08 exposures may have no attempt or sample rows. Their window check
+        # below is sufficient only if the declaration contains every UTC day.
+        if not (window.start <= first_day and last_day < window.stop):
+            raise BlindExecutionRejected("blind sessions outside declared window")
+        first = first_day.isoformat()
+        last = last_day.isoformat()
         overlap = conn.execute(
             "SELECT 1 FROM blind_sample WHERE symbol=? GROUP BY attempt_id "
             "HAVING min(substr(session,1,10))<=? AND max(substr(session,1,10))>=? LIMIT 1",
