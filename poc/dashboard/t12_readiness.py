@@ -5,7 +5,7 @@ from pathlib import Path
 from sqlite3 import Error as DatabaseError
 
 from poc.dashboard.model_access import Access, _balance
-from poc.dashboard.workspace_console import _root, _safe
+from poc.dashboard.workspace_console import _account_run_root, _safe
 from poc.dashboard.workspace_library import Library
 from poc.model_gateway.call_gate import CallRejected
 from poc.model_gateway.research_roles import _encode
@@ -64,7 +64,7 @@ def issue_readiness(
     """
     try:
         require(callable(sign_readiness) and owner == trusted_registry["account_id"])
-        root = _root(root)
+        root = _account_run_root(root, owner, plan["run"], trusted_registry["source"])
         _safe(root, True)
         for name in ("accounts.sqlite3", "library.sqlite3"):
             _safe(root / name, False)

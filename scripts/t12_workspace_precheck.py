@@ -21,6 +21,7 @@ from poc.model_gateway import flash_preflight as flash
 from poc.model_gateway._x02_loopback import offline
 from poc.security import model_secret_store
 from poc.security import workspace_accounts as accounts
+from scripts import t12_attended_workspace as attended
 
 
 class _Blocked(Exception):
@@ -163,7 +164,11 @@ def _model(folder, uid):
 
 def _inspect(root, owner=None):
     try:
-        _require(offline() and model_secret_store._dpapi_available(), "ENVIRONMENT")
+        _require(
+            (offline() or attended.can_inspect(root, owner))
+            and model_secret_store._dpapi_available(),
+            "ENVIRONMENT",
+        )
         root = _root(root)
         required = {"workspace_account"}
         if owner is None:

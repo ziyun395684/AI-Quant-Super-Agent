@@ -102,9 +102,19 @@ def activate_workspace(root, password):
     return Accounts(root / "accounts.sqlite3").activate_admin(password)
 
 
+def _account_run_root(root, owner, run, source):
+    """Only the signed local operation may reserve or settle outside the offline console."""
+    if offline():
+        return _root(root)
+    from scripts import t12_attended_workspace, t12_workspace_precheck
+
+    t12_attended_workspace.require_signed(root, owner, run, source)
+    return t12_workspace_precheck._root(root)
+
+
 def record_account_usage(root, event: UsageEvent) -> bool:
     """Receive only a local worker's verified projection, never an HTTP payload."""
-    root = _root(root)
+    root = _account_run_root(root, event.owner, event.event_id, event.source)
     _safe(root, True)
     for name in ("accounts.sqlite3", "library.sqlite3"):
         _safe(root / name, False)

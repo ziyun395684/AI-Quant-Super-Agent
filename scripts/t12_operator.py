@@ -33,6 +33,7 @@ from poc.model_gateway.x02_protocol import digest
 from poc.model_gateway.x02_registration import instant, require
 from poc.model_gateway.x02_relay import MODE
 from poc.model_gateway.x02_signatures import verify_document
+from scripts import t12_attended_workspace as attended
 from scripts import t12_enroll as ui
 from scripts import t12_handshake as handshake
 from scripts import t12_issuer as issuer
@@ -284,8 +285,11 @@ def _owner(root):
     pins = ui.read_user(previous / "owner.dpapi")["registration"]
     require(pins["account_id"] == owner)
     e.validate(pins, historical=True)
-    require(pins["custody"]["origin"] == c.origin_digest(ws.account_binding(root, owner)))
     return owner, pins, ui.read_user(previous / "receipt.dpapi")["proof"]
+
+
+def _verify_binding(root, owner, pins):
+    require(pins["custody"]["origin"] == c.origin_digest(ws.account_binding(root, owner)))
 
 
 def _memory():
@@ -631,6 +635,7 @@ def _execute(root, owner, pins, receipt, folder, reg, vols):
     _audit(vols)
     print("仅限当前账号的一次 A02 合成验证。费用上限 0.01 元，未确认不发送，失败不重试。")
     print("请保持窗口打开。授权后可用 T12-Stop.cmd 紧急停止。")
+    STAGE = "start"
     require(input("按回车准备本次计划，输入其他内容退出  ") == "")
     STAGE = "plan"
     _engine(HOST, ISSUER)
@@ -654,12 +659,15 @@ def _attend(root, owner, pins, folder, reg, vols, draft, proof, r, window):
     global STAGE
     STAGE = "owner"
     request = _confirm(root, owner, pins, reg, folder, draft, proof, r, window)
-    require(
-        _encode(verify_document(request, reg["anchor"]["requester"], "request")) == _encode(draft)
-    )
-    _engine(HOST, ISSUER)
-    require(datetime.now(UTC) + timedelta(seconds=90) < instant(r["valid_until"]))
-    ui.private_write(folder / "consent.dpapi", {"sha256": digest(request)})
+    with attended.signed(root, owner, draft, request, reg["anchor"]["requester"]):
+        _engine(HOST, ISSUER)
+        require(datetime.now(UTC) + timedelta(seconds=90) < instant(r["valid_until"]))
+        ui.private_write(folder / "consent.dpapi", {"sha256": digest(request)})
+        return _dispatch(root, owner, folder, reg, vols, draft, proof, r, window, request)
+
+
+def _dispatch(root, owner, folder, reg, vols, draft, proof, r, window, request):
+    global STAGE
     try:
         container, expected = _prepare(
             root, owner, folder, reg, vols, draft, proof, r, window, request
@@ -717,17 +725,20 @@ def _readonly(root, owner, pins, receipt, folder, reg, vols):
 
 def _run(action):
     global STAGE
+    STAGE = "precheck"
     if action == "tls":
         return probe()
     require(action in ("install", "precheck", "run", "stop", "result"))
     if action in ("install", "precheck"):
         require(os.getenv("AQS_PROFILE") == "LAB_OFFLINE" and os.getenv("LAB_OFFLINE") == "1")
     if action == "run":
+        STAGE = "terminal"
         require(
             consent._attached()
             and os.getenv("AQS_PROFILE") == relay.LIVE
             and "LAB_OFFLINE" not in os.environ
         )
+    STAGE = "workspace"
     root = _read_home()
     folder = root.parent / "t12-host2-execution-261225"
     if action == "result":
@@ -761,8 +772,12 @@ def _run(action):
         reg, vols = _deployment(folder, saved["owner"], saved["anchor"]["history"], resume=True)
         draft = ui.read_user(folder / "submitted.dpapi")["plan"]
         return _withdraw(folder, vols, draft)
+    STAGE = "engine"
     _engine(HOST, ISSUER)
+    STAGE = "account"
     owner, pins, receipt = _owner(root)
+    if action in ("install", "precheck"):
+        _verify_binding(root, owner, pins)
     if action == "install":
         STAGE = "register"
         return _provision(root, owner, receipt, folder)
@@ -770,7 +785,11 @@ def _run(action):
     reg, vols = _deployment(folder, owner, receipt)
     if action == "precheck":
         return _readonly(root, owner, pins, receipt, folder, reg, vols)
-    return _execute(root, owner, pins, receipt, folder, reg, vols)
+    STAGE = "account-binding"
+    with attended.registered(root, owner, reg["anchor"]["requester"]):
+        _verify_binding(root, owner, pins)
+        STAGE = "release"
+        return _execute(root, owner, pins, receipt, folder, reg, vols)
 
 
 def main():
