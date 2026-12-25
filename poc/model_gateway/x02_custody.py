@@ -94,7 +94,9 @@ def intent(registry: dict) -> dict:
         require(registry["schema"] == USER_SCHEMA and registry["source"] == "CONTROLLED_HOST")
         policy = registry["custody"]
         rates = FlashRates(**registry["rates"])
-        bound = rates.micro_fen(0, INPUT_BYTES, policy["max_output_tokens"])
+        bound = rates.micro_fen(
+            0, INPUT_BYTES, registry.get("verification_tokens", policy["max_output_tokens"])
+        )
         require(
             registry["model"] == "deepseek-flash"
             and registry["base_url"] in FLASH_BASES

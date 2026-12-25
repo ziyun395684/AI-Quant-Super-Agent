@@ -73,7 +73,53 @@ def _month():
     return datetime.now(UTC).strftime("%Y-%m")
 
 
-def _balance(db, owner, limit, month):
+def _functional_holds(db, owner, active_run=None):
+    """Only finalized, signed Host.2 projections may coexist with a new run.
+
+    The receiver verifies the system signature against the frozen plan. Its
+    controlled-host usage source is emitted only from a stopped authority.
+    Neither a pending reservation nor an arbitrary missing price is terminal.
+    """
+    from poc.model_gateway.x02_protocol import CONTEXT
+
+    table = db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='personal_model_review'"
+    ).fetchone()
+    missing = db.execute(
+        """SELECT h.run, h.fen, u.eventId FROM personal_model_holds h
+           LEFT JOIN model_usage u ON u.ownerId=h.owner AND u.eventId=h.run
+             AND u.source='CONTROLLED_HOST' AND substr(u.day,1,7)=h.month
+           WHERE h.owner=? AND u.estimatedMicroFen IS NULL""",
+        (owner,),
+    ).fetchall()
+    pending = {run for run, _, event in missing if event is None}
+    require(pending == ({active_run} if active_run is not None else set()))
+    count = db.execute(
+        """SELECT count(*) FROM model_usage WHERE ownerId=? AND source='CONTROLLED_HOST'
+           AND estimatedMicroFen IS NULL""",
+        (owner,),
+    ).fetchone()[0]
+    require(count == len(missing) - len(pending))
+    if not count:
+        return
+    require(table)
+    matched = db.execute(
+        """SELECT count(*) FROM personal_model_holds h
+           JOIN personal_model_review r ON r.run=h.run
+           JOIN model_usage u ON u.ownerId=h.owner AND u.eventId=h.run
+             AND u.source='CONTROLLED_HOST' AND substr(u.day,1,7)=h.month
+           WHERE h.owner=? AND h.fen>0 AND u.estimatedMicroFen IS NULL
+             AND u.role='A02' AND u.model='deepseek-flash' AND u.task=?
+             AND u.inputTokens IS NULL AND u.outputTokens IS NULL
+             AND u.cacheHitTokens IS NULL AND u.cacheMissTokens IS NULL
+             AND length(u.priceVersion)>0 AND u.hitRate>0 AND u.missRate>=u.hitRate
+             AND u.outputRate>0 AND substr(r.reserved_at,1,7)=h.month""",
+        (owner, CONTEXT.task_id),
+    ).fetchone()[0]
+    require(matched == count)
+
+
+def _balance(db, owner, limit, month, *, functional=False, active_run=None):
     # Never count synthetic examples. Round the sum of explicit estimates up once.
     spent, unknown = db.execute(
         """SELECT COALESCE(SUM(estimatedMicroFen),0),
@@ -89,6 +135,18 @@ def _balance(db, owner, limit, month):
         AND m.estimatedMicroFen IS NOT NULL)""",
         (owner, month),
     ).fetchone()[0]
+    if functional:
+        _functional_holds(db, owner, active_run)
+        # Reserve the entire exposure, including any carried through month end.
+        held = db.execute(
+            """SELECT COALESCE(SUM(h.fen),0) FROM personal_model_holds h
+               LEFT JOIN model_usage u ON u.ownerId=h.owner AND u.eventId=h.run
+                 AND u.source='CONTROLLED_HOST' AND substr(u.day,1,7)=h.month
+               WHERE h.owner=? AND u.estimatedMicroFen IS NULL""",
+            (owner,),
+        ).fetchone()[0]
+        # Internal known spend only. The public view still reports unknown usage.
+        unknown = False
     used = (spent + 999999) // 1000000
     return {
         "month": month,
@@ -105,17 +163,18 @@ def _review_remaining(db, owner, window):
     now = datetime.now(UTC)
     require(type(window) is ReviewWindow and type(window.ceiling_fen) is int)
     require(window.starts <= now < min(window.deadline, window.tariff_end))
-    # An outstanding attempt must be resolved before another T12 operation,
-    # including across a UTC month boundary. A missing price is not zero.
-    require(
-        not db.execute(
-            """SELECT 1 FROM personal_model_holds h LEFT JOIN model_usage u
+    if window.functional:
+        _functional_holds(db, owner)
+    else:
+        require(
+            not db.execute(
+                """SELECT 1 FROM personal_model_holds h LEFT JOIN model_usage u
         ON u.ownerId=h.owner AND u.eventId=h.run AND u.source='CONTROLLED_HOST'
         AND substr(u.day,1,7)=h.month
         WHERE h.owner=? AND u.estimatedMicroFen IS NULL LIMIT 1""",
-            (owner,),
-        ).fetchone()
-    )
+                (owner,),
+            ).fetchone()
+        )
     if not db.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='personal_model_review'"
     ).fetchone():
@@ -184,7 +243,7 @@ class Access:
 
     def save(self, user, data):
         owner = user["id"]
-        key = data["key"]
+        key = data.get("key", "")
         limit = data["monthFen"]
         if not (
             type(key) is str
@@ -212,15 +271,15 @@ class Access:
                     raise AccountError(409, "当前 A02 使用其他配置")
                 if not key and not role.api_key_configured:
                     raise AccountError(400, "首次保存需要密钥")
-                if key or not role.enabled or role.timeout_seconds > 30 or role.max_tokens > 256:
+                if key or not role.enabled or role.timeout_seconds > 30:
                     svc.update_role(
                         "A02",
                         provider="deepseek",
                         model="deepseek-flash",
                         base_url=role.base_url if role.configured else "https://api.deepseek.com",
                         enabled=True,
-                        temperature=0.0,
-                        max_tokens=min(role.max_tokens, 256) if role.configured else 256,
+                        temperature=role.temperature if role.configured else 0.0,
+                        max_tokens=role.max_tokens if role.configured else 8192,
                         timeout_seconds=min(role.timeout_seconds, 30) if role.configured else 30,
                         api_key=key or None,
                         actor=user["username"],
@@ -341,7 +400,13 @@ class Access:
             active = _month()
             require(month is None or month == active)
             month = active
-            available = _balance(db, owner, row["monthFen"], month)["remainingFen"]
+            available = _balance(
+                db,
+                owner,
+                row["monthFen"],
+                month,
+                functional=window is not None and window.functional,
+            )["remainingFen"]
             require(available is not None and available >= fen)
             require(not db.execute("SELECT 1 FROM model_usage WHERE eventId=?", (run,)).fetchone())
             if window is not None:

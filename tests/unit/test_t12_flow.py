@@ -60,6 +60,10 @@ def test_unknown_has_only_bounded_diagnostic(user_station, monkeypatch, failure,
     if type(failure) is int:
 
         def reject(handler):
+            # Drain the synthetic POST before closing. On Windows, unread input
+            # can reset the connection before the client sees the test status.
+            size = int(handler.headers["Content-Length"])
+            assert 0 < size <= 2048 and len(handler.rfile.read(size)) == size
             calls.append(1)
             handler.send_response(failure, "private-provider-text")
             handler.send_header("Content-Type", "text/plain")

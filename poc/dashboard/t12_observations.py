@@ -279,7 +279,7 @@ def _budget(budget, free_kib, registry):
     require(type(free_kib) is int and free_kib >= 2097152)
     monthly, window = budget["remaining_fen"], budget["window_remaining_fen"]
     require(type(monthly) is type(window) is int and min(monthly, window) >= registry["limit_fen"])
-    output = registry["custody"]["max_output_tokens"]
+    output = registry.get("verification_tokens", registry["custody"]["max_output_tokens"])
     expected = {
         "remaining_fen": monthly,
         "window_remaining_fen": window,

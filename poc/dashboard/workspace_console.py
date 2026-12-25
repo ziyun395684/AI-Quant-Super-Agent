@@ -226,7 +226,10 @@ def _model_routes(app, root, accounts, library, auth, installer):
     def save_access(request: Request, background: BackgroundTasks, user=identity):
         if request.query_params:
             raise HTTPException(400, "仅支持本人操作")
-        result, job = access.save(user, _body(request, "monthFen", "key", "version", "revision"))
+        fields = ("monthFen", "version", "revision")
+        if "key" in request.state.payload:
+            fields += ("key",)
+        result, job = access.save(user, _body(request, *fields))
         if job:
             background.add_task(access.work, job)
         return result

@@ -51,7 +51,9 @@ def prove(key, record, registry, observed):
     baseline = e.validate(pins, historical=True)
     current = c.intent(registry)
     require(registry["keys"]["system"] == e.pub(key))
-    require(set(registry["keys"]) == {"requester", "system"} and registry["limit_fen"] == 1)
+    # intent() independently recomputes the exact ceiling using the frozen price.
+    require(set(registry["keys"]) == {"requester", "system"})
+    require("verification_tokens" in registry or registry["limit_fen"] == 1)
     require(
         set(registry["keys"].values()).isdisjoint({*pins["keys"].values(), *baseline_values(pins)})
     )
@@ -245,7 +247,13 @@ def _handle(action):
     approval = verify_document(_read(INBOX / "readiness.json"), e.pub(key), "readiness")
     require(approval["plan_digest"] == digest(_encode(plan)))
     doc = _seal(key, "usage", get())
-    event = verify_delivery(doc, owner=r["account_id"], system_key=e.pub(key), source=r["source"])
+    event = verify_delivery(
+        doc,
+        owner=r["account_id"],
+        system_key=e.pub(key),
+        source=r["source"],
+        output_limit=r.get("verification_tokens", 256),
+    )
     require(event.event_id == plan["run"])
     return doc.hex()
 

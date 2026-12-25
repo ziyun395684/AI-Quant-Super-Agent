@@ -26,6 +26,10 @@ REF = "SYNTHETIC-REFERENCE"
 CONTEXT = ResearchRoleRequest("x02", 1, "single", "x02-synthetic", AgentId.A02, (REF,))
 INPUT_BYTES = 2048
 OUTPUT_BYTES = 256
+# Independent personal verification plans. Legacy installations keep their
+# original limits and signatures. Tokens are not serialized response bytes.
+VERIFICATION_TOKENS = 8192
+VERIFICATION_BYTES = 65536
 RESPONSE_BYTES = 4096
 
 

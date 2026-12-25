@@ -35,7 +35,14 @@ def _check_hold(access, plan, owner):
             ),
         ).fetchone()
         require(hold and hold["monthFen"] > 0)
-        balance = _balance(db, owner, hold["monthFen"], month)
+        balance = _balance(
+            db,
+            owner,
+            hold["monthFen"],
+            month,
+            functional="verification_tokens" in registry,
+            active_run=plan["run"],
+        )
         require(
             balance["usedFen"] is not None
             and balance["usedFen"] + balance["heldFen"] <= hold["monthFen"]

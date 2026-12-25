@@ -20,6 +20,7 @@ from poc.model_gateway.call_gate import CallRejected
 from poc.model_gateway.flash_billing import FlashRates
 from poc.model_gateway.flash_preflight import FLASH_BASES, FLASH_BASIS, FLASH_ENDPOINT, FLASH_MODELS
 from poc.model_gateway.x02_host import USAGE_BASIS, ProbeTarget
+from poc.model_gateway.x02_protocol import VERIFICATION_TOKENS
 
 
 def _require(ok: bool) -> None:
@@ -99,7 +100,12 @@ def open_channel(target: ProbeTarget, timeout: float) -> HTTPConnection:
             and type(target.revision) is int
             and target.revision > 0
             and type(target.output_limit) is int
-            and 1 <= target.output_limit <= 256
+            and type(target.functional) is bool
+            and (
+                not target.functional
+                or (target.source == "CONTROLLED_HOST" and target.basis == USAGE_BASIS)
+            )
+            and 1 <= target.output_limit <= (VERIFICATION_TOKENS if target.functional else 256)
             and type(target.key_generation) is str
             and re.fullmatch("[0-9a-f]{64}", target.key_generation) is not None
             and target.provider == "deepseek"

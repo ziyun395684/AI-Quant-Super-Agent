@@ -15,7 +15,7 @@ if __name__ == "__main__":
 from poc.dashboard.model_access import _balance, _effective, _month, _review_remaining, _row
 from poc.model_gateway.flash_billing import FlashRates
 from poc.model_gateway.x02_custody import origin_digest
-from poc.model_gateway.x02_execution_review import ReviewWindow, single_cost
+from poc.model_gateway.x02_execution_review import ReviewWindow, output_for, single_cost
 from poc.model_gateway.x02_registration import instant, require
 from scripts import t12_enroll as ui
 from scripts import t12_workspace_precheck as ws
@@ -121,13 +121,14 @@ def budget(root, owner, meta, window):
         db.row_factory = sqlite3.Row
         row = _row(db, owner)
         require(_effective(row, origin_digest(meta)) == "INSTALLED" and row["binding"])
-        available = _balance(db, owner, row["monthFen"], _month())
-        require(available["heldFen"] == 0)
+        available = _balance(db, owner, row["monthFen"], _month(), functional=window.functional)
+        require(window.functional or available["heldFen"] == 0)
         monthly = available["remainingFen"]
         require(type(monthly) is int)
         approved = _review_remaining(db, owner, window)
         remaining = min(monthly, approved)
-        estimate, limit = single_cost(window, meta["max_output_tokens"], remaining)
+        output = output_for(window, meta["max_output_tokens"], remaining)
+        estimate, limit = single_cost(window, output, remaining)
         return {
             "remaining_fen": monthly,
             "window_remaining_fen": approved,
@@ -135,7 +136,7 @@ def budget(root, owner, meta, window):
             "single_limit_fen": limit,
             "max_micro_fen": estimate,
             "timeout_seconds": meta["timeout_seconds"],
-            "output_limit": meta["max_output_tokens"],
+            "output_limit": output,
         }
 
 

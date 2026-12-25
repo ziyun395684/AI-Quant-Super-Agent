@@ -17,7 +17,7 @@ from poc.model_gateway.flash_preflight import FLASH_BASIS, inspect_saved
 from poc.model_gateway.research_roles import _encode, _load
 from poc.model_gateway.role_model_config import RoleModelConfigService
 from poc.model_gateway.x02_host import USAGE_BASIS, ProbeTarget
-from poc.model_gateway.x02_protocol import digest
+from poc.model_gateway.x02_protocol import VERIFICATION_TOKENS, digest
 from poc.security.model_secret_store import LocalModelSecretStore
 from poc.security.sandbox_fixture_staging import read_staged_file
 
@@ -178,6 +178,7 @@ class Layout:
             source=r["source"],
             rates=FlashRates(**r["rates"]),
             basis=_basis(r),
+            verification_tokens=r.get("verification_tokens"),
         )
         require(
             target.base_url == r["base_url"]
@@ -193,6 +194,7 @@ def registry_schema(r: dict) -> str:
     require(type(r) is dict)
     modern = "schema" in r
     bound = modern and r.get("source") == "CONTROLLED_HOST"
+    functional = "verification_tokens" in r
     if modern:
         require(r["schema"] == USER_SCHEMA and re.fullmatch("[0-9a-f]{32}", r["account_id"]))
     require(
@@ -212,6 +214,7 @@ def registry_schema(r: dict) -> str:
         }
         | ({"schema", "account_id"} if modern else set())
         | ({"custody"} if bound else set())
+        | ({"verification_tokens"} if functional else set())
     )
     keys = r["keys"]
     require(type(keys) is dict)
@@ -237,6 +240,12 @@ def registry_schema(r: dict) -> str:
             and custody["recipient"] not in keys.values()
             and type(custody["max_output_tokens"]) is int
             and 1 <= custody["max_output_tokens"] <= 256
+        )
+    if functional:
+        require(bound and "meter" not in keys and type(r["verification_tokens"]) is int)
+        installed = r["custody"]["max_output_tokens"]
+        require(
+            0 < r["verification_tokens"] <= (VERIFICATION_TOKENS if installed == 256 else installed)
         )
     return USER_SCHEMA if modern else LEGACY_SCHEMA
 
@@ -269,6 +278,8 @@ def validate_plan_policy(plan: dict) -> None:
     require(plan["schema"] == registry_schema(r))
     if plan["schema"] == USER_SCHEMA:
         require(_encode(plan["user_authorization"]) == _encode(_consent(r)))
+        if "verification_tokens" in r:
+            require(plan["request"]["max_output_tokens"] == r["verification_tokens"])
         require(plan["request"]["actor"] == subject(r, "requester"))
         require(dict(plan["request"]["scopes"])["project"] == "x02-" + r["account_id"])
     else:
@@ -300,6 +311,9 @@ def make_plan(layout: Layout) -> dict:
         expires_at=instant(r["valid_until"]),
     )
     require(target.quote.ceiling(req) == r["limit_fen"])
+    require(target.functional is ("verification_tokens" in r))
+    if target.functional:
+        require(target.output_limit == r["verification_tokens"])
     return {
         "schema": USER_SCHEMA if modern else LEGACY_SCHEMA,
         **({"user_authorization": _consent(r)} if modern else {}),
@@ -354,6 +368,7 @@ def snapshot(plan: dict) -> ProbeTarget:
         rates.quote(),
         r["source"],
         rates,
+        functional="verification_tokens" in r,
     )
 
 

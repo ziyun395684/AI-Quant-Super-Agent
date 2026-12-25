@@ -22,6 +22,8 @@ from poc.model_gateway.x02_protocol import (
     INPUT_BYTES,
     OUTPUT_BYTES,
     RESPONSE_BYTES,
+    VERIFICATION_BYTES,
+    VERIFICATION_TOKENS,
     build_request,
     digest,
 )
@@ -88,11 +90,11 @@ class _BoundedResponse(HTTPResponse):
 
     def _read_next_chunk_size(self) -> int:
         size = super()._read_next_chunk_size()
-        _require(0 <= size <= RESPONSE_BYTES)
+        _require(0 <= size <= VERIFICATION_BYTES)
         return size
 
 
-def _read_json(response: HTTPResponse) -> bytes:
+def _read_json(response: HTTPResponse, limit=RESPONSE_BYTES) -> bytes:
     _require(response.status == 200 and not response.headers.defects)
     headers = response.headers
     _require(len(headers.get_all("Content-Type", ())) == 1)
@@ -104,9 +106,9 @@ def _read_json(response: HTTPResponse) -> bytes:
         _require(not lengths and len(transfers) == 1 and response.chunked)
     if lengths:
         _require(len(lengths) == 1 and re.fullmatch("[0-9]{1,6}", lengths[0]))
-        _require(0 < int(lengths[0]) <= RESPONSE_BYTES)
-    raw = response.read(RESPONSE_BYTES + 1)
-    _require(0 < len(raw) <= RESPONSE_BYTES and (not lengths or len(raw) == int(lengths[0])))
+        _require(0 < int(lengths[0]) <= limit)
+    raw = response.read(limit + 1)
+    _require(0 < len(raw) <= limit and (not lengths or len(raw) == int(lengths[0])))
     return raw
 
 
@@ -147,7 +149,10 @@ def send_once(
         stage = "RECEIVE"
         with connection.getresponse() as response:
             stage = _status_stage(response.status)
-            reply = _read_json(response)
+            expanded = (
+                body["model"] in FLASH_MODELS and 256 < body["max_tokens"] <= VERIFICATION_TOKENS
+            )
+            reply = _read_json(response, VERIFICATION_BYTES if expanded else RESPONSE_BYTES)
         _require(time.monotonic() - started < timeout_seconds)
         return reply
     except (HTTPException, OSError, KeyError, TypeError, ValueError, RuntimeError, OverflowError):
@@ -205,7 +210,11 @@ def verify_reply(
     """Bind the exact wire reply to the host's meter, keeping invalid decisions billable."""
     stage = "RESPONSE_JSON"
     try:
-        _require(type(raw) is bytes and 0 < len(raw) <= RESPONSE_BYTES)
+        expanded = estimate_only is True and 256 < request.max_output_tokens <= VERIFICATION_TOKENS
+        _require(
+            type(raw) is bytes
+            and 0 < len(raw) <= (VERIFICATION_BYTES if expanded else RESPONSE_BYTES)
+        )
         _require(
             (estimate_only is False and type(meter) is dict)
             or (estimate_only is True and meter is None and request.model in FLASH_MODELS)
@@ -268,7 +277,11 @@ def verify_reply(
             _require(message.pop("reasoning_content", None) in (None, ""))
         _require(message.pop("refusal", None) is None and message.pop("annotations", []) == [])
         text = message.pop("content").encode()
-        _require(not message and len(text) <= OUTPUT_BYTES and (not text or facts["output_tokens"]))
+        _require(
+            not message
+            and len(text) <= (VERIFICATION_BYTES if expanded else OUTPUT_BYTES)
+            and (not text or facts["output_tokens"])
+        )
         if not estimate_only:
             stage = "USAGE"
             _require(_counter(meter["actual_minor"], 2**63 - 1))
@@ -295,7 +308,9 @@ def verify_reply(
     ):
         raise ExchangeRejected(stage) from None
     try:
-        decision = _decision(CONTEXT, text)
+        # Keep the original bytes and digests. Only JSON whitespace may be
+        # removed before applying the same compact role schema.
+        decision = _decision(CONTEXT, text.strip(b" \t\r\n") if expanded else text)
     except ResearchRoleRejected:
         decision = None
     return {

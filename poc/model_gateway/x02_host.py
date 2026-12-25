@@ -45,7 +45,13 @@ from poc.model_gateway.flash_preflight import (
 )
 from poc.model_gateway.research_roles import _encode, _load
 from poc.model_gateway.role_model_config import PROVIDER_PRESETS, RoleModelConfigService
-from poc.model_gateway.x02_protocol import CONTEXT, INPUT_BYTES, build_request, digest
+from poc.model_gateway.x02_protocol import (
+    CONTEXT,
+    INPUT_BYTES,
+    VERIFICATION_TOKENS,
+    build_request,
+    digest,
+)
 from poc.model_gateway.x02_provider import ExchangeRejected, send_once, verify_reply
 from poc.security.approval import BoundApprovalLedger
 from poc.security.control import SafetyControl, operation_mode
@@ -75,10 +81,19 @@ class ProbeTarget:
     quote: PriceQuote
     source: str
     flash_rates: FlashRates | None = None
+    functional: bool = False
 
     @classmethod
     def register_flash(
-        cls, service, *, revision, peer, source, rates: FlashRates, basis=FLASH_BASIS
+        cls,
+        service,
+        *,
+        revision,
+        peer,
+        source,
+        rates: FlashRates,
+        basis=FLASH_BASIS,
+        verification_tokens=None,
     ):
         """Create an inert registry snapshot. Neither connect nor issue a grant."""
         _require(type(rates) is FlashRates)
@@ -91,10 +106,23 @@ class ProbeTarget:
             quote=rates.quote(),
             source=source,
             flash_rates=rates,
+            verification_tokens=verification_tokens,
         )
 
     @classmethod
-    def freeze(cls, service, *, revision, peer, endpoint, basis, quote, source, flash_rates=None):
+    def freeze(
+        cls,
+        service,
+        *,
+        revision,
+        peer,
+        endpoint,
+        basis,
+        quote,
+        source,
+        flash_rates=None,
+        verification_tokens=None,
+    ):
         config = saved_role(service, "A02", revision)
         peer_ip = ipaddress.ip_address(peer)
         url = urlsplit(config.base_url)
@@ -142,6 +170,15 @@ class ProbeTarget:
         generation = None
         if needs_key:
             generation = service.credential_generation(config)
+        output = min(256, config.max_tokens)
+        if verification_tokens is not None:
+            _require(
+                source == "CONTROLLED_HOST"
+                and basis == USAGE_BASIS
+                and type(verification_tokens) is int
+                and 0 < verification_tokens <= (VERIFICATION_TOKENS if output == 256 else output)
+            )
+            output = verification_tokens
         return cls(
             config.provider,
             config.base_url,
@@ -149,18 +186,21 @@ class ProbeTarget:
             revision,
             generation,
             config.timeout_seconds,
-            min(256, config.max_tokens),
+            output,
             peer,
             endpoint,
             basis,
             quote,
             source,
             flash_rates,
+            verification_tokens is not None,
         )
 
     def prepare(self, *, actor, scopes, fence, lease, expires_at):
         """Draft for external approval. No approval is requested or created here."""
         snapshot = asdict(self)
+        if not self.functional:
+            del snapshot["functional"]
         # Preserve historical non-Flash approvals and recovery references byte-for-byte.
         if self.flash_rates is None:
             del snapshot["flash_rates"]
@@ -197,6 +237,7 @@ class ProbeTarget:
                 quote=self.quote,
                 source=self.source,
                 flash_rates=self.flash_rates,
+                verification_tokens=self.output_limit if self.functional else None,
             )
             _require(actual == self)
         except (ValueError, OSError, KeyError, sqlite3.Error, CallRejected):
@@ -509,7 +550,8 @@ class ConfiguredProbe:
             isinstance(grant, CallPolicy)
             and grant.max_calls == grant.max_concurrency == 1
             and grant.quote == self.target.quote
-            and grant.max_tokens <= INPUT_BYTES + 256
+            and grant.max_tokens
+            <= INPUT_BYTES + (self.target.output_limit if self.target.functional else 256)
         )
         return grant
 

@@ -13,7 +13,7 @@ from poc.model_gateway.call_gate import CallRejected
 from poc.model_gateway.flash_billing import FlashRates
 from poc.model_gateway.research_roles import _encode
 from poc.model_gateway.x02_preparation import _validate_request
-from poc.model_gateway.x02_protocol import INPUT_BYTES, OUTPUT_BYTES, digest
+from poc.model_gateway.x02_protocol import INPUT_BYTES, OUTPUT_BYTES, VERIFICATION_TOKENS, digest
 from poc.model_gateway.x02_rebinding import installation_payload
 from poc.model_gateway.x02_registration import USER_SCHEMA, instant, require
 
@@ -29,6 +29,25 @@ class ReviewWindow:
     tariff_end: datetime
     ceiling_fen: int
     rates: FlashRates
+    functional: bool = False
+
+
+def output_for(window, installed_tokens, remaining_fen):
+    """Choose the largest affordable output before either signer sees the plan."""
+    require(type(window) is ReviewWindow and type(window.functional) is bool)
+    require(type(installed_tokens) is int and 0 < installed_tokens <= OUTPUT_BYTES)
+    if not window.functional:
+        return installed_tokens
+    require(type(remaining_fen) is type(window.ceiling_fen) is int)
+    rates = window.rates
+    require(type(rates) is FlashRates)
+    funds = min(remaining_fen, window.ceiling_fen) * 1_000_000
+    affordable = (funds - rates.micro_fen(0, INPUT_BYTES, 0)) // rates.output
+    require(affordable > 0)
+    # Preserve an explicitly smaller saved cap. 256 was the old install ceiling.
+    return min(
+        affordable, VERIFICATION_TOKENS if installed_tokens == OUTPUT_BYTES else installed_tokens
+    )
 
 
 def single_cost(window: ReviewWindow, output_tokens: int, remaining_fen: int) -> tuple[int, int]:
@@ -43,7 +62,9 @@ def single_cost(window: ReviewWindow, output_tokens: int, remaining_fen: int) ->
             )
         )
         require(window.starts <= now < min(window.deadline, window.tariff_end))
-        require(type(output_tokens) is int and 0 < output_tokens <= OUTPUT_BYTES)
+        require(type(window.functional) is bool)
+        cap = VERIFICATION_TOKENS if window.functional else OUTPUT_BYTES
+        require(type(output_tokens) is int and 0 < output_tokens <= cap)
         require(type(window.ceiling_fen) is int and type(remaining_fen) is int)
         cost = window.rates.micro_fen(0, INPUT_BYTES, output_tokens)
         limit = window.rates.amount(0, INPUT_BYTES, output_tokens)
@@ -59,7 +80,9 @@ def _check(registry, window, remaining_fen, current_origin):
     require(_encode(registry["rates"]) == _encode(asdict(window.rates)))
     peer = ipaddress.IPv4Address(registry["peer"])
     require(str(peer) == registry["peer"])
-    cost, limit = single_cost(window, registry["custody"]["max_output_tokens"], remaining_fen)
+    require(window.functional is ("verification_tokens" in registry))
+    output = registry.get("verification_tokens", registry["custody"]["max_output_tokens"])
+    cost, limit = single_cost(window, output, remaining_fen)
     start, expiry = instant(registry["valid_from"]), instant(registry["valid_until"])
     require(window.starts <= start < expiry <= min(window.deadline, window.tariff_end))
     require(start.date() == (expiry - timedelta(microseconds=1)).date())
@@ -81,7 +104,8 @@ def candidate(
         require(pins["account_id"] == owner)
         reserved = {*pins["keys"].values(), pins["custody"]["origin"], pins["custody"]["recipient"]}
         require(type(identity) is dict and reserved.isdisjoint(identity.values()))
-        _, limit = single_cost(window, pins["custody"]["max_output_tokens"], remaining_fen)
+        output = output_for(window, pins["custody"]["max_output_tokens"], remaining_fen)
+        _, limit = single_cost(window, output, remaining_fen)
         start = datetime.now(UTC)
         midnight = start.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
         expiry = min(start + timedelta(minutes=30), window.deadline, window.tariff_end, midnight)
@@ -92,6 +116,7 @@ def candidate(
             "peer": peer,
             "rates": asdict(window.rates),
             "limit_fen": limit,
+            **({"verification_tokens": output} if window.functional else {}),
             "valid_from": start.isoformat(),
             "valid_until": expiry.isoformat(),
         }
@@ -148,7 +173,10 @@ def review_frozen(plan, *, registry, installation, window, current_origin, remai
         _validate_request(plan, registry, datetime.now(UTC))
         cost, limit = _check(registry, window, remaining_fen, current_origin)
         custody.verify_installation_record(registry, installation, plan["generation_binding"])
-        require(plan["request"]["max_output_tokens"] == registry["custody"]["max_output_tokens"])
+        require(
+            plan["request"]["max_output_tokens"]
+            == registry.get("verification_tokens", registry["custody"]["max_output_tokens"])
+        )
         require(_encode(plan) == frozen and _encode(registry) == _encode(plan["registry"]))
         return {
             "role": "A02",

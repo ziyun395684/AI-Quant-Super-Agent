@@ -18,6 +18,7 @@ from contextlib import suppress
 
 from poc.model_gateway.call_gate import CallRejected
 from poc.model_gateway.research_roles import _load
+from poc.model_gateway.x02_protocol import VERIFICATION_TOKENS
 from poc.model_gateway.x02_provider import DIAGNOSTICS
 from poc.model_gateway.x02_relay import FRAME, HOST, LIMIT, LIVE, PROBE, STEPS, peer_bytes
 from scripts.t12_handshake import select_peer
@@ -71,7 +72,7 @@ def _records(line, first):
     return raw
 
 
-def _result(line, code, profile, connected):
+def _result(line, code, profile, connected, output_limit=256):
     _require(0 < len(line) <= 4096 and line.endswith(b"\n"))
     obj = _load(line)
     _require(type(obj) is dict)
@@ -134,7 +135,9 @@ def _result(line, code, profile, connected):
     )
     _require(
         0 < obj["input_tokens"] == obj["cache_hit_tokens"] + obj["cache_miss_tokens"] <= 2048
-        and obj["output_tokens"] <= 256
+        and type(output_limit) is int
+        and 1 <= output_limit <= VERIFICATION_TOKENS
+        and obj["output_tokens"] <= output_limit
         and 0 < obj["budget_minor"] == (obj["estimated_micro_fen"] + 999999) // 1000000
         and re.fullmatch("[0-9a-f]{64}", obj["response_digest"])
         and re.fullmatch("[a-zA-Z0-9._:-]{1,96}", obj["service_id"])
@@ -143,7 +146,7 @@ def _result(line, code, profile, connected):
     return obj
 
 
-def _drive(proc, peer, deadline, profile):
+def _drive(proc, peer, deadline, profile, output_limit=256):
     pin = peer_bytes(peer)
     tcp = None
     sent = total = 0
@@ -157,7 +160,7 @@ def _drive(proc, peer, deadline, profile):
                 code = proc.wait(timeout=_left(deadline))
                 _require(not proc.stdout.read(1))
                 _left(deadline)
-                result = _result(line, code, profile, sent > 0)
+                result = _result(line, code, profile, sent > 0, output_limit)
                 _require(not disconnected or result["state"] == "UNKNOWN")
                 return result
             # Once a network error occurs, the sole remaining exchange is the
@@ -208,7 +211,7 @@ def _drive(proc, peer, deadline, profile):
                 tcp.close()
 
 
-def _operate(proc, peer, timeout, profile):
+def _operate(proc, peer, timeout, profile, output_limit=256):
     timer = None
 
     def expire():
@@ -243,7 +246,8 @@ def _operate(proc, peer, timeout, profile):
         deadline = time.monotonic() + timeout
         timer = threading.Timer(timeout, expire)
         timer.start()
-        return _drive(proc, peer, deadline, profile)
+        _require(type(output_limit) is int and 1 <= output_limit <= VERIFICATION_TOKENS)
+        return _drive(proc, peer, deadline, profile, output_limit)
     except Exception:  # noqa: BLE001 - no wire, peer diagnostics or uncontrolled host output
         raise CallRejected("T12 channel unavailable; check the ledger before recovery") from None
     finally:
@@ -259,9 +263,9 @@ def _operate(proc, peer, timeout, profile):
                         pipe.close()
 
 
-def relay(proc, peer: str, timeout: float) -> dict:
+def relay(proc, peer: str, timeout: float, *, output_limit=256) -> dict:
     """Return only a validated, terminal CLI projection. No retry or alternate channel."""
-    return _operate(proc, peer, timeout, LIVE)
+    return _operate(proc, peer, timeout, LIVE, output_limit)
 
 
 def probe(proc, peer: str, timeout: float) -> dict:

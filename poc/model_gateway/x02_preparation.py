@@ -15,7 +15,7 @@ from poc.model_gateway.flash_preflight import FLASH_BASES
 from poc.model_gateway.research_roles import _encode
 from poc.model_gateway.usage import UsageEvent
 from poc.model_gateway.x02_authority import _proof
-from poc.model_gateway.x02_protocol import CONTEXT, INPUT_BYTES, digest
+from poc.model_gateway.x02_protocol import CONTEXT, INPUT_BYTES, VERIFICATION_TOKENS, digest
 from poc.model_gateway.x02_registration import (
     USER_SCHEMA,
     Layout,
@@ -104,7 +104,7 @@ def _validate_request(plan, registry, now):
         and 0 < target.timeout <= 30
         and type(registry["limit_fen"]) is int
         and target.quote.ceiling(req) == registry["limit_fen"] > 0
-        and 0 < target.output_limit <= 256
+        and 0 < target.output_limit <= (VERIFICATION_TOKENS if target.functional else 256)
         and dict(req.scopes)
         == {
             "global_daily": now.date().isoformat(),
@@ -158,7 +158,9 @@ def prepare_readiness(
             verify_installation_record(trusted_registry, installation, plan["generation_binding"])
             require(
                 plan["request"]["max_output_tokens"]
-                == trusted_registry["custody"]["max_output_tokens"]
+                == trusted_registry.get(
+                    "verification_tokens", trusted_registry["custody"]["max_output_tokens"]
+                )
             )
         signed = verify_document(request, trusted_registry["keys"]["requester"], "request")
         plan_hash = digest(_encode(plan))
@@ -205,7 +207,9 @@ def delivery_payload(*, lab_root: Path | None = None) -> dict:
     return {"schema": "AQS.T12.AccountUsage.1", "usage": asdict(event)}
 
 
-def verify_delivery(raw: bytes, *, owner: str, system_key: str, source: str) -> UsageEvent:
+def verify_delivery(
+    raw: bytes, *, owner: str, system_key: str, source: str, output_limit=256
+) -> UsageEvent:
     """The receiver pins the owner, expected source and system key outside the delivery."""
     try:
         message = verify_document(raw, system_key, "usage")
@@ -222,7 +226,10 @@ def verify_delivery(raw: bytes, *, owner: str, system_key: str, source: str) -> 
             and event.task == CONTEXT.task_id
             and (
                 event.input_tokens is None
-                or (event.input_tokens <= INPUT_BYTES and event.output_tokens <= 256)
+                or (
+                    event.input_tokens <= INPUT_BYTES
+                    and event.output_tokens <= output_limit <= VERIFICATION_TOKENS
+                )
             )
             and _encode(asdict(event)) == _encode(data)
         )
@@ -242,6 +249,7 @@ def receive_delivery(root: Path, raw: bytes, *, trusted_plan: dict) -> bool:
             owner=registry["account_id"],
             source=registry["source"],
             system_key=registry["keys"]["system"],
+            output_limit=registry.get("verification_tokens", 256),
         )
         # Late synchronization must use the approved execution day, not today's price.
         start = instant(registry["valid_from"])

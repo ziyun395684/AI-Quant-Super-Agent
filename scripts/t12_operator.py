@@ -29,7 +29,7 @@ from poc.model_gateway.flash_billing import FlashRates
 from poc.model_gateway.research_roles import _encode, _load
 from poc.model_gateway.x02_execution_review import ReviewWindow, candidate, review_frozen
 from poc.model_gateway.x02_preparation import receive_delivery
-from poc.model_gateway.x02_protocol import digest
+from poc.model_gateway.x02_protocol import INPUT_BYTES, VERIFICATION_TOKENS, digest
 from poc.model_gateway.x02_provider import DIAGNOSTICS
 from poc.model_gateway.x02_registration import instant, request_for, require
 from poc.model_gateway.x02_relay import MODE
@@ -92,6 +92,50 @@ def tariff(now):
         else FlashRates("deepseek-flash-offpeak-20261225", 2, 100, 400)
     )
     return ReviewWindow(now, now + timedelta(minutes=30), end.astimezone(UTC), 1, rate)
+
+
+_FUNCTIONAL = "t12-host2-verification-"
+_ORIGINAL = "t12-host2-execution-261225"
+
+
+def _active_folder(parent):
+    """Never reuse a consumed deployment or silently skip a partial registration."""
+    parts = sorted(parent.glob(_FUNCTIONAL + "*"))
+    for number, path in enumerate(parts, 1):
+        require(
+            path.name == f"{_FUNCTIONAL}{number:06d}" and path.is_dir() and not path.is_symlink()
+        )
+    return parts[-1] if parts else parent / _ORIGINAL
+
+
+def _next_folder(previous):
+    if previous.exists():
+        ws._root(previous)
+        require((previous / "result.dpapi").is_file())
+        result = ui.read_user(previous / "result.dpapi")
+        require(
+            result["state"] in ("UNKNOWN", "SETTLED")
+            and result["control"] == "STOPPED"
+            and result["usage"] == "RECORDED"
+            and result["retry"] is False
+        )
+        require(result["outcome"] != "VALID_ROLE")
+    number = 1 if previous.name == _ORIGINAL else int(previous.name.removeprefix(_FUNCTIONAL)) + 1
+    require(number <= 999999)
+    return previous.parent / f"{_FUNCTIONAL}{number:06d}"
+
+
+def _window(folder, start):
+    window = tariff(start)
+    if not folder.name.startswith(_FUNCTIONAL):
+        return window
+    require(re.fullmatch(_FUNCTIONAL + r"[0-9]{6}", folder.name))
+    # Planning bound only. The signed amount is always the smaller exact
+    # quote for this plan, limited independently by the account balance.
+    ceiling = window.rates.amount(0, INPUT_BYTES, VERIFICATION_TOKENS)
+    return ReviewWindow(
+        window.starts, window.deadline, window.tariff_end, ceiling, window.rates, functional=True
+    )
 
 
 def _args(command, profile, root=False):
@@ -336,6 +380,46 @@ def _audit(vols):
     )
 
 
+def _verify_functional_release(owner):
+    """Check both pinned images without any credentials, mounts or network."""
+    source = ui.volumes(owner)
+    _audit({k: source["account"] if k == "account" else "aqs-t12-once-" + k for k in HOST_VOLUMES})
+    for image in (HOST, ISSUER):
+        paths = [
+            "poc/model_gateway/x02_" + module + ".py"
+            for module in (
+                "protocol",
+                "provider",
+                "registration",
+                "host",
+                "channel",
+                "preparation",
+                "custody",
+            )
+        ]
+        if image == ISSUER:
+            paths += ["scripts/t12_issuer.py", "poc/dashboard/t12_observations.py"]
+        expected = [
+            digest((BASE.parent / path).read_bytes().replace(b"\\r\\n", b"\\n")) for path in paths
+        ]
+        script = (
+            "import hashlib,json,pathlib,sys;"
+            "print(json.dumps([hashlib.sha256(pathlib.Path(p).read_bytes()"
+            ".replace(b'\\\\r\\\\n',b'\\\\n')).hexdigest() for p in json.loads(sys.stdin.readline())]))"
+        )
+        args = [
+            *_args("run", "LAB_OFFLINE"),
+            "--entrypoint",
+            "python",
+            image,
+            "-I",
+            "-B",
+            "-c",
+            script,
+        ]
+        require(_call(args, paths) == expected)
+
+
 def _anchor(receipt, user):
     return {
         "history": receipt,
@@ -557,14 +641,15 @@ def _diagnostic(result):
     return {"diagnostic": step}
 
 
-def _unknown_result():
+def _unknown_result(reserved=1):
+    require(type(reserved) is int and 0 < reserved <= 2**31 - 1)
     # UNKNOWN is an unresolved exposure. It never proves acceptance or a zero bill.
     return {
         "state": "UNKNOWN",
         "outcome": "UNKNOWN",
         "control": "STOPPED",
         "usage": "RECORDED",
-        "reserved_fen": 1,
+        "reserved_fen": reserved,
         "actual_minor": None,
         "estimated_micro_fen": None,
         "input_tokens": None,
@@ -576,7 +661,7 @@ def _unknown_result():
 
 
 def _verify_submission(root, folder, reg, draft, result, state):
-    """Require the original approval, account, stop fence and one-fen hold."""
+    """Require the original approval, account, stop fence and exact hold."""
     submitted = ui.read_user(folder / "submitted.dpapi")
     pending = submitted["pending"]
     r = draft["registry"]
@@ -589,7 +674,13 @@ def _verify_submission(root, folder, reg, draft, result, state):
         and r["account_id"] == reg["owner"]
         and r["keys"] == {"requester": reg["anchor"]["requester"], "system": reg["system"]}
         and r["source"] == relay.LIVE
-        and r["limit_fen"] == 1
+        and type(r["limit_fen"]) is int
+        and r["limit_fen"]
+        == (
+            FlashRates(**r["rates"]).amount(0, INPUT_BYTES, r["verification_tokens"])
+            if "verification_tokens" in r
+            else 1
+        )
         and result["source"] == relay.LIVE
         and result["actual_minor"] is None
         and result["metering"] == "PROVIDER_USAGE"
@@ -602,7 +693,7 @@ def _verify_submission(root, folder, reg, draft, result, state):
                 "SELECT fen FROM personal_model_holds WHERE run=? AND owner=? AND month=?",
                 (draft["run"], reg["owner"], month),
             ).fetchall()
-            == [(1,)]
+            == [(r["limit_fen"],)]
         )
 
 
@@ -636,7 +727,7 @@ def _record_unknown(root, folder, reg, vols, draft, result, state):
     # A prior interruption after the database commit can leave only the marker missing.
     # receive_delivery verifies the same signed event and rejects conflicting records.
     require(type(receive_delivery(root, signed, trusted_plan=draft)) is bool)
-    output = {**_unknown_result(), **_diagnostic(result)}
+    output = {**_unknown_result(r["limit_fen"]), **_diagnostic(result)}
     ui.private_write(folder / "result.dpapi", output)
     return output
 
@@ -648,6 +739,9 @@ def _archive(root, folder, reg, vols, draft, result, *, recover_settled=False):
     require(state["control"] == "STOPPED" and state["run"] == draft["run"])
     if recover_settled:
         require(result["state"] == "SETTLED")
+    if recover_settled or (
+        result["state"] == "SETTLED" and "verification_tokens" in draft["registry"]
+    ):
         _verify_submission(root, folder, reg, draft, result, state)
     if result["state"] == "UNKNOWN":
         return _record_unknown(root, folder, reg, vols, draft, result, state)
@@ -655,7 +749,13 @@ def _archive(root, folder, reg, vols, draft, result, *, recover_settled=False):
     delivery = _host("receipt", vols)
     event = delivery["usage"]
     rates = FlashRates(**draft["registry"]["rates"])
-    require(result["price_version"] == rates.version and result["budget_minor"] == 1)
+    require(
+        result["price_version"] == rates.version
+        and type(result["budget_minor"]) is int
+        and 0 < result["budget_minor"] <= draft["registry"].get("limit_fen", 1)
+        and result["budget_minor"]
+        == rates.amount(event["hit"], event["miss"], event["output_tokens"])
+    )
     require(all(event[field] == result[field] for field in ("input_tokens", "output_tokens")))
     require(
         event["hit"] == result["cache_hit_tokens"] and event["miss"] == result["cache_miss_tokens"]
@@ -715,7 +815,7 @@ def _resume_unsigned(folder, vols, now):
     saved = ui.read_user(folder / "draft.dpapi")
     draft = saved["plan"]
     r = draft["registry"]
-    window = tariff(instant(saved["starts"]))
+    window = _window(folder, instant(saved["starts"]))
     require(
         window.starts <= now
         and now + timedelta(seconds=120)
@@ -745,7 +845,9 @@ def _execute(root, owner, pins, receipt, folder, reg, vols):
     entries = {p.name for p in folder.iterdir()}
     require(entries - {"draft.dpapi"} == {"deployment.dpapi", "requester.dpapi"})
     _audit(vols)
-    print("仅限当前账号的一次 A02 合成验证。费用上限 0.01 元，未确认不发送，失败不重试。")
+    print(
+        "仅限当前账号的一次 A02 合成验证。确认前显示 Token 和费用上限，未确认不发送，失败不重试。"
+    )
     print("请保持窗口打开。授权后可用 T12-Stop.cmd 紧急停止。")
     STAGE = "start"
     require(input("按回车准备本次计划，输入其他内容退出  ") == "")
@@ -755,7 +857,7 @@ def _execute(root, owner, pins, receipt, folder, reg, vols):
         draft, proof, r, window = _resume_unsigned(folder, vols, datetime.now(UTC))
     else:
         peer = handshake.resolve()[0]
-        window = tariff(datetime.now(UTC))
+        window = _window(folder, datetime.now(UTC))
         now = datetime.now(UTC)
         midnight = now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
         require(min(window.deadline, window.tariff_end, midnight) > now + timedelta(seconds=120))
@@ -791,8 +893,15 @@ def _dispatch(root, owner, folder, reg, vols, draft, proof, r, window, request):
         STAGE = "dispatch"
         # Only a verified, pre-created worker can be started. The relay never
         # reopens the socket or switches peers after a transport failure.
+        limits = {}
+        if "verification_tokens" in r:
+            require(r["verification_tokens"] == draft["request"]["max_output_tokens"])
+            limits["output_limit"] = r["verification_tokens"]
         result = relay.relay(
-            _relay(["start", "-a", "-i", container]), r["peer"], r["timeout_seconds"]
+            _relay(["start", "-a", "-i", container]),
+            r["peer"],
+            r["timeout_seconds"],
+            **limits,
         )
         ui.private_write(folder / "response.dpapi", result)
         return _archive(root, folder, reg, vols, draft, result)
@@ -810,7 +919,7 @@ def _readonly(root, owner, pins, receipt, folder, reg, vols):
     _audit(vols)
     require({p.name for p in folder.iterdir()} == {"deployment.dpapi", "requester.dpapi"})
     now = datetime.now(UTC)
-    window = tariff(now)
+    window = _window(folder, now)
     meta = ws.account_binding(root, owner)
     funds = budget(root, owner, meta, window)
     # No plan, outbound channel or signature here. Check registered identities
@@ -829,6 +938,7 @@ def _readonly(root, owner, pins, receipt, folder, reg, vols):
         "installation": "VERIFIED",
         "monthly_remaining_fen": funds["remaining_fen"],
         "limit_fen": funds["single_limit_fen"],
+        "output_limit": funds["output_limit"],
         "authorized": False,
         "calls_sent": 0,
         "reserved_fen": 0,
@@ -843,8 +953,9 @@ def _run(action):
     STAGE = "precheck"
     if action == "tls":
         return probe()
-    require(action in ("install", "precheck", "run", "stop", "result", *_RECONCILE))
-    if action in ("install", "precheck", *_RECONCILE):
+    checks_only = ("install", "prepare-functional", "precheck", *_RECONCILE)
+    require(action in (*checks_only, "run", "stop", "result"))
+    if action in checks_only:
         require(os.getenv("AQS_PROFILE") == "LAB_OFFLINE" and os.getenv("LAB_OFFLINE") == "1")
     if action == "run":
         STAGE = "terminal"
@@ -855,14 +966,15 @@ def _run(action):
         )
     STAGE = "workspace"
     root = _read_home()
-    folder = root.parent / "t12-host2-execution-261225"
+    folder = _active_folder(root.parent)
     if action == "result":
         ws._root(folder)
         # Never print private paths, owner IDs or account material.
         if (folder / "result.dpapi").is_file():
             data = ui.read_user(folder / "result.dpapi")
             if data.get("state") == "UNKNOWN":
-                expected = {**_unknown_result(), **_diagnostic(data)}
+                reserved = data["reserved_fen"] if folder.name.startswith(_FUNCTIONAL) else 1
+                expected = {**_unknown_result(reserved), **_diagnostic(data)}
                 require(_encode(data) == _encode(expected))
                 return data
             return {
@@ -895,9 +1007,24 @@ def _run(action):
     _engine(HOST, ISSUER)
     STAGE = "account"
     owner, pins, receipt = _owner(root)
-    if action in ("install", "precheck", *_RECONCILE):
+    if action in checks_only:
         _verify_binding(root, owner, pins)
+    if action == "prepare-functional":
+        STAGE = "functional-review"
+        folder = _next_folder(folder)
+        funds = budget(
+            root, owner, ws.account_binding(root, owner), _window(folder, datetime.now(UTC))
+        )
+        _verify_functional_release(owner)
+        require(_next_folder(_active_folder(root.parent)) == folder)
+        registered = _provision(root, owner, receipt, folder)
+        return {
+            **registered,
+            "limit_fen": funds["single_limit_fen"],
+            "output_limit": funds["output_limit"],
+        }
     if action == "install":
+        require(folder.name == _ORIGINAL)
         STAGE = "register"
         return _provision(root, owner, receipt, folder)
     STAGE = "installed"
