@@ -147,6 +147,7 @@ def _drive(proc, peer, deadline, profile):
     pin = peer_bytes(peer)
     tcp = None
     sent = total = 0
+    disconnected = eof_sent = False
     try:
         for _ in range(STEPS):
             _left(deadline)
@@ -156,32 +157,55 @@ def _drive(proc, peer, deadline, profile):
                 code = proc.wait(timeout=_left(deadline))
                 _require(not proc.stdout.read(1))
                 _left(deadline)
-                return _result(line, code, profile, sent > 0)
+                result = _result(line, code, profile, sent > 0)
+                _require(not disconnected or result["state"] == "UNKNOWN")
+                return result
+            # Once a network error occurs, the sole remaining exchange is the
+            # child's own terminal UNKNOWN. Never reconnect or invent a receipt.
+            _require(not eof_sent)
             if tcp is None:
                 _require(line == (b"PROBE\n" if profile == PROBE else b"OPEN " + pin + b"\n"))
-                tcp = _connect(peer, deadline)
-                proc.stdin.write(b"PIN " + pin + b"\n")
+                try:
+                    tcp = _connect(peer, deadline)
+                except OSError:
+                    _require(profile == LIVE)
+                    disconnected = eof_sent = True
+                proc.stdin.write(b"EOF\n" if disconnected else b"PIN " + pin + b"\n")
                 proc.stdin.flush()
                 continue
-            _require(tcp.getpeername() == (peer, 443))
-            tcp.settimeout(_left(deadline))
-            if line == b"READ\n":
+            raw = None if line == b"READ\n" else _records(line, not sent)
+            if raw is None:
                 _require(sent > 0)
-                data = tcp.recv(16384)
+            else:
+                # Bound even the queued frames discarded after a failed write.
+                total += len(raw)
+                sent += len(raw)
+                _require(total <= LIMIT and sent <= FRAME)
+            data = b""
+            if not disconnected:
+                try:
+                    _require(tcp.getpeername() == (peer, 443))
+                    tcp.settimeout(_left(deadline))
+                    if raw is None:
+                        data = tcp.recv(16384)
+                    else:
+                        tcp.sendall(raw)
+                except OSError:
+                    _require(profile == LIVE)
+                    disconnected = True
+            if raw is None:
+                # A clean EOF may delimit a valid HTTP body. Only the final
+                # projection can follow it, never another socket operation.
+                eof_sent = not data
                 total += len(data)
                 _require(total <= LIMIT)
                 proc.stdin.write((data.hex().encode("ascii") if data else b"EOF") + b"\n")
                 proc.stdin.flush()
-            else:
-                raw = _records(line, not sent)
-                total += len(raw)
-                sent += len(raw)
-                _require(total <= LIMIT and sent <= FRAME)
-                tcp.sendall(raw)
         _require(False)
     finally:
         if tcp is not None:
-            tcp.close()
+            with suppress(OSError):
+                tcp.close()
 
 
 def _operate(proc, peer, timeout, profile):

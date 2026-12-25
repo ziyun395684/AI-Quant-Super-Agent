@@ -315,6 +315,100 @@ def test_expired_deadline():
         p._drive(process(OPEN), PEER, time.monotonic() - 1, p.LIVE)
 
 
+@pytest.mark.parametrize("fault", ["connect", "write", "read"])
+@pytest.mark.parametrize("terminal", ["unknown", "settled", "reopen", "missing", "extra"])
+def test_transport_loss_preserves_only_host_unknown(monkeypatch, fault, terminal):
+    from scripts import t12_relay as p
+
+    calls = []
+
+    def attempt(kind):
+        calls.append(kind)
+        if kind == fault:
+            raise ConnectionResetError("private transport details")
+
+    def connect(*unused):
+        attempt("connect")
+        return SimpleNamespace(
+            getpeername=lambda: (PEER, 443),
+            settimeout=lambda _: None,
+            sendall=lambda data: attempt("write"),
+            recv=lambda size: attempt("read"),
+            close=lambda: calls.append("close"),
+        )
+
+    monkeypatch.setattr(p, "_connect", connect)
+    obj = {
+        "source": p.LIVE,
+        "state": "UNKNOWN",
+        "outcome": "UNKNOWN",
+        "metering": USAGE_BASIS,
+        "intent": "1" * 64,
+        "actual_minor": None,
+        "diagnostic": "CHANNEL",
+    }
+    raw = OPEN
+    if fault != "connect":
+        raw += b"TLS 160301000101\n"
+        if fault == "write":
+            raw += b"TLS 170303000103\n"
+        raw += b"READ\n"
+    if terminal == "reopen":
+        raw += OPEN
+    if terminal == "extra":
+        obj["error"] = "private transport details"
+    if terminal != "missing":
+        raw += json.dumps(settled() if terminal == "settled" else obj).encode() + b"\n"
+    proc = process(raw, 0 if terminal == "settled" else 3)
+    if terminal == "unknown":
+        assert p._drive(proc, PEER, time.monotonic() + 1, p.LIVE) == obj
+    else:
+        with pytest.raises(CallRejected):
+            p._drive(proc, PEER, time.monotonic() + 1, p.LIVE)
+    assert (
+        calls
+        == {
+            "connect": ["connect"],
+            "write": ["connect", "write", "close"],
+            "read": ["connect", "write", "read", "close"],
+        }[fault]
+    )
+    assert proc.stdin.getvalue() == (b"" if fault == "connect" else OK) + b"EOF\n"
+
+
+@pytest.mark.parametrize("extra", [b"READ\n", b"TLS 170303000103\n"])
+def test_peer_eof_forbids_more_network_io(monkeypatch, extra):
+    from scripts import t12_relay as p
+
+    io_calls = []
+    tcp = SimpleNamespace(
+        getpeername=lambda: (PEER, 443),
+        settimeout=lambda _: None,
+        sendall=lambda data: io_calls.append("write"),
+        recv=lambda size: io_calls.append("read") or b"",
+        close=lambda: io_calls.append("close"),
+    )
+    monkeypatch.setattr(p, "_connect", lambda *args: tcp)
+    proc = process(OPEN + b"TLS 160301000101\nREAD\n" + extra)
+    with pytest.raises(CallRejected):
+        p._drive(proc, PEER, time.monotonic() + 1, p.LIVE)
+    assert io_calls == ["write", "read", "close"]
+    assert proc.stdin.getvalue() == OK + b"EOF\n"
+
+
+def test_probe_error_never_turns_into_an_account_result(monkeypatch):
+    from scripts import t12_relay as p
+
+    def unavailable(*unused):
+        raise ConnectionRefusedError
+
+    monkeypatch.setattr(p, "_connect", unavailable)
+    proc = process(b"PROBE\n")
+    with pytest.raises(CallRejected):
+        p._drive(proc, PEER, time.monotonic() + 1, p.PROBE)
+    assert not proc.stdin.getvalue()
+
+
 def test_stale_dns_and_wrong_peer(monkeypatch):
     from scripts import t12_relay as p
 
