@@ -169,15 +169,23 @@ def test_v33_t06_shallow_repository_is_not_full_history(tmp_path, monkeypatch):
         scan.scan_history()
 
 
-def test_v33_t06_history_exceptions_exact_commit(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("path", "rule"),
+    [
+        ("tests/unit/test_role_router.py", "openai_key"),
+        ("tests/unit/test_unified_console.py", "assigned_password"),
+        ("tests/unit/test_x02_host.py", "assigned_password"),
+        ("tests/unit/test_x02_station.py", "assigned_password"),
+    ],
+)
+def test_v33_t06_history_exceptions_exact_commit(tmp_path, monkeypatch, path, rule):
     scan = _scan_module()
     monkeypatch.setattr(scan, "ROOT", tmp_path)
-    path = "tests/unit/test_role_router.py"
-    rule = "openai_key"
-    old = next(c for p, r, c in scan.SYNTHETIC_FIXTURE_HISTORY_ALLOW if (p, r) == (path, rule))
+    retired = scan.SYNTHETIC_FIXTURE_HISTORY_ALLOW | scan.RETIRED_TEST_INPUTS
+    old = next(c for p, r, c in retired if (p, r) == (path, rule))
     new = old[:7] + "f" * 33
     assert new != old
-    literal = "sk" + "-" + "Z" * 32
+    literal = "sk" + "-" + "Z" * 32 if rule == "openai_key" else "password=" + repr("Z" * 20)
     patch = "\n".join(f"__COMMIT__{c}\n+++ b/{path}\n+{literal}" for c in (old, new))
 
     def git(*args):

@@ -49,7 +49,8 @@ def load(path):
 def file(base, relative):
     """A manifest may reference ordinary portable local files under its own folder."""
     require(
-        isinstance(relative, str) and re.fullmatch(r"[a-zA-Z0-9_./ -]+", relative), "invalid path"
+        isinstance(relative, str) and re.fullmatch(r"[a-zA-Z0-9_./ \u4e00-\u9fff，-]+", relative),
+        "invalid path",
     )
     path = base
     for part in relative.split("/"):
@@ -268,6 +269,49 @@ def trace(root):
     }
 
 
+def _prior_observation(record):
+    """Keep historical exploration distinct from this offline verification."""
+    if not (
+        record["track"] == "REAL"
+        and record["market"] == "STOCK"
+        and record["model_source"] == "EXTERNAL_AUTHORIZED"
+        and record["data_kind"] == "LOCAL_HISTORY"
+    ):
+        return {}
+    real = record.get("real", {})
+    if not (
+        real.get("complete") is True
+        and real.get("replay") == "matched"
+        and real.get("control") == "STOPPED"
+        and real.get("reserved_fen") == 0
+    ):
+        return {}
+    task = record["task_id"]
+    if task == "T28" and real.get("inference") == "INCONCLUSIVE" and real.get("promotion") is False:
+        return {"inference": "INCONCLUSIVE"}
+    if task == "T18" and len(real.get("rounds", [])) == 2:
+        return {"rounds": 2}
+    if task == "T35":
+        report = real["report"]
+        timing = real["timing"]
+        require(
+            report["approval"] == real["approval"]
+            and report["status"] == "STOPPED"
+            and report["paused"] is True
+            and report["resumed"] is True
+            and [r["round"] for r in report["rounds"]] == [1, 2]
+            and all(r["audit"] == "PASS" and r["replay"] == "MATCHED" for r in report["rounds"])
+            and all(
+                type(timing[k]) is int and timing[k] > 0
+                for k in ("active_ns", "paused_ns", "wall_ns")
+            )
+            and timing["wall_ns"] == timing["active_ns"] + timing["paused_ns"],
+            "short observation mismatch",
+        )
+        return {"rounds": 2, "wall_ns": timing["wall_ns"]}
+    return {}
+
+
 def receipt(store, task, row, pin):
     track, _, state, run = row
     require(
@@ -307,12 +351,25 @@ def receipt(store, task, row, pin):
     for group in ("commands", "assertions", "artifact_refs"):
         require(type(record[group]) is list and record[group], "missing proof")
     passed = 0
+    lost = {}
     for cmd in record["commands"]:
         require(
-            type(cmd["exit_code"]) is int and cmd["stage"] and cmd["command"] and cmd["log_ref"],
+            "exit_code" in cmd and cmd["stage"] and cmd["command"] and cmd["log_ref"],
             "invalid command",
         )
         counts = [cmd[k] for k in ("passed", "failed", "skipped")]
+        if cmd.get("outcome") == "INCOMPLETE":
+            # Non-counting HOST diagnostics require a separate, pinned interruption log.
+            require(
+                track == "HOST"
+                and cmd["exit_code"] is None
+                and all(type(n) is int and n == 0 for n in counts)
+                and cmd["log_ref"] not in lost,
+                "invalid interrupted observation",
+            )
+            lost[cmd["log_ref"]] = cmd
+            continue
+        require(type(cmd["exit_code"]) is int, "invalid exit code")
         # Old non-test commands use null for all three counters.
         if counts == [None, None, None]:
             continue
@@ -326,6 +383,7 @@ def receipt(store, task, row, pin):
             check["verdict"] == "PASS"
             and check["id"]
             and check["evidence_ref"]
+            and all(check["evidence_ref"] != name for name in lost)
             and check["expected"] is not None
             and check["observed"] is not None,
             "unconfirmed assertion",
@@ -341,8 +399,42 @@ def receipt(store, task, row, pin):
             re.fullmatch("[0-9a-f]{64}", checksum) and checksum == hash_file(item),
             "artifact changed",
         )
+    if lost:
+        # Bind every reference by its exact inventoried spelling before counting
+        # completed stages. A diagnostic cannot double as a successful run.
+        listed = {ref["relative_path"] for ref in record["artifact_refs"]}
+        completed = listed - lost.keys()
+        stages = {cmd["stage"] for cmd in lost.values()}
+        require(
+            len(stages) == len(lost)
+            and all(
+                cmd["log_ref"] in completed and cmd["stage"] not in stages
+                for cmd in record["commands"]
+                if cmd.get("outcome") != "INCOMPLETE"
+            )
+            and all(c["evidence_ref"] in completed for c in record["assertions"]),
+            "ambiguous interruption",
+        )
+    for name, cmd in lost.items():
+        require(
+            any(
+                r["relative_path"] == name and r["kind"] == "json" for r in record["artifact_refs"]
+            ),
+            "missing interruption record",
+        )
+        log = load(file(path.parent, name))
+        require(
+            log["command"] == cmd["command"]
+            and log["exit_code"] is None
+            and log["worker_exit_code"] is None
+            and log["status"] == "INCOMPLETE"
+            and log["reason"],
+            "unverified interruption",
+        )
     return {
         "run": run,
+        "incomplete": [c["stage"] for c in lost.values()],
+        "observed": _prior_observation(record),
         "head": record["head"],
         "digest": observed,
         "artifacts": len(seen),

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import subprocess
 import sys
 from dataclasses import asdict
@@ -33,7 +34,8 @@ class Station:
         from poc.dashboard.model_config_service import build_model_config_service
 
         self.service = build_model_config_service(self.root / "config" / "model-config.sqlite3")
-        self.service.update_role("A02", **flash.config, api_key="test-only-must-never-leave")
+        self.test_key = secrets.token_hex(24)
+        self.service.update_role("A02", **flash.config, api_key=self.test_key)
         self.keys = {
             k: Ed25519PrivateKey.generate() for k in ("requester", "approver", "auditor", "meter")
         }
@@ -78,7 +80,7 @@ class Station:
             env={**os.environ, "PYTHONUTF8": "1", "PYTHONDONTWRITEBYTECODE": "1"},
         )
         assert done.returncode == expected, (done.stdout, done.stderr)
-        assert not done.stderr and b"test-only-must-never-leave" not in done.stdout
+        assert not done.stderr and self.test_key.encode() not in done.stdout
         return json.loads(done.stdout)
 
     def submit(self):
@@ -213,7 +215,7 @@ def test_post_approval_drift_prevents_delivery(station, fault):
     else:
         station.approve()
     if fault == "config":
-        station.service.update_role("A02", **station.flash.config, api_key="new-synthetic")
+        station.service.update_role("A02", **station.flash.config, api_key=secrets.token_hex(24))
     elif fault == "policy":
         station.registry["rates"]["hit"] += 1
         station.save()

@@ -155,7 +155,7 @@ def test_console_centers_and_model_detail(tenant_site):
     ]:
         r = action(c, "GET", DASH + center, a["token"])
         assert r.status_code == 200 and r.json()["revision"] == 0
-    secret = "synthetic-" + secrets.token_hex(20)
+    secret = secrets.token_hex(24)
     saved = action(
         c,
         "PUT",

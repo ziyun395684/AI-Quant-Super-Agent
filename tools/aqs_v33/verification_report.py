@@ -114,15 +114,26 @@ def columns(market, tasks, proof, engineering, trace):
             "required": list(ids),
             "gaps": gaps,
         }
+
+    def observed(task):
+        entry = tasks.get(task, {})
+        if market == "STOCK" and entry.get("state") == "PASS" and entry.get("track") == "REAL":
+            return entry.get("observed", {})
+        return {}
+
     result["exploration"].update(
+        prior_real={
+            k: observed(k)["rounds"] for k in ("T18", "T35") if observed(k).get("rounds") == 2
+        },
         offline="REPLAYED" if proof else "NOT_VERIFIED",
         data_scope="SYNTHETIC",
         real_execution="NOT_RUN",
     )
-    result["increment"]["gain"] = "UNDETERMINED"
+    result["increment"]["gain"] = observed("T28").get("inference", "UNDETERMINED")
+    wall = observed("T35").get("wall_ns")
     result["continuity"].update(
         observation="SHORT_LOCAL" if proof else "NOT_RUN",
-        real_duration_seconds=None,
+        real_duration_seconds=wall / 1_000_000_000 if wall else None,
         virtual_seven_days="HISTORICAL_DEV"
         if market == "STOCK" and "T31" not in missing
         else "NOT_VERIFIED",

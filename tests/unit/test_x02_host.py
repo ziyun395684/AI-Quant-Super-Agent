@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import secrets
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -420,7 +421,7 @@ def test_v33_t12_mid_rotation_snapshot_not_usable(lab, monkeypatch):
     lab.service.update_role(
         "A02",
         **{**lab.config, "base_url": "http://127.0.0.1:1/other"},
-        api_key="changed-only-fixture",
+        api_key=secrets.token_hex(24),
     )
     with pytest.raises(CallRejected):
         probe.run(lab.req)
@@ -444,7 +445,7 @@ def test_v33_t12_legacy_version_and_failed_save(lab):
         )
     assert saved_role(svc, "A02", 1) == before
     with pytest.raises(ModelConfigRejected):
-        svc.update_role("A02", **lab.config, api_key="other-synthetic-key")
+        svc.update_role("A02", **lab.config, api_key=secrets.token_hex(24))
     assert saved_role(svc, "A02", 1) == before
     assert svc.secrets.get("role-model-A02") == lab.synthetic
     assert not lab.requests

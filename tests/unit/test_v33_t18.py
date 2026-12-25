@@ -176,7 +176,8 @@ def test_v33_t18_offline_host(tmp_path, monkeypatch, case):
     from poc.model_gateway.flash_billing import FlashRates
     from poc.model_gateway.x02_execution_review import ReviewWindow
     from scripts import t18_stock as live
-    from unit import test_t18_history as sample
+
+    from . import test_t18_history as sample
 
     owner = "a" * 32
     for code in ("000001", "600002"):

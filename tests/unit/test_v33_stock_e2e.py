@@ -329,8 +329,9 @@ def test_v33_t35_measured_graph_offline(case, tmp_path, monkeypatch):
     from poc.model_gateway.x02_execution_review import ReviewWindow
     from scripts import t18_stock as host
     from scripts import t35_stock as live
-    from unit import test_t18_history as sample
-    from unit.test_v33_t18 import CLOSE, COMPARISON, IDEA, PICK, RULE
+
+    from . import test_t18_history as sample
+    from .test_v33_t18 import CLOSE, COMPARISON, IDEA, PICK, RULE
 
     count = (sample.date.fromisoformat(live.data.BEFORE) - sample.START).days + 361
     for code in ("000001", "600002"):

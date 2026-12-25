@@ -330,3 +330,170 @@ def test_v33_t41_excludes_caches_and_self_without_relaxing_references(tmp_path):
     ):
         with pytest.raises(ValueError):
             acceptance.file(tmp_path, name)
+
+
+def _recorded_observation(tmp_path):
+    run = tmp_path / "T32" / "host"
+    run.mkdir(parents=True)
+    log = run / "lost.json"
+    log.write_text(
+        json.dumps(
+            {
+                "command": "watch",
+                "exit_code": None,
+                "status": "INCOMPLETE",
+                "worker_exit_code": None,
+                "reason": "no final receipt",
+            }
+        )
+    )
+    proof = run / "check.json"
+    proof.write_text("ok")
+    return {
+        "schema": "AQS.V33.Result.1",
+        "task_id": "T32",
+        "track": "HOST",
+        "state": "PASS",
+        "run_id": "host",
+        "market": "STOCK",
+        "scope": "HOST",
+        "model_source": "MOCK",
+        "data_kind": "SYNTHETIC",
+        "head": "c" * 40,
+        "worktree_digest": "b" * 64,
+        "business_result": "host checks",
+        "commands": [
+            {
+                "stage": "lost",
+                "command": "watch",
+                "exit_code": None,
+                "outcome": "INCOMPLETE",
+                "log_ref": log.name,
+                "passed": 0,
+                "failed": 0,
+                "skipped": 0,
+            },
+            {
+                "stage": "check",
+                "command": "check",
+                "exit_code": 0,
+                "log_ref": proof.name,
+                "passed": 1,
+                "failed": 0,
+                "skipped": 0,
+            },
+        ],
+        "assertions": [
+            {
+                "id": "a",
+                "verdict": "PASS",
+                "evidence_ref": proof.name,
+                "expected": "ok",
+                "observed": "ok",
+            }
+        ],
+        "artifact_refs": [
+            {"kind": "json", "relative_path": item.name, "digest": acceptance.hash_file(item)}
+            for item in (log, proof)
+        ],
+    }
+
+
+def _audit_observation(tmp_path, record):
+    path = tmp_path / "T32" / "host" / "result.json"
+    path.write_text(json.dumps(record))
+    return acceptance.receipt(
+        tmp_path, "T32", ("HOST", [], "PASS", "host"), acceptance.hash_file(path)
+    )
+
+
+@pytest.mark.parametrize(
+    "problem", ["count", "used", "missing", "unbound", "other", "only", "null", "altered"]
+)
+def test_v33_t41_interrupted_log_cannot_supply_a_pass(tmp_path, problem):
+    record = _recorded_observation(tmp_path)
+    assert _audit_observation(tmp_path, record)["incomplete"] == ["lost"]
+    row = record["commands"][0]
+    if problem == "count":
+        row["passed"] = 1
+    if problem == "used":
+        record["assertions"][0]["evidence_ref"] = row["log_ref"]
+    if problem == "missing":
+        record["artifact_refs"].pop(0)
+    if problem == "unbound":
+        row["command"] = "other"
+    if problem == "other":
+        row["outcome"] = "OK"
+    if problem == "only":
+        record["commands"].pop()
+    if problem == "null":
+        row.pop("exit_code")
+    if problem == "altered":
+        (tmp_path / "T32/host/lost.json").write_text("{}")
+    with pytest.raises(ValueError):
+        _audit_observation(tmp_path, record)
+
+
+def test_v33_t41_browser_report_artifact_is_digest_bound(tmp_path):
+    record = _recorded_observation(tmp_path)
+    record["commands"].pop(0)
+    dest = "浏览器/本人报告，换号隔离/error-context.md"
+    path = tmp_path / "T32/host" / dest
+    path.parent.mkdir(parents=True)
+    path.write_text("red")
+    record["artifact_refs"][0] = {
+        "kind": "md",
+        "relative_path": dest,
+        "digest": acceptance.hash_file(path),
+    }
+    assert _audit_observation(tmp_path, record)["artifacts"] == 2
+    path.write_text("replacement")
+    with pytest.raises(ValueError):
+        _audit_observation(tmp_path, record)
+    for bad in [
+        "浏览器/../check.json",
+        "浏览器/.. /x",
+        "浏览器/..\\x",
+        "浏览器/.env/x",
+        "浏览器/／x",
+    ]:
+        with pytest.raises(ValueError):
+            acceptance.file(tmp_path / "T32/host", bad)
+
+
+def test_v33_t41_observed_short_run_not_a_new_call_or_admission():
+    rows = {k: {"state": "PASS", "track": "DEV"} for k in acceptance.TASKS}
+    rows["T35"].update(track="REAL", observed={"rounds": 2, "wall_ns": 2_500_000_000})
+    rows["T28"].update(track="REAL", observed={"inference": "INCONCLUSIVE"})
+    rows["T42"]["state"] = "WAIT_EXT"
+    stk = reporting.columns("STOCK", rows, True, True, None)[0]
+    assert stk["exploration"]["real_execution"] == "NOT_RUN"
+    assert stk["exploration"]["prior_real"] == {"T35": 2}
+    assert stk["continuity"]["real_duration_seconds"] == 2.5
+    assert stk["increment"]["gain"] == "INCONCLUSIVE"
+    assert (
+        stk["qualification"]["granted_by_verifier"] == 0 and "T42" in stk["qualification"]["gaps"]
+    )
+    fut = reporting.columns("FUTURES", rows, True, True, None)[0]
+    assert (
+        not fut["exploration"]["prior_real"] and fut["continuity"]["real_duration_seconds"] is None
+    )
+    rows["T35"]["state"] = "RECHECK"
+    assert not reporting.columns("STOCK", rows, True, True, None)[0]["exploration"]["prior_real"]
+
+
+@pytest.mark.parametrize("kind", ["shared", "reversed", "case_alias", "unlisted", "alias_stage"])
+def test_v33_t41_interrupted_observation_cannot_be_reused(tmp_path, kind):
+    record = _recorded_observation(tmp_path)
+    if kind in ("shared", "reversed"):
+        record["commands"][1]["log_ref"] = "lost.json"
+        if kind == "reversed":
+            record["commands"].reverse()
+    elif kind == "alias_stage":
+        record["commands"][1]["stage"] = "lost"
+    else:
+        record["assertions"][0]["evidence_ref"] = (
+            "LOST.json" if kind == "case_alias" else "absent.json"
+        )
+    with pytest.raises(ValueError):
+        _audit_observation(tmp_path, record)

@@ -67,6 +67,26 @@ HISTORY_FIXTURE_ALLOW = {
     # HEAD text was rewritten, only that immutable commit still holds it.
     ("DEVELOPMENT_PROGRESS.md", "credential_url", "f1a3e6f0da3e455a4b9d649306277ec9f8b67cd8"),
 }
+# Temporary test workspaces. Only the reviewed introduction commits contain
+# the old fixture literals. Current and subsequent versions remain scanned.
+RETIRED_TEST_INPUTS = {
+    (
+        "tests/unit/test_unified_console.py",
+        "assigned_password",
+        "609a44de45038c7331e2c58e3c5351beb93dee87",
+    ),
+    (
+        "tests/unit/test_x02_host.py",
+        "assigned_password",
+        "b36833d0c63fcf0bc2ed249ed8c46a3cbaa0e153",
+    ),
+    (
+        "tests/unit/test_x02_station.py",
+        "assigned_password",
+        "91def5cfa860409f22f798a6c1e0d5dbec67e18c",
+    ),
+}
+
 # Synthetic API-key fixtures that were introduced with literal values in 2d4f2a0.
 # Immutable introduction commit, never a future change to these test files.
 SYNTHETIC_FIXTURE_HISTORY_ALLOW = {
@@ -161,7 +181,10 @@ def scan_history() -> tuple[int, list[tuple[str, str, str]], list[tuple[str, str
             seen.add(identity)
             if (
                 identity
-                in ROTATED_HISTORY_ALLOW | HISTORY_FIXTURE_ALLOW | SYNTHETIC_FIXTURE_HISTORY_ALLOW
+                in ROTATED_HISTORY_ALLOW
+                | HISTORY_FIXTURE_ALLOW
+                | SYNTHETIC_FIXTURE_HISTORY_ALLOW
+                | RETIRED_TEST_INPUTS
             ):
                 allowed.append(key)
             else:
