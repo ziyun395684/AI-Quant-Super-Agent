@@ -162,10 +162,18 @@ def _model(folder, uid):
         }
 
 
+def _research_operator(root, owner):
+    if Path(sys.argv[0]).name != "t18_stock.py":
+        return False
+    from scripts.t18_access import can_inspect
+
+    return can_inspect(root, owner)
+
+
 def _inspect(root, owner=None):
     try:
         _require(
-            (offline() or attended.can_inspect(root, owner))
+            (offline() or attended.can_inspect(root, owner) or _research_operator(root, owner))
             and model_secret_store._dpapi_available(),
             "ENVIRONMENT",
         )

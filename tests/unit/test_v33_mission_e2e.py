@@ -1229,3 +1229,30 @@ def test_v33_t17_legacy_pipeline_still_rejects_test_transport():
     assert blocked["reason"] == "UNSUPPORTED_TRANSPORT_OR_DATA"
     mock_plan = legacy.plan(_spec(mode="MOCK"))
     assert mock_plan["state"] == "PLANNED"
+
+@pytest.mark.parametrize("data_kind", ["SYNTHETIC", "LOCAL_HISTORY"])
+def test_v33_t18_real_flag_does_not_grant_lab_access(data_kind):
+    from poc.research.t18_mission import mission
+
+    authorizer = ServerAuthorizer(lambda _: Principal("lab", Role.HUMAN_ADMIN, "lab"))
+    service = MissionService((_scope(),), authorizer, "lab", pipeline="AUTONOMOUS_V2")
+    claimed = replace(
+        _spec(rounds=2, mode="EXTERNAL_AUTHORIZED"),
+        data_kind=data_kind, allow_real_transport=True,
+    )
+    assert service.plan(claimed)["reason"] == "UNSUPPORTED_TRANSPORT_OR_DATA"
+    with pytest.raises(MissionServiceError):
+        service.start(mission(32))
+
+
+def test_v33_t18_metadata_and_summary_require_distinct_grants():
+    from poc.research.t18_protocol import envelope
+    from scripts.t18_access import can_inspect
+
+    assert not can_inspect(_ROOT, "a" * 32)
+    row = {"id": "C01", "trend": "UP", "volume": "DOWN", "volatility": "MID"}
+    for extra in ("date", "symbol", "code", "price", "strategy", "chat", "authorization"):
+        with pytest.raises(ValueError):
+            envelope("A02", [{**row, extra: "blocked"}], "FIRST")
+    with pytest.raises(ValueError):
+        envelope("A04", [row], "arbitrary text")

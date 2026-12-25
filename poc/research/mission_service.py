@@ -227,6 +227,8 @@ class MissionService:
         credential: str | None = None,
         pipeline: str = "LAB_V1",
         worker_guard: WorkerGuard | None = None,
+        *,
+        stock_experiment=None,
     ):
         if pipeline not in ("LAB_V1", "AUTONOMOUS_V2"):
             raise MissionServiceError("unsupported mission pipeline")
@@ -238,6 +240,13 @@ class MissionService:
         ):
             raise MissionServiceError("worker requires a guarded autonomous V2 service")
         self._worker_guard = worker_guard
+        self._stock_experiment = stock_experiment
+        if stock_experiment is not None:
+            from poc.research.t18_mission import StockExperiment
+
+            if (type(stock_experiment) is not StockExperiment or scopes
+                    or worker_guard is not None or pipeline != "AUTONOMOUS_V2"):
+                raise MissionServiceError("invalid stock host")
         if len({scope.refs for scope in scopes}) != len(scopes):
             raise MissionServiceError("ambiguous host registry")
 
@@ -683,6 +692,11 @@ class MissionService:
         return scope,row,already_bound
 
     def start(self, spec: MissionSpec) -> dict:
+        if self._stock_experiment is not None:
+            self._require(Action.CREATE_RESEARCH_PROJECT)
+            self._require(Action.ASSIGN_RESEARCH_TASK)
+            principal = self._require(Action.APPROVE_AUTHORIZATION)
+            return self._stock_experiment.start(spec, principal)
         if self._resolve(spec).graph is not None:
             raise MissionServiceError("restricted graph requires open_graph")
         scope,row,already_bound=self._bind(spec)
