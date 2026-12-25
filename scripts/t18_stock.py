@@ -331,22 +331,39 @@ def build_plan(root, owner, start, peer):
 
 class Station:
     data_root = DATA
+    task = "T18"
+    mission_id = ID
+    service_id = SERVICE
+    cap = CAP
+    gateway_type = Gateway
+
+    def _prepare(self, start, peer):
+        return build_plan(self.root, self.owner, start, peer)
+
+    def _review(self):
+        return review()
+
+    def _sources(self):
+        return sources()
+
+    def _history(self):
+        return history.prepare(DATA)
 
     def __init__(self, root, owner, folder, approval):
         self.root, self.owner, self.folder, self.approval = root, owner, folder, approval
         frozen = self.read("plan")
-        self.manifest, self.service, self.target, self.window, self.balance = build_plan(
-            root, owner, datetime.fromisoformat(frozen["start"]), frozen["peer"]
+        self.manifest, self.service, self.target, self.window, self.balance = self._prepare(
+            datetime.fromisoformat(frozen["start"]), frozen["peer"]
         )
-        self.manifest["review"] = review()
+        self.manifest["review"] = self._review()
         p.require(p.digest(frozen) == approval == p.digest(self.manifest), "preregistration")
         self.origin = self.manifest["origin"]
         self.library = Library(root / "library.sqlite3")
         self.scopes = (
             ("global_daily", now().date().isoformat()),
             ("global_monthly", access._month()),
-            ("project", ID),
-            ("task", "T18"),
+            ("project", self.mission_id),
+            ("task", self.task),
         )
         self.gateway = None
         self.claimed = False
@@ -381,7 +398,7 @@ class Station:
         p.require(
             self.active()
             and self.authenticate(self.credential)
-            and self.manifest["host"] == sources()
+            and self.manifest["host"] == self._sources()
             and self.approval == p.digest(self.read("plan"))
             and self.approval == p.digest(self.manifest)
             and access._origin(self.root, self.owner) == self.origin
@@ -421,14 +438,14 @@ class Station:
             and self.gateway is None,
             "control health",
         )
-        data = history.prepare(DATA)
+        data = self._history()
         p.require(data == self.manifest["history"] and history._CONFIG.initial_units == 0, "data")
         self.target.verify_config(self.service)
         version, balance = budget_state(self.root, self.owner, self.origin)
         p.require(
             version == self.manifest["account_version"]
             and balance["remainingFen"] >= self.manifest["max_fen"]
-            and review() == self.manifest["review"]
+            and self._review() == self.manifest["review"]
             and prior() == self.manifest["prior"],
             "audit",
         )
@@ -437,7 +454,7 @@ class Station:
             "control_health": [snap.status, fence],
             "data_integrity": data["snapshot"],
             "budget_resources": [balance, op._memory()],
-            "checkpoint_code": sources(),
+            "checkpoint_code": self._sources(),
             "sim_account": data["execution"],
             "authz_sandbox": [self.origin, self.approval],
             "independent_audit": self.manifest["review"],
@@ -452,18 +469,30 @@ class Station:
             ),
         )
 
+    def _experiment(self):
+        runner = MissionService(
+            (),
+            self.authorizer,
+            self.credential,
+            "AUTONOMOUS_V2",
+            stock_experiment=StockExperiment(self.gateway),
+        )
+        result = runner.start(mission(self.manifest["history"]["pool_size"]))
+        self.save("result", result)
+        return {"complete": result["complete"], "state": result["cards"][-1]["state"]}
+
     def run(self):
         self.save("claim", {"approval": self.approval, "at": now().isoformat()})
         self.claimed = True
         db = self.folder / "authority.sqlite3"
         p.require(not db.exists(), "fresh")
         engine = create_engine(URL.create("sqlite", database=str(db)))
-        control = self.control = SafetyControl(engine, services=(SERVICE,))
+        control = self.control = SafetyControl(engine, services=(self.service_id,))
         control.initialize()
         app = SingleServiceControlApplication(
             control,
             self.authorizer,
-            service_id=SERVICE,
+            service_id=self.service_id,
             verify_idle=lambda: self.gateway is None or not self.gateway.busy,
             recovery_evidence=self.recovery,
         )
@@ -473,7 +502,7 @@ class Station:
         ledger = BudgetLedger(engine)
         ledger.initialize()
         for tier, key in self.scopes:
-            ledger.configure(tier, key, CAP)
+            ledger.configure(tier, key, self.cap)
         approvals = BoundApprovalLedger(
             engine,
             self.authorizer,
@@ -484,23 +513,16 @@ class Station:
         report = {"state": "PARTIAL", "approval": self.approval, "complete": False}
         try:
             snap = app.recover_global_run(
-                self.credential, reason="T18 owner authorized one stock experiment", confirmed=True
-            )
-            self.gateway = Gateway(self, control, approvals, ledger, snap.fencing_token)
-            runner = MissionService(
-                (),
-                self.authorizer,
                 self.credential,
-                "AUTONOMOUS_V2",
-                stock_experiment=StockExperiment(self.gateway),
+                reason=self.task + " owner authorized one stock experiment",
+                confirmed=True,
             )
-            result = runner.start(mission(self.manifest["history"]["pool_size"]))
-            self.save("result", result)
-            report.update(complete=result["complete"], state=result["cards"][-1]["state"])
+            self.gateway = self.gateway_type(self, control, approvals, ledger, snap.fencing_token)
+            report.update(self._experiment())
         finally:
             self.claimed = False
             if control.snapshot().status != "STOPPED":
-                stop = app.request_emergency_stop(self.credential, reason="T18 terminal")
+                stop = app.request_emergency_stop(self.credential, reason=self.task + " terminal")
                 app.confirm_single_service_stopped(
                     self.credential, fencing_token=stop.fencing_token
                 )

@@ -83,6 +83,11 @@ def _shift(study):
 
 
 def design(plan):
+    return _layout(plan, paired=False)
+
+
+def _layout(plan, *, paired):
+    """Shared T21 time partitions, budgets and controls. Keep the two entry points disjoint."""
     if type(plan) is not BenchmarkPlan or type(plan.study) is not OuterStudy:
         raise ValueError("expected frozen benchmark")
     s = plan.study
@@ -96,7 +101,8 @@ def design(plan):
         or len(s.calendar) > 360
         or len(s.search_bps) < 3
         or len(s.search_bps) > 64
-        or not s.mission.startswith("SYNTH-")
+        or type(s.mission) is not str
+        or (s.mission != "T28-PAIRED" if paired else not s.mission.startswith("SYNTH-"))
     ):
         raise ValueError("unsupported offline benchmark")
     windows, outer = _plan(s)

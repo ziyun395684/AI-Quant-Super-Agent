@@ -1,7 +1,9 @@
-"""Descriptive T27 statistics for a sealed panel of synthetic stock accounts."""
+"""T27 descriptive stock controls and T28 paired, small-sample diagnostics."""
 
 from collections import Counter
 from fractions import Fraction
+from itertools import product
+from math import ceil
 from statistics import mean
 
 from poc.backtest.stock_metric_dictionary import account_metrics
@@ -254,3 +256,90 @@ def summarize(blocks: list[dict], *, controls: dict) -> dict:
         "usage": _usage(arms.values()),
         "pairs": pairs,
     }
+
+
+def paired_policy():
+    frozen = policy()
+    frozen.update(
+        version="T28_PAIRED_STOCK_V1",
+        intervals={
+            "method": "EXACT_CIRCULAR_MOVING_BLOCK_PERCENTILE",
+            "block_length": 2,
+            "samples": "ALL_ORDERED_PAIRS_OF_ADJACENT_TWO_BLOCK_RUNS_WITH_REPLACEMENT",
+            "percentile": "NEAREST_RANK",
+            "primary_family": "BONFERRONI_TWO_DESCRIPTIVE_97.5_PERCENT",
+            "secondary": "DESCRIPTIVE_95_PERCENT",
+            "missing": "NO_INTERVAL",
+            "sensitivity": ["DELETE_EACH_BLOCK", "EXCLUDE_COLD_START", "BY_TRAIN_REGIME"],
+            "interpretation": "UNCALIBRATED_SINGLE_SERIES_NO_CLAIM_OF_COVERAGE",
+        },
+        power="NOT_ESTABLISHED_FOUR_TIME_BLOCKS",
+    )
+    return frozen
+
+
+def _paired_interval(pair, *, primary, precision_bps):
+    """Resample whole signed differences, never each arm separately."""
+    observations = pair["blocks"]
+    if pair["total"] != 4 or pair["n"] != 4:
+        return {"interval": None, "sensitivity": None, "reason": "INCOMPLETE_PAIRS"}
+    values = [Fraction(row["delta"]) for row in observations]
+    adjacent = [values[i] + values[(i + 1) % 4] for i in range(4)]
+    draws = sorted((a + b) / 4 for a, b in product(adjacent, repeat=2))
+    tail = Fraction(1, 80 if primary else 40)
+    low = draws[ceil(tail * len(draws)) - 1]
+    high = draws[ceil((1 - tail) * len(draws)) - 1]
+    reduced = [mean(values[:i] + values[i + 1 :]) for i in range(4)]
+    return {
+        "interval": {
+            "lower": str(low),
+            "upper": str(high),
+            "nominal_level": str(1 - 2 * tail),
+            "resamples": len(draws),
+            "unit": "FRACTION_OF_INITIAL_CASH",
+            "half_width_bps": str((high - low) * 5000),
+            "within_numeric_target": (high - low) * 5000 <= precision_bps,
+            "calibrated": False,
+        },
+        "sensitivity": {
+            "leave_one_out": [str(x) for x in reduced],
+            "without_cold": str(reduced[0]),
+            "direction_stable": all(v > 0 for v in reduced) or all(v < 0 for v in reduced),
+        },
+        "reason": "FOUR_BLOCKS_UNCALIBRATED",
+    }
+
+
+def extend_paired(summary, manifest):
+    """Keep T27 missingness, secondary metrics, and conservative control alarms."""
+    method = manifest["statistics"]
+    limits = manifest["common_constraints"]
+    reasons = [
+        "UNKNOWN_BLOCK_DEPENDENCE",
+        "UNCALIBRATED_SMALL_SAMPLE",
+        "NO_VALIDATED_POWER_OR_PRECISION",
+    ]
+    if summary["control_failures"]:
+        reasons.append("CONTROL_FAILURE")
+    if any(row["n"] != row["total"] for row in summary["arms"].values()):
+        reasons.append("MISSING_ARMS")
+    conclusion = "FROZEN" if summary["control_failures"] else "INCONCLUSIVE"
+    for name, pair in summary["pairs"].items():
+        pair.update(
+            _paired_interval(
+                pair,
+                primary=name in method["primary"],
+                precision_bps=limits["precision_target_bps"],
+            )
+        )
+        pair["conclusion"] = conclusion
+        pair["mean_bps"] = None if pair["mean"] is None else str(Fraction(pair["mean"]) * 10000)
+    summary.update(
+        scope=manifest["scope"],
+        policy=method,
+        conclusion=conclusion,
+        inference_reasons=reasons,
+        promotion_allowed=False,
+        effect_target_bps=limits["minimum_effect_bps"],
+        precision_target_bps=limits["precision_target_bps"],
+    )

@@ -18,7 +18,8 @@ def isolated(root):
         os.name == "nt"
         and sys.flags.isolated
         and not sys.flags.optimize
-        and Path(sys.argv[0]).resolve() == Path(__file__).with_name("t18_stock.py")
+        and Path(sys.argv[0]).resolve()
+        in {Path(__file__).with_name(k) for k in ("t18_stock.py", "t28_research.py")}
         and (
             args in (["check"], ["plan"])
             or (len(args) == 2 and args[0] == "run" and re.fullmatch("[0-9a-f]{64}", args[1]))

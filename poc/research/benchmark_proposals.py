@@ -1,4 +1,4 @@
-"""T27 synthetic stock proposals. No model transport, shared state or scoring input."""
+"""T27 stock proposals and shared ranking. No model transport or outer scoring input."""
 
 import random
 import re
@@ -147,6 +147,10 @@ def propose(
         # Stable sort preserves the exact same cold-start preference as C.
         after = sorted(ordered, key=lambda t: rank.get(t, 0))[:_LIMIT]
         draws = after
+    return _pack(space, draws, history, adopted, before, after, model)
+
+
+def _pack(space, draws, history, adopted, before, after, model):
     sources = [row["source"] for row in history]
     attempts, thresholds = _classify(draws, space)
     return {
@@ -165,6 +169,27 @@ def propose(
     }
 
 
+def ranked(ctx: dict, decision: dict) -> dict:
+    """Apply the same stable D-only rule to a complete, metered host ranking."""
+    arm, space, history = ctx["arm"], ctx["space"], ctx["history"]
+    _check_space(arm, space, ctx["identical"])
+    if arm not in ("C", "D") or ctx["identical"] or (arm == "C" and history):
+        raise ValueError("unexpected ranking or memory")
+    ordered = decision["ordered"]
+    if (
+        type(ordered) is not list
+        or any(type(t) is not int for t in ordered)
+        or tuple(sorted(ordered)) != space
+    ):
+        raise ValueError("expected a permutation of all frozen thresholds")
+    rank, adopted = _experience(history, ctx["namespace"], ctx["block"], space)
+    after = sorted(ordered, key=lambda t: rank.get(t, 0))[:_LIMIT]
+    result = _pack(space, after, history, adopted, ordered[:_LIMIT], after, True)
+    result.update(tokens=decision["tokens"], cost_minor=decision["cost_minor"], decision=decision)
+    _validate_draws(result, arm, space, False)
+    return result
+
+
 def validate_proposals(result: dict, *, arm: str, space: tuple[int, ...], identical: bool) -> None:
     """Check all charged attempts before fitting. The host also replays frozen inputs."""
     _check_space(arm, space, identical)
@@ -178,6 +203,11 @@ def validate_proposals(result: dict, *, arm: str, space: tuple[int, ...], identi
         or result["tokens"] != 0
     ):
         raise ValueError("invalid mock model budget or proposal fields")
+    _validate_draws(result, arm, space, identical)
+
+
+def _validate_draws(result, arm, space, identical):
+    model = not identical and arm in ("C", "D")
     attempts = result["proposals"]
     fixed = identical or arm == "A"
     if type(attempts) is not list or len(attempts) != (1 if fixed else _LIMIT):

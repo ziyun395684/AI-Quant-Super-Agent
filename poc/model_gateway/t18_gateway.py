@@ -88,6 +88,10 @@ class _EstimatedGate(CallGate):
 
 
 class Gateway:
+    task = "T18"
+    input_limit = p.INPUT
+    output_limit = p.OUTPUT
+
     def __init__(self, station, control, approvals, budget, fence):
         self.station = station
         self.manifest = station.manifest
@@ -156,16 +160,19 @@ class Gateway:
             and self.target.model == p.MODEL,
             "lease",
         )
-        calls = CALLS // 2 if "reuse" in self.manifest else CALLS
+        calls = self.call_limit()
         return CallPolicy(
             expected.authorization_digest,
             self.rates.quote(),
             True,
             expected.lease,
             calls,
-            calls * (p.INPUT + p.OUTPUT),
+            calls * (self.input_limit + self.output_limit),
             1,
         )
+
+    def call_limit(self):
+        return CALLS // 2 if "reuse" in self.manifest else CALLS
 
     def _permission(self, req, raw):
         p.require((req, raw) == self._expected(), "wire")
@@ -238,7 +245,8 @@ class Gateway:
         self.reply = parse_reply(reply)
         self.facts = facts = self.rates.estimate(self.reply["usage"])
         p.require(
-            0 < facts["input_tokens"] <= p.INPUT and 0 < facts["output_tokens"] <= p.OUTPUT,
+            0 < facts["input_tokens"] <= self.input_limit
+            and 0 < facts["output_tokens"] <= self.output_limit,
             "tokens",
         )
         return EstimatedReceipt(
@@ -290,7 +298,7 @@ class Gateway:
             "CONTROLLED_HOST",
             p.MODEL,
             role,
-            "T18",
+            self.task,
             self.rates,
             receipt.input_tokens,
             receipt.output_tokens,

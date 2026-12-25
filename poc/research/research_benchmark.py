@@ -2,6 +2,8 @@
 
 import json
 import os
+import sqlite3
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from time import perf_counter_ns, process_time_ns
@@ -122,13 +124,27 @@ def _protocol(manifest, context, proposal, lane):
     }
 
 
+class _ReadLedger(TrialLedger):
+    """Replay cannot initialize or repair a missing trial register."""
+
+    def __init__(self, database):
+        self._path = database
+
+    @contextmanager
+    def _transaction(self):
+        with closing(sqlite3.connect(self._path.as_uri() + "?mode=ro", uri=True)) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("BEGIN")
+            yield conn
+
+
 class _Attempts:
     """Use the same lineage and charged-before-computation journal as T21."""
 
     def __init__(self, path, protocol, study, lane, arm, *, write):
         if not write and not path.is_file():
             raise ValueError("missing trial register")
-        self.ledger = TrialLedger(path)
+        self.ledger = TrialLedger(path) if write else _ReadLedger(path)
         self.study = study
         self.lane = lane
         self.arm = arm
@@ -389,7 +405,7 @@ def _outcome(sel, journal, outcome, timing, barrier):
         **timing,
         "model_calls": proposal["model_calls"],
         "tokens": proposal["tokens"],
-        "cost_minor": 0,
+        "cost_minor": proposal.get("cost_minor", 0),
         "memory_reads": len(proposal["memory"]["retrieved"]),
         "compute_runs": register["compute_runs"],
         "statistical_trials": register["statistical_trials"],
@@ -406,6 +422,7 @@ def _outcome(sel, journal, outcome, timing, barrier):
         "threshold": seal.get("threshold"),
         "proposals": proposal["proposals"],
         "memory": proposal["memory"],
+        **({"decision": proposal["decision"]} if "decision" in proposal else {}),
         "selection": _digest(sel),
         "barrier": _digest(barrier),
         "ledger": _digest(register),
@@ -462,13 +479,24 @@ class Benchmark:
         try:
             report = self._drive(exp, series, write=True)
             self._confirm(exp)
-            _write(self.root / "receipt.json", {"digest": _digest(report), "experiment": exp["id"]})
+            record = {"digest": _digest(report), "experiment": exp["id"]}
+            del report
+            # Reconstruct every persisted result and verify its provenance before
+            # declaring completion. A failed first readback consumes this workspace.
+            verified_exp, verified_series = self._design()
+            self._confirm(verified_exp)
+            verified = self._drive(verified_exp, verified_series, write=False)
+            self._confirm(exp)
+            if _digest(verified) != record["digest"] or _path(self.root, "stopped.json").exists():
+                raise ValueError("benchmark changed before verified completion")
+            _write(self.root / "receipt.json", record)
+            _verify(_path(self.root, "receipt.json"), record)
         except Exception as exc:
             _write(
                 self.root / "stopped.json", {"experiment": exp["id"], "reason": type(exc).__name__}
             )
             raise
-        return self.read()  # Verify the complete persisted register before returning.
+        return verified
 
     def read(self):
         exp, series = self._design()
@@ -507,6 +535,13 @@ class Benchmark:
             "identical_statistics": summarize(lanes["identical"], controls=checks),
         }
 
+    def _proposal(self, ctx, lane, location, *, write):
+        response = propose(**ctx) if write else _read(_path(location, "selection.json"))["proposal"]
+        validate_proposals(response, arm=ctx["arm"], space=ctx["space"], identical=ctx["identical"])
+        if _encode(response) != _encode(benchmark_proposals.propose(**ctx)):
+            raise ValueError("proposal differs from preregistered policy")
+        return response
+
     def _block(self, exp, lane, i, parts, blocks, *, write):
         root = _path(self.root, lane, i)
         selections, journals, times = {}, {}, {}
@@ -528,18 +563,13 @@ class Benchmark:
                     db = _path(prior, "trials.db")
                     if (
                         not db.is_file()
-                        or _digest(TrialLedger(db).export(row["protocol_id"])) != row["ledger"]
+                        or _digest(_ReadLedger(db).export(row["protocol_id"])) != row["ledger"]
                     ):
                         raise ValueError("stale research history")
                 memory = _history(blocks, _digest([exp["id"], lane, arm]))
             retrieval = perf_counter_ns() - start[1] if memory else 0
             ctx = _context(self.plan, exp["id"], lane, i, arm, parts["train"], memory)
-            response = propose(**ctx) if write else _read(location / "selection.json")["proposal"]
-            validate_proposals(
-                response, arm=arm, space=study.search_bps, identical=lane == "identical"
-            )
-            if _encode(response) != _encode(benchmark_proposals.propose(**ctx)):
-                raise ValueError("proposal differs from preregistered policy")
+            response = self._proposal(ctx, lane, location, write=write)
             protocol = _protocol(exp["manifest"], ctx, response, lane)
             journal = journals[arm] = _Attempts(
                 _path(location, "trials.db"),
