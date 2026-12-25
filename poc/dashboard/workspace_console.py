@@ -16,6 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from poc.dashboard.missions import _local
 from poc.dashboard.model_access import Access, model_service
 from poc.dashboard.model_config_service import MODEL_CONFIG_PATH
+from poc.dashboard.t35_views import reports as t35_reports
 from poc.dashboard.workspace_library import Library, require_admin
 from poc.model_gateway._x02_loopback import offline
 from poc.model_gateway.connection_check import ConfigChanged, check_offline
@@ -393,6 +394,12 @@ def create_workspace(root, *, dist=None, runner=None, installer=None, verifier=N
     @app.get(_API + "/strategies")
     def mine(user=identity):
         return library.list_strategies(user)
+
+    @app.get(_API + "/t35-reports")
+    def personal_reports(request: Request, user=identity):
+        if request.query_params:
+            raise HTTPException(400, "个人报告不接受查询参数")
+        return {"items": t35_reports(library, user["id"])}
 
     @app.get(_API + "/strategies/{sid}")
     def detail(sid: str, user=identity):

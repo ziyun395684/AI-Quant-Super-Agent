@@ -163,7 +163,7 @@ def _model(folder, uid):
 
 
 def _research_operator(root, owner):
-    if Path(sys.argv[0]).name not in ("t18_stock.py", "t28_research.py"):
+    if Path(sys.argv[0]).name not in ("t18_stock.py", "t28_research.py", "t35_stock.py"):
         return False
     from scripts.t18_access import can_inspect
 

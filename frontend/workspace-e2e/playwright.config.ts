@@ -8,9 +8,12 @@ if (!run || !Number.isInteger(port) || port < 1024 || port > 65535) {
 }
 
 export default defineConfig({
-  testDir: '.', testMatch: process.env.AQS_BROWSER_VERIFY === '1' ? 'verify.spec.ts'
+  testDir: '.', testMatch: process.env.AQS_BROWSER_T35 === '1' ? 't35.spec.ts'
+    : process.env.AQS_BROWSER_VERIFY === '1' ? 'verify.spec.ts'
     : process.env.AQS_BROWSER_UNIFIED === '1' ? 'unified.spec.ts'
     : process.env.AQS_BROWSER_ACCESS === '1' ? 'access.spec.ts' : 'accounts.spec.ts',
+  ...(process.env.AQS_BROWSER_T35 === 'regression'
+    ? { grep: /独立界面在切换账户|本机合成研究归档|合成用量持久累加/ } : {}),
   workers: 1, retries: 0, timeout: 240000,
   outputDir: resolve(run, 'playwright'),
   reporter: [['list'], ['junit', { outputFile: resolve(run, 'browser.xml') }]],

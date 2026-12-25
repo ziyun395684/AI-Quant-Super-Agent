@@ -173,6 +173,33 @@ tr:hover td { background: #13273a; }
 .score b { display: block; font-size: clamp(1.3rem, 2.1vw, 2rem); }
 .details { grid-template-columns: repeat(2,minmax(0,1fr)); margin-top: 1rem; }
 .details article:has(pre):first-child { grid-column: 1 / -1; }
+.t35-report {
+  margin-bottom: 1.3rem; padding: clamp(1rem, 1.8vw, 1.55rem);
+  background: linear-gradient(117deg, #102d3a, #101f30 68%); border-color: #285161;
+}
+.t35-heading, .t35-usage { display: flex; flex-wrap: wrap; align-items: center; gap: .45rem 1rem; }
+.t35-heading h2 { font-size: 1.25rem; }
+.t35-heading small { margin-inline-start: auto; }
+.t35-status { margin-top: .45rem; color: #c5d9e4; font-size: .9rem; }
+.t35-rounds { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(24rem,100%),1fr)); gap: 1rem; margin: 1rem 0; }
+.t35-round { background: #0b1928; padding: 1rem 1.15rem; }
+.t35-round h3 { display: flex; justify-content: space-between; align-items: center; font-size: 1rem; margin: 0; }
+.t35-round h3 span { font-size: .88rem; color: var(--accent); font-weight: 500; }
+.t35-round dl { grid-template-columns: repeat(3,minmax(0,1fr)); gap: .65rem .8rem; margin: .6rem 0 0; }
+.t35-round dt { font-size: .82rem; }
+.t35-round dd { font-weight: 550; }
+.t35-round dl > div:nth-child(-n+3) { border-bottom: 1px solid var(--line); padding-bottom: .65rem; }
+.t35-round dl > div:nth-child(-n+3) dd { font-size: clamp(1.13rem, 1.5vw, 1.48rem); }
+.t35-usage { gap: .35rem 1.65rem; color: #adc5d7; font-size: .92rem; overflow-wrap: anywhere; }
+.t35-usage b { color: #edf5fa; font-weight: 550; margin-left: .25rem; }
+.t35-report details { color: var(--muted); margin-top: .75rem; font-size: .84rem; overflow-wrap: anywhere; }
+.t35-report summary { cursor: pointer; }
+.t35-report code { color: #d2e2ee; }
+@media (max-width: 500px) {
+  .t35-heading small { margin-inline-start: 0; }
+  .t35-round { padding: .85rem; }
+  .t35-round dl { gap: .55rem .38rem; }
+}
 pre, textarea[name=code] {
   margin: .7rem 0 0; white-space: pre-wrap; overflow-wrap: anywhere;
   font: .94rem/1.7 "Cascadia Code", Consolas, "Microsoft YaHei", monospace; color: #d2e2ee;

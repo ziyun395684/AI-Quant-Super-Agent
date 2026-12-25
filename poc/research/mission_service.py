@@ -243,8 +243,9 @@ class MissionService:
         self._stock_experiment = stock_experiment
         if stock_experiment is not None:
             from poc.research.t18_mission import StockExperiment
+            from poc.research.t35_mission import EnhancedExperiment
 
-            if (type(stock_experiment) is not StockExperiment or scopes
+            if (type(stock_experiment) not in (StockExperiment, EnhancedExperiment) or scopes
                     or worker_guard is not None or pipeline != "AUTONOMOUS_V2"):
                 raise MissionServiceError("invalid stock host")
         if len({scope.refs for scope in scopes}) != len(scopes):

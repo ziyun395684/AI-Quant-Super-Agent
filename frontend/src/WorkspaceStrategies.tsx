@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { PersonalReports } from './T35Report';
 import {
   displayTime, message, metric, sourceName, useReading, type Detail, type Draft,
   type Metrics, type Session, type Summary,
@@ -43,6 +44,7 @@ export function Board({ session, admin, owner, open, create }: Selection) {
   const [threshold, setThreshold] = useState({ returnPct: '', drawdownPct: '', sharpe: '' });
   const [error, setError] = useState('');
   const [running, setRunning] = useState(false);
+  const [reportVersion, setReportVersion] = useState(0);
   const active = useRef<AbortController | null>(null);
   useEffect(() => () => active.current?.abort(), []);
 
@@ -90,7 +92,7 @@ export function Board({ session, admin, owner, open, create }: Selection) {
         <h1>{title}</h1></div>
       <div className="buttons">
         <button disabled={running || (!result.data && !result.error)} onClick={() => {
-          setChosen([]); setError(''); result.refresh();
+          setChosen([]); setError(''); result.refresh(); setReportVersion(v => v + 1);
         }}>刷新列表</button>
         {!admin && <>
           <button disabled={running} onClick={synthetic}>运行合成研究</button>
@@ -99,8 +101,9 @@ export function Board({ session, admin, owner, open, create }: Selection) {
       </div>
     </div>
     <p className="muted">{admin ? '仅查看全平台已保存记录。按来源分别排序，跨账号访问会留痕。'
-      : '可保存策略文本或运行固定合成研究。超级管理员有权查看研究记录。'}
+      : '可保存策略文本或运行固定合成研究。超级管理员有权查看这两类记录。'}
       手动录入的指标未经核验，合成结果不代表真实收益。</p>
+    {!admin && <PersonalReports session={session} key={reportVersion}/>}
     {running && <p className="notice" role="status">正在运行本机合成研究。离开页面不会终止已提交任务，请勿重复发起。</p>}
     {(result.error || error) && <p role="alert">{result.error || error}</p>}
     {!result.data && !result.error && <p role="status">正在读取策略…</p>}

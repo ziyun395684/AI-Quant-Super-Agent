@@ -89,6 +89,7 @@ class _EstimatedGate(CallGate):
 
 class Gateway:
     task = "T18"
+    mission_id = ID
     input_limit = p.INPUT
     output_limit = p.OUTPUT
 
@@ -129,7 +130,7 @@ class Gateway:
         p.require("reuse" not in self.manifest or n == 2, "sealed")
         raw = comparison.envelope(role, pool, feedback, attempt == 2)
         req = CallRequest(
-            ID,
+            self.mission_id,
             f"r{n}",
             "stock",
             role,

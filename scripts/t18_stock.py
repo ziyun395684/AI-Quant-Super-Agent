@@ -331,6 +331,7 @@ def build_plan(root, owner, start, peer):
 
 class Station:
     data_root = DATA
+    market_data = history
     task = "T18"
     mission_id = ID
     service_id = SERVICE
@@ -412,7 +413,7 @@ class Station:
 
     def verify_input(self, n, role, rows, category):
         plan = self.manifest["history"]
-        expected = history.candidates(DATA, plan, n)
+        expected = self.market_data.candidates(self.data_root, plan, n)
         if role != "A00":
             pick = p.validate("A00", self.read(f"r{n}-A00"), expected)
             chosen = [row for row in expected if row["id"] == pick["selected"]]

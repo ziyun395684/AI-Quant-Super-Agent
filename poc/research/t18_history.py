@@ -365,6 +365,11 @@ def _account(result, bars, warmup):
 
 def evaluate(data_root: Path, plan: dict, round_no: int, candidate_id: str, spec: dict) -> dict:
     """Run the caller's sealed specification once. Never search, retry, or substitute."""
+    window, members = _window(data_root, plan, round_no)
+    return _evaluate(plan, round_no, candidate_id, spec, window, members, _TRAIN)
+
+
+def _evaluate(plan, round_no, candidate_id, spec, window, members, minimum):
     _require(type(spec) is dict, "expected a frozen strategy object")
     strategy = ss.compile_strategy_spec(spec)
     _require(
@@ -374,11 +379,10 @@ def evaluate(data_root: Path, plan: dict, round_no: int, candidate_id: str, spec
         and strategy.spec["risk_ref"] in runtime.APPROVED_RISK_REFS,
         "wrong strategy contract",
     )
-    window, members = _window(data_root, plan, round_no)
     _require(type(candidate_id) is str and candidate_id in members, "unknown candidate")
     member = members[candidate_id]
     warmup = strategy.requires_bars - 1
-    earlier = _train(member, window)
+    earlier = _bars(member, window["train_start"], window["train_end"], minimum)
     _require(warmup <= len(earlier), "inadequate training history")
     test = _bars(member, window["test_start"], window["test_end"], _TEST)
     # Exactly N-1 training bars make the first available signal the first test close.
