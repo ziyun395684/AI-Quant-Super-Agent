@@ -30,7 +30,7 @@ from poc.model_gateway.research_roles import _encode, _load
 from poc.model_gateway.x02_execution_review import ReviewWindow, candidate, review_frozen
 from poc.model_gateway.x02_preparation import receive_delivery
 from poc.model_gateway.x02_protocol import digest
-from poc.model_gateway.x02_registration import instant, require
+from poc.model_gateway.x02_registration import instant, request_for, require
 from poc.model_gateway.x02_relay import MODE
 from poc.model_gateway.x02_signatures import verify_document
 from scripts import t12_attended_workspace as attended
@@ -548,11 +548,84 @@ def _withdraw(folder, vols, draft):
     return {"control": status["control"], "retry": False}
 
 
+def _unknown_result():
+    # UNKNOWN is an unresolved exposure. It never proves acceptance or a zero bill.
+    return {
+        "state": "UNKNOWN",
+        "outcome": "UNKNOWN",
+        "control": "STOPPED",
+        "usage": "RECORDED",
+        "reserved_fen": 1,
+        "actual_minor": None,
+        "estimated_micro_fen": None,
+        "input_tokens": None,
+        "output_tokens": None,
+        "cache_hit_tokens": None,
+        "cache_miss_tokens": None,
+        "retry": False,
+    }
+
+
+def _record_unknown(root, folder, reg, vols, draft, result, state):
+    """Project the stopped host's independently verified unknown event, never dispatch."""
+    submitted = ui.read_user(folder / "submitted.dpapi")
+    pending = submitted["pending"]
+    r = draft["registry"]
+    require(
+        _encode(draft) == _encode(submitted["plan"])
+        and digest(_encode(draft)) == pending["plan_digest"]
+        and pending["approval_id"] == state["approval_id"]
+        and state["phase"] == "CLAIMED"
+        and state["fence"] == 2
+        and r["account_id"] == reg["owner"]
+        and r["keys"] == {"requester": reg["anchor"]["requester"], "system": reg["system"]}
+        and r["source"] == relay.LIVE
+        and r["limit_fen"] == 1
+        and result
+        == {
+            "state": "UNKNOWN",
+            "outcome": "UNKNOWN",
+            "source": relay.LIVE,
+            "actual_minor": None,
+            "metering": "PROVIDER_USAGE",
+            "intent": request_for(draft).intent_key,
+        }
+    )
+    month = dict(draft["request"]["scopes"])["global_monthly"]
+    with ws._reader(root / "library.sqlite3", {"personal_model_holds"}) as db:
+        require(
+            db.execute(
+                "SELECT fen FROM personal_model_holds WHERE run=? AND owner=? AND month=?",
+                (draft["run"], reg["owner"], month),
+            ).fetchall()
+            == [(1,)]
+        )
+    delivery = _host("receipt", vols)
+    event = delivery["usage"]
+    require(
+        event["event_id"] == draft["run"]
+        and event["owner"] == reg["owner"]
+        and event["source"] == relay.LIVE
+        and _encode(event["rates"]) == _encode(r["rates"])
+        and all(event[k] is None for k in ("input_tokens", "output_tokens", "hit", "miss"))
+    )
+    signed = bytes.fromhex(_worker("usage", vols, reg["anchor"], delivery))
+    require(verify_document(signed, reg["system"], "usage") == delivery)
+    # A prior interruption after the database commit can leave only the marker missing.
+    # receive_delivery verifies the same signed event and rejects conflicting records.
+    require(type(receive_delivery(root, signed, trusted_plan=draft)) is bool)
+    output = _unknown_result()
+    ui.private_write(folder / "result.dpapi", output)
+    return output
+
+
 def _archive(root, folder, reg, vols, draft, result):
     global STAGE
     STAGE = "reconcile"
     state = _host("status", vols)
     require(state["control"] == "STOPPED" and state["run"] == draft["run"])
+    if result["state"] == "UNKNOWN":
+        return _record_unknown(root, folder, reg, vols, draft, result, state)
     require(result["state"] == "SETTLED" and state["phase"] == "CLAIMED")
     delivery = _host("receipt", vols)
     event = delivery["usage"]
@@ -728,8 +801,8 @@ def _run(action):
     STAGE = "precheck"
     if action == "tls":
         return probe()
-    require(action in ("install", "precheck", "run", "stop", "result"))
-    if action in ("install", "precheck"):
+    require(action in ("install", "precheck", "run", "stop", "result", "reconcile-unknown"))
+    if action in ("install", "precheck", "reconcile-unknown"):
         require(os.getenv("AQS_PROFILE") == "LAB_OFFLINE" and os.getenv("LAB_OFFLINE") == "1")
     if action == "run":
         STAGE = "terminal"
@@ -746,6 +819,9 @@ def _run(action):
         # Never print private paths, owner IDs or account material.
         if (folder / "result.dpapi").is_file():
             data = ui.read_user(folder / "result.dpapi")
+            if data.get("state") == "UNKNOWN":
+                require(_encode(data) == _encode(_unknown_result()))
+                return data
             return {
                 k: data[k]
                 for k in (
@@ -776,12 +852,36 @@ def _run(action):
     _engine(HOST, ISSUER)
     STAGE = "account"
     owner, pins, receipt = _owner(root)
-    if action in ("install", "precheck"):
+    if action in ("install", "precheck", "reconcile-unknown"):
         _verify_binding(root, owner, pins)
     if action == "install":
         STAGE = "register"
         return _provision(root, owner, receipt, folder)
     STAGE = "installed"
+    if action == "reconcile-unknown":
+        # Local accounting only. This route cannot initialize, approve or start a run.
+        ws._root(folder)
+        require(
+            {p.name for p in folder.iterdir()}
+            == {
+                k + ".dpapi"
+                for k in (
+                    "deployment",
+                    "requester",
+                    "draft",
+                    "consent",
+                    "submitted",
+                    "observations",
+                    "response",
+                )
+            }
+        )
+        reg, vols = _deployment(folder, owner, receipt, resume=True)
+        _audit(vols)
+        result = ui.read_user(folder / "response.dpapi")
+        require(result["state"] == "UNKNOWN")
+        draft = ui.read_user(folder / "submitted.dpapi")["plan"]
+        return _archive(root, folder, reg, vols, draft, result)
     reg, vols = _deployment(folder, owner, receipt)
     if action == "precheck":
         return _readonly(root, owner, pins, receipt, folder, reg, vols)
@@ -800,7 +900,7 @@ def main():
         action = sys.argv[1]
         output = _run(action)
         _status(output)
-        if action in ("run", "result"):
+        if action in ("run", "result", "reconcile-unknown"):
             return (
                 0
                 if output.get("outcome") == "VALID_ROLE" and output.get("usage") == "RECORDED"

@@ -85,7 +85,8 @@ def _balance(db, owner, limit, month):
         """SELECT COALESCE(SUM(h.fen),0) FROM personal_model_holds h
         WHERE h.owner=? AND h.month=? AND NOT EXISTS
         (SELECT 1 FROM model_usage m WHERE m.ownerId=h.owner AND m.eventId=h.run
-        AND m.source='CONTROLLED_HOST' AND substr(m.day,1,7)=h.month)""",
+        AND m.source='CONTROLLED_HOST' AND substr(m.day,1,7)=h.month
+        AND m.estimatedMicroFen IS NOT NULL)""",
         (owner, month),
     ).fetchone()[0]
     used = (spent + 999999) // 1000000
