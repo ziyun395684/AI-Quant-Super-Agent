@@ -1,5 +1,11 @@
 # AI Quant Super Agent — 开发接管检查点
 
+## 2026-12-25 T12 本机 Host.2 已登记，待本人确认
+
+本机工程阶段通过，T12 REAL 仍为 WAIT_EXT。最新 [实机预检](../artifacts/v33/T12/exec-261225-0840/main/register-host2.json) 为 AWAITING_OWNER，原 A02 与个人余额已核实，执行身份已分别登记。未发送真实模型请求，费用与预留均为零。不得再次初始化签署身份或沿用过期授权。
+
+下一项仍是 T12。仅由本人操作 [T12-Verify.cmd](../scripts/T12-Verify.cmd)，限一次 A02 合成请求，上限 0.01 元。关闭或撤销后保留账本，费用不明不重发。详见[操作与回滚](T12-CONTROLLED-HOST.md)、[本机报告](../artifacts/v33/T12/exec-261225-0840/FINAL.md)。
+
 ## 最新接管检查点（2026-12-25 T12 受控执行准备）
 
 - develop 基线 `609a44de`。本次本地工程去重 288 项通过，含费用并发修复和跨月未决。独立核验接口仅接收受保护服务端参数。部署方必须固定批准起点和额度，禁止用滚动窗口或旧的无窗口接口签发。见[验收记录](../artifacts/v33/T12/plan-261225-0054/FINAL.md)及[运行边界](T12-CONTROLLED-HOST.md)。

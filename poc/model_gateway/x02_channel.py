@@ -111,6 +111,16 @@ def open_channel(target: ProbeTarget, timeout: float) -> HTTPConnection:
         )
         deadline = time.monotonic() + timeout
         url = urlsplit(target.base_url)
+        relay = os.getenv("AQS_T12_RELAY")
+        if relay is not None:
+            from poc.model_gateway.x02_relay import MODE, PinnedTLS
+
+            _require(
+                relay == MODE
+                and target.source == "CONTROLLED_HOST"
+                and target.basis == USAGE_BASIS
+                and target.timeout <= 30
+            )
         if target.source == "TEST_TRANSPORT":
             port = url.port
             _require(
@@ -134,7 +144,10 @@ def open_channel(target: ProbeTarget, timeout: float) -> HTTPConnection:
             context = _tls_context()
             channel = HTTPSConnection(url.hostname, 443, timeout=timeout, context=context)
         channel.auto_open = False
-        channel.sock = _dial(target.peer, channel.port, deadline, context, channel.host)
+        if relay is not None:
+            channel.sock = PinnedTLS(context, target.peer, deadline)
+        else:
+            channel.sock = _dial(target.peer, channel.port, deadline, context, channel.host)
         target.verify_channel(channel)
         return channel
     except (OSError, RuntimeError, ValueError, TypeError, OverflowError):

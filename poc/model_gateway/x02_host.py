@@ -209,6 +209,21 @@ class ProbeTarget:
         _require(type(channel) is (HTTPSConnection if secure else HTTPConnection))
         _require(not channel._tunnel_host and channel.host == url.hostname and channel.port == port)
         sock = channel.sock
+        if "AQS_T12_RELAY" in os.environ:
+            from poc.model_gateway.x02_relay import LIVE, MODE, PinnedTLS
+
+            _require(
+                os.environ["AQS_T12_RELAY"] == MODE
+                and os.getenv("AQS_PROFILE") == self.source == LIVE
+                and self.basis == USAGE_BASIS
+                and self.base_url in FLASH_BASES
+                and secure
+                and port == 443
+                and type(sock) is PinnedTLS
+                and not channel.auto_open
+            )
+            sock.verify(self.peer)
+            return url.path + "/chat/completions"
         _require(sock is not None and sock.getpeername()[:2] == (self.peer, port))
         if secure:
             _require(

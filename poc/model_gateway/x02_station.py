@@ -168,7 +168,7 @@ def _revoke(host, layout):
     revoked = host.stop()
     if (
         host.plan["schema"] != USER_SCHEMA
-        or host.record["phase"] != "PENDING"
+        or host.record["phase"] not in ("PENDING", "READY")
         or revoked["control"] != "STOPPING"
     ):
         return revoked
