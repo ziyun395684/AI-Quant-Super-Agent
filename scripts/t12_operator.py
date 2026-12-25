@@ -30,6 +30,7 @@ from poc.model_gateway.research_roles import _encode, _load
 from poc.model_gateway.x02_execution_review import ReviewWindow, candidate, review_frozen
 from poc.model_gateway.x02_preparation import receive_delivery
 from poc.model_gateway.x02_protocol import digest
+from poc.model_gateway.x02_provider import DIAGNOSTICS
 from poc.model_gateway.x02_registration import instant, request_for, require
 from poc.model_gateway.x02_relay import MODE
 from poc.model_gateway.x02_signatures import verify_document
@@ -548,6 +549,14 @@ def _withdraw(folder, vols, draft):
     return {"control": status["control"], "retry": False}
 
 
+def _diagnostic(result):
+    if "diagnostic" not in result:
+        return {}
+    step = result["diagnostic"]
+    require(type(step) is str and step in DIAGNOSTICS)
+    return {"diagnostic": step}
+
+
 def _unknown_result():
     # UNKNOWN is an unresolved exposure. It never proves acceptance or a zero bill.
     return {
@@ -566,8 +575,8 @@ def _unknown_result():
     }
 
 
-def _record_unknown(root, folder, reg, vols, draft, result, state):
-    """Project the stopped host's independently verified unknown event, never dispatch."""
+def _verify_submission(root, folder, reg, draft, result, state):
+    """Require the original approval, account, stop fence and one-fen hold."""
     submitted = ui.read_user(folder / "submitted.dpapi")
     pending = submitted["pending"]
     r = draft["registry"]
@@ -581,15 +590,10 @@ def _record_unknown(root, folder, reg, vols, draft, result, state):
         and r["keys"] == {"requester": reg["anchor"]["requester"], "system": reg["system"]}
         and r["source"] == relay.LIVE
         and r["limit_fen"] == 1
-        and result
-        == {
-            "state": "UNKNOWN",
-            "outcome": "UNKNOWN",
-            "source": relay.LIVE,
-            "actual_minor": None,
-            "metering": "PROVIDER_USAGE",
-            "intent": request_for(draft).intent_key,
-        }
+        and result["source"] == relay.LIVE
+        and result["actual_minor"] is None
+        and result["metering"] == "PROVIDER_USAGE"
+        and result["intent"] == request_for(draft).intent_key
     )
     month = dict(draft["request"]["scopes"])["global_monthly"]
     with ws._reader(root / "library.sqlite3", {"personal_model_holds"}) as db:
@@ -600,6 +604,24 @@ def _record_unknown(root, folder, reg, vols, draft, result, state):
             ).fetchall()
             == [(1,)]
         )
+
+
+def _record_unknown(root, folder, reg, vols, draft, result, state):
+    """Project the stopped host's independently verified unknown event, never dispatch."""
+    _verify_submission(root, folder, reg, draft, result, state)
+    require(
+        result
+        == {
+            "state": "UNKNOWN",
+            "outcome": "UNKNOWN",
+            "source": relay.LIVE,
+            "actual_minor": None,
+            "metering": "PROVIDER_USAGE",
+            "intent": request_for(draft).intent_key,
+            **_diagnostic(result),
+        }
+    )
+    r = draft["registry"]
     delivery = _host("receipt", vols)
     event = delivery["usage"]
     require(
@@ -614,16 +636,19 @@ def _record_unknown(root, folder, reg, vols, draft, result, state):
     # A prior interruption after the database commit can leave only the marker missing.
     # receive_delivery verifies the same signed event and rejects conflicting records.
     require(type(receive_delivery(root, signed, trusted_plan=draft)) is bool)
-    output = _unknown_result()
+    output = {**_unknown_result(), **_diagnostic(result)}
     ui.private_write(folder / "result.dpapi", output)
     return output
 
 
-def _archive(root, folder, reg, vols, draft, result):
+def _archive(root, folder, reg, vols, draft, result, *, recover_settled=False):
     global STAGE
     STAGE = "reconcile"
     state = _host("status", vols)
     require(state["control"] == "STOPPED" and state["run"] == draft["run"])
+    if recover_settled:
+        require(result["state"] == "SETTLED")
+        _verify_submission(root, folder, reg, draft, result, state)
     if result["state"] == "UNKNOWN":
         return _record_unknown(root, folder, reg, vols, draft, result, state)
     require(result["state"] == "SETTLED" and state["phase"] == "CLAIMED")
@@ -639,9 +664,23 @@ def _archive(root, folder, reg, vols, draft, result):
         result["estimated_micro_fen"]
         == rates.micro_fen(event["hit"], event["miss"], event["output_tokens"])
     )
+    if recover_settled:
+        # Read the final counters before asking for the recorded proof. A missing,
+        # in-flight or UNKNOWN receipt must never enter the recovery command.
+        require(
+            event["event_id"] == draft["run"]
+            and event["owner"] == reg["owner"]
+            and event["source"] == relay.LIVE
+            and _encode(event["rates"]) == _encode(draft["registry"]["rates"])
+            and result["outcome"] in ("VALID_ROLE", "INVALID_ROLE")
+            and _encode(_host("recover", vols)) == _encode(result)
+        )
     signed = bytes.fromhex(_worker("usage", vols, reg["anchor"], delivery))
     require(verify_document(signed, reg["system"], "usage") == delivery)
-    require(receive_delivery(root, signed, trusted_plan=draft))
+    # False means the exact signed event was committed before a marker failure.
+    # Conflicting events are rejected inside record_usage.
+    inserted = receive_delivery(root, signed, trusted_plan=draft)
+    require(inserted is True or (recover_settled and inserted is False))
     output = {
         k: result[k]
         for k in (
@@ -796,13 +835,16 @@ def _readonly(root, owner, pins, receipt, folder, reg, vols):
     }
 
 
+_RECONCILE = {"reconcile-unknown": "UNKNOWN", "reconcile-settled": "SETTLED"}
+
+
 def _run(action):
     global STAGE
     STAGE = "precheck"
     if action == "tls":
         return probe()
-    require(action in ("install", "precheck", "run", "stop", "result", "reconcile-unknown"))
-    if action in ("install", "precheck", "reconcile-unknown"):
+    require(action in ("install", "precheck", "run", "stop", "result", *_RECONCILE))
+    if action in ("install", "precheck", *_RECONCILE):
         require(os.getenv("AQS_PROFILE") == "LAB_OFFLINE" and os.getenv("LAB_OFFLINE") == "1")
     if action == "run":
         STAGE = "terminal"
@@ -820,7 +862,8 @@ def _run(action):
         if (folder / "result.dpapi").is_file():
             data = ui.read_user(folder / "result.dpapi")
             if data.get("state") == "UNKNOWN":
-                require(_encode(data) == _encode(_unknown_result()))
+                expected = {**_unknown_result(), **_diagnostic(data)}
+                require(_encode(data) == _encode(expected))
                 return data
             return {
                 k: data[k]
@@ -852,13 +895,13 @@ def _run(action):
     _engine(HOST, ISSUER)
     STAGE = "account"
     owner, pins, receipt = _owner(root)
-    if action in ("install", "precheck", "reconcile-unknown"):
+    if action in ("install", "precheck", *_RECONCILE):
         _verify_binding(root, owner, pins)
     if action == "install":
         STAGE = "register"
         return _provision(root, owner, receipt, folder)
     STAGE = "installed"
-    if action == "reconcile-unknown":
+    if action in _RECONCILE:
         # Local accounting only. This route cannot initialize, approve or start a run.
         ws._root(folder)
         require(
@@ -879,9 +922,11 @@ def _run(action):
         reg, vols = _deployment(folder, owner, receipt, resume=True)
         _audit(vols)
         result = ui.read_user(folder / "response.dpapi")
-        require(result["state"] == "UNKNOWN")
+        require(result["state"] == _RECONCILE[action])
         draft = ui.read_user(folder / "submitted.dpapi")["plan"]
-        return _archive(root, folder, reg, vols, draft, result)
+        return _archive(
+            root, folder, reg, vols, draft, result, recover_settled=action == "reconcile-settled"
+        )
     reg, vols = _deployment(folder, owner, receipt)
     if action == "precheck":
         return _readonly(root, owner, pins, receipt, folder, reg, vols)
@@ -892,15 +937,59 @@ def _run(action):
         return _execute(root, owner, pins, receipt, folder, reg, vols)
 
 
+_EXPLANATIONS = {
+    "AUTHORIZATION": "发送前的授权或配置复核未通过",
+    "CHANNEL": "受限连接或 TLS 校验未完成",
+    "CREDENTIAL": "受控宿主未能取用已登记凭据",
+    "SEND": "请求准备或写入未完成",
+    "RECEIVE": "未收到完整的 HTTP 响应头",
+    "HTTP_AUTH": "接口拒绝认证或访问权限（401 或 403）",
+    "HTTP_BUDGET": "接口返回 402，请核对服务商账户状态",
+    "HTTP_LIMIT": "接口限制请求频率（429）",
+    "HTTP_REQUEST": "接口拒绝请求参数（400 或 422）",
+    "HTTP_REDIRECT": "接口要求跳转，已拒绝跟随",
+    "HTTP_SERVICE": "服务端返回 5xx 错误",
+    "HTTP_OTHER": "接口返回非预期 HTTP 状态",
+    "HTTP_BODY": "响应头或正文不符合传输要求",
+    "RESPONSE_JSON": "回复格式或服务标识校验未通过",
+    "MODEL": "返回的模型与授权计划不匹配",
+    "USAGE": "用量数据缺失或与计划不符",
+    "COMPLETION": "回复结构或结束标记校验未通过",
+    "RECEIPT": "本机回执核验未完成",
+}
+
+
+def _report(data):
+    """Human-readable projection of the local receipt, never a second dispatch."""
+    if data["state"] == "NO_VERIFIED_RESULT":
+        return "暂无已核验的结果。请保留窗口状态，勿重复发起。"
+    if data["state"] == "UNKNOWN":
+        reason = _EXPLANATIONS.get(data.get("diagnostic"), "本次未记录具体失败步骤")
+        return f"A02 已停止。{reason}。\n用量和实际费用未知，保留原预留。请勿重发或重新配置。"
+    require(
+        data["state"] == "SETTLED"
+        and data["control"] == "STOPPED"
+        and data["usage"] == "RECORDED"
+        and data["outcome"] in ("VALID_ROLE", "INVALID_ROLE")
+    )
+    label = "角色回复有效" if data["outcome"] == "VALID_ROLE" else "角色回复未通过校验"
+    incoming, outgoing = data["input_tokens"], data["output_tokens"]
+    require(all(type(n) is int and n >= 0 for n in (incoming, outgoing)))
+    return f"A02 已停止，{label}。输入 {incoming} Token，输出 {outgoing} Token。用量已记入原账号。"
+
+
 def main():
     try:
         require(
             len(sys.argv) == 2 and os.name == "nt" and sys.flags.isolated and not sys.flags.optimize
         )
         action = sys.argv[1]
-        output = _run(action)
-        _status(output)
-        if action in ("run", "result", "reconcile-unknown"):
+        output = _run("result" if action == "report" else action)
+        if action == "report":
+            print(_report(output))
+        else:
+            _status(output)
+        if action in ("run", "result", "report", *_RECONCILE):
             return (
                 0
                 if output.get("outcome") == "VALID_ROLE" and output.get("usage") == "RECORDED"

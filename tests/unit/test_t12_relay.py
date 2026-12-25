@@ -72,7 +72,8 @@ def test_v33_t12_parent_rejects_lab(monkeypatch):
 
 
 class FakeEndpoint:
-    def __init__(self, context, redirect):
+    def __init__(self, context, redirect, body=b"{}"):
+        self.body = body
         self.incoming, self.outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
         self.connection = context.wrap_bio(self.incoming, self.outgoing, server_side=True)
         self.inbound = b""
@@ -110,9 +111,11 @@ class FakeEndpoint:
         self.connection.write(
             b"HTTP/1.1 "
             + status
-            + b"\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n"
+            + b"\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: "
+            + str(len(self.body)).encode("ascii")
+            + b"\r\n\r\n"
         )
-        self.connection.write(b"{}")
+        self.connection.write(self.body)
 
     def close(self):
         self.closed = True

@@ -18,6 +18,7 @@ from contextlib import suppress
 
 from poc.model_gateway.call_gate import CallRejected
 from poc.model_gateway.research_roles import _load
+from poc.model_gateway.x02_provider import DIAGNOSTICS
 from poc.model_gateway.x02_relay import FRAME, HOST, LIMIT, LIVE, PROBE, STEPS, peer_bytes
 from scripts.t12_handshake import select_peer
 
@@ -96,6 +97,13 @@ def _result(line, code, profile, connected):
         and re.fullmatch("[0-9a-f]{64}", obj["intent"])
     )
     if code == 3:
+        if "diagnostic" in obj:
+            _require(
+                obj["state"] == "UNKNOWN"
+                and type(obj["diagnostic"]) is str
+                and obj["diagnostic"] in DIAGNOSTICS
+            )
+            fields.add("diagnostic")
         _require(
             set(obj) == fields
             and obj["state"] == obj["outcome"]

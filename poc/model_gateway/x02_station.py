@@ -14,6 +14,7 @@ from poc.model_gateway.x02_authority import Authority, worker_lock
 from poc.model_gateway.x02_channel import open_channel
 from poc.model_gateway.x02_host import USAGE_BASIS, ConfiguredProbe, read_final_usage
 from poc.model_gateway.x02_meter import SignedMeter
+from poc.model_gateway.x02_provider import DIAGNOSTICS
 from poc.model_gateway.x02_registration import (
     USER_SCHEMA,
     Layout,
@@ -63,7 +64,7 @@ def account_usage(*, lab_root: Path | None = None) -> UsageEvent:
         raise CallRejected("no verified account usage available") from None
 
 
-def _run(host: Authority, command: str) -> dict:
+def _run(host: Authority, command: str, *, diagnose=False) -> dict:
     host.verify()
     saved = host.record
     target = snapshot(host.plan)
@@ -137,7 +138,7 @@ def _run(host: Authority, command: str) -> dict:
         outcome = probe.run(req, recover=command == "recover")
         if account:
             outcome["metering"] = host.plan["user_authorization"]["metering"]
-        return {
+        projection = {
             k: outcome[k]
             for k in (
                 "state",
@@ -158,6 +159,16 @@ def _run(host: Authority, command: str) -> dict:
             )
             if k in outcome
         }
+        if (
+            diagnose
+            and account
+            and estimate_only
+            and command == "execute"
+            and outcome["state"] == "UNKNOWN"
+            and probe.diagnostic in DIAGNOSTICS
+        ):
+            projection["diagnostic"] = probe.diagnostic
+        return projection
     finally:
         host.busy = False
         host.close_permit()
@@ -189,7 +200,7 @@ def _revoke(host, layout):
         return revoked
 
 
-def _execute(command, lab_root):
+def _execute(command, lab_root, *, diagnose=False):
     require(command in COMMANDS)
     layout = Layout.locate(lab_root)
     layout.validate()
@@ -211,7 +222,7 @@ def _execute(command, lab_root):
                 # A crash before READY never granted a dispatch permit.
                 host.close_permit()
                 return {"state": "INCOMPLETE_APPROVAL", "retry": False}
-            return _run(host, command)
+            return _run(host, command, diagnose=diagnose)
         finally:
             host.engine.dispose()
 
@@ -221,10 +232,11 @@ def execute(
     *,
     lab_root: Path | None = None,
     usage_sink: Callable[[UsageEvent], object] | None = None,
+    diagnose: bool = False,
 ) -> dict:
     """Reject malformed or inaccessible local state without disclosing protected details."""
     try:
-        result = _execute(command, lab_root)
+        result = _execute(command, lab_root, diagnose=diagnose)
     except Exception:  # noqa: BLE001 - external service boundary, suppress protected input
         raise CallRejected(
             "T12 host declined the operation; check status before recovery"

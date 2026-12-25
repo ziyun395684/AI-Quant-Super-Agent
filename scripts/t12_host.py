@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 import sys
 from functools import partial
 from pathlib import Path
@@ -28,7 +29,12 @@ def main(argv=None):
 
         sink = partial(record_account_usage, args.lab_workspace)
     try:
-        result = execute(args.command, lab_root=args.lab_root, usage_sink=sink)
+        result = execute(
+            args.command,
+            lab_root=args.lab_root,
+            usage_sink=sink,
+            diagnose=os.getenv("AQS_T12_RELAY") == "STDIO_V1",
+        )
     except CallRejected:
         print(json.dumps({"operation": args.command, "state": "BLOCKED", "retry": False}))
         return 2

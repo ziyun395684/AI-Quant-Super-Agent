@@ -29,6 +29,54 @@ from poc.security.model_secret_store import validate_api_key
 
 _PATH = re.compile(r"(?:/[a-zA-Z0-9_-][a-zA-Z0-9._-]*)*/chat/completions")
 
+# The sole diagnostic vocabulary shared with the operator. No provider strings,
+# connection details, account identifiers or payload fragments cross this boundary.
+DIAGNOSTICS = frozenset(
+    {
+        "AUTHORIZATION",
+        "CHANNEL",
+        "CREDENTIAL",
+        "SEND",
+        "RECEIVE",
+        "HTTP_AUTH",
+        "HTTP_BUDGET",
+        "HTTP_LIMIT",
+        "HTTP_REQUEST",
+        "HTTP_REDIRECT",
+        "HTTP_SERVICE",
+        "HTTP_OTHER",
+        "HTTP_BODY",
+        "RESPONSE_JSON",
+        "MODEL",
+        "USAGE",
+        "COMPLETION",
+        "RECEIPT",
+    }
+)
+
+
+class ExchangeRejected(CallRejected):
+    def __init__(self, stage):
+        super().__init__("controlled A02 exchange unavailable")
+        self.stage = stage
+
+
+def _status_stage(status):
+    if status == 200:
+        return "HTTP_BODY"
+    if 300 <= status < 400:
+        return "HTTP_REDIRECT"
+    if 500 <= status < 600:
+        return "HTTP_SERVICE"
+    return {
+        400: "HTTP_REQUEST",
+        401: "HTTP_AUTH",
+        402: "HTTP_BUDGET",
+        403: "HTTP_AUTH",
+        422: "HTTP_REQUEST",
+        429: "HTTP_LIMIT",
+    }.get(status, "HTTP_OTHER")
+
 
 def _require(condition: object) -> None:
     if not condition:
@@ -68,6 +116,7 @@ def send_once(
     """Consume the supplied connection, including on invalid input or timeout."""
     started = time.monotonic()
     timer = None
+    stage = "SEND"
     try:
         sock = connection.sock
         _require(sock is not None and not connection._tunnel_host)
@@ -95,13 +144,15 @@ def send_once(
         timer = threading.Timer(remaining, expire)
         timer.start()
         connection.request("POST", path, raw, headers)
+        stage = "RECEIVE"
         with connection.getresponse() as response:
+            stage = _status_stage(response.status)
             reply = _read_json(response)
         _require(time.monotonic() - started < timeout_seconds)
         return reply
     except (HTTPException, OSError, KeyError, TypeError, ValueError, RuntimeError, OverflowError):
         # Neither an HTTP status line nor an exception from the socket is safe to log.
-        raise CallRejected("controlled A02 transport did not return a bounded reply") from None
+        raise ExchangeRejected(stage) from None
     finally:
         if timer is not None:
             timer.cancel()
@@ -152,6 +203,7 @@ def verify_reply(
     estimate_only: bool = False,
 ) -> dict:
     """Bind the exact wire reply to the host's meter, keeping invalid decisions billable."""
+    stage = "RESPONSE_JSON"
     try:
         _require(type(raw) is bytes and 0 < len(raw) <= RESPONSE_BYTES)
         _require(
@@ -162,13 +214,17 @@ def verify_reply(
         _require(request.role == "A02" and request.attempt == 1)
         _require(request.message_digest == digest(sent))
         obj = _load(raw)
-        _require(obj.pop("object") == "chat.completion" and obj.pop("model") == request.model)
+        _require(type(obj) is dict and obj.pop("object") == "chat.completion")
+        stage = "MODEL"
+        _require(obj.pop("model") == request.model)
+        stage = "RESPONSE_JSON"
         service_id = obj.pop("id")
         _require(re.fullmatch(r"[a-zA-Z0-9._:-]{1,96}", service_id))
         _require(_counter(obj.pop("created", 0), 2**63 - 1))
         for name in ("system_fingerprint", "service_tier"):
             value = obj.pop(name, None)
             _require(value is None or re.fullmatch(r"[a-zA-Z0-9._:-]{1,96}", value))
+        stage = "USAGE"
         usage = obj.pop("usage")
         binding = {
             "intent": request.intent_key,
@@ -200,6 +256,7 @@ def verify_reply(
             _require(flash_rates is None and request.endpoint != FLASH_ENDPOINT)
             _check_usage(usage, request, meter)
             facts = meter
+        stage = "COMPLETION"
         choices = obj.pop("choices")
         _require(not obj and type(choices) is list and len(choices) == 1)
         choice = choices[0]
@@ -213,6 +270,7 @@ def verify_reply(
         text = message.pop("content").encode()
         _require(not message and len(text) <= OUTPUT_BYTES and (not text or facts["output_tokens"]))
         if not estimate_only:
+            stage = "USAGE"
             _require(_counter(meter["actual_minor"], 2**63 - 1))
             _require(re.fullmatch("[A-Z0-9_]{1,64}", meter["charge_basis"]))
             _require(
@@ -227,6 +285,7 @@ def verify_reply(
                 }
             )
     except (
+        CallRejected,
         AttributeError,
         KeyError,
         IndexError,
@@ -234,7 +293,7 @@ def verify_reply(
         ValueError,
         RecursionError,
     ):
-        raise CallRejected("invalid A02 completion or independent meter") from None
+        raise ExchangeRejected(stage) from None
     try:
         decision = _decision(CONTEXT, text)
     except ResearchRoleRejected:

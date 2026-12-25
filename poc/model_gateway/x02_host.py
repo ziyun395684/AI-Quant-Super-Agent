@@ -46,7 +46,7 @@ from poc.model_gateway.flash_preflight import (
 from poc.model_gateway.research_roles import _encode, _load
 from poc.model_gateway.role_model_config import PROVIDER_PRESETS, RoleModelConfigService
 from poc.model_gateway.x02_protocol import CONTEXT, INPUT_BYTES, build_request, digest
-from poc.model_gateway.x02_provider import send_once, verify_reply
+from poc.model_gateway.x02_provider import ExchangeRejected, send_once, verify_reply
 from poc.security.approval import BoundApprovalLedger
 from poc.security.control import SafetyControl, operation_mode
 
@@ -533,6 +533,14 @@ class ConfiguredProbe:
                 _require(sent == [(self.target.source, row["request_hash"])])
 
     def _send(self, req, raw):
+        self.diagnostic = "AUTHORIZATION"
+        try:
+            return self._exchange(req, raw)
+        except ExchangeRejected as exc:
+            self.diagnostic = exc.stage
+            raise
+
+    def _exchange(self, req, raw):
         self.gate._payload(req, raw)
         self._authorize_send(req, claim=True)
         start = time.monotonic()
@@ -545,15 +553,21 @@ class ConfiguredProbe:
             _require(seconds > 0)
             return seconds
 
+        self.diagnostic = "CHANNEL"
         with closing(self.channel(remaining())) as conn:
             path = self.target.verify_channel(conn)
+            self.diagnostic = "AUTHORIZATION"
             self._authorize_send(req)
             remaining()
             key = None
             if self.target.key_generation is not None:
+                self.diagnostic = "CREDENTIAL"
                 key = self.service.secrets.get(self.service._server_ref("A02"))
+                self.diagnostic = "AUTHORIZATION"
                 self._authorize_send(req)
+            self.diagnostic = "SEND"
             reply = send_once(conn, path, raw, key, remaining())
+        self.diagnostic = "USAGE"
         facts = verify_reply(
             reply,
             req,
@@ -561,6 +575,7 @@ class ConfiguredProbe:
             flash_rates=self.target.flash_rates,
             estimate_only=self.estimate_only,
         )
+        self.diagnostic = "RECEIPT"
         _require(
             facts["charge_basis"] == self.target.basis
             and (not key or key not in facts["service_id"])
@@ -579,6 +594,7 @@ class ConfiguredProbe:
         payload = build_request(req.model, req.max_output_tokens)
         with self._lock:
             gate = self.gate
+            self.diagnostic = None
             gate.created = gate.pending = None
             if recover:
                 result = gate.recorded_result(req)
