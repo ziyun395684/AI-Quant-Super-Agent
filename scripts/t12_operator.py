@@ -44,8 +44,8 @@ from scripts import t12_workspace_precheck as ws
 from scripts.t12_review import budget
 
 # Local image identities are pinned during reviewed deployment. No lookup by tag.
-HOST = "sha256:0f225a6f7ebcdcf019f23b05d9e216b335bbbd265b8dfd3b44071aa2b7be06b1"
-ISSUER = "sha256:69fa6531c19ae1a398f4cc4ae5bfcc9ae8bd5a2252b0be4cd6deae3de68e88b5"
+HOST = "sha256:db48ef07617c25c773590e16668f7db3f23afdd9bd49efbb43811506ea3be416"
+ISSUER = "sha256:d3decd0f689887f3c7cacbb8aae6ab9b1d1bd5025ceef3b77a07ca7f4c1f3cb5"
 PATHS = {
     "history": "/history",
     "account": "/data",
@@ -362,10 +362,10 @@ def _status(msg):
 
 
 # Reviewed public receipts for this machine, not authorities for a particular run.
-RELEASE = BASE.parent / "artifacts" / "v33" / "T12" / "exec-261225-0840"
+RELEASE = BASE.parent / "artifacts" / "v33" / "T12" / "release-261225-2056"
 PINS = {
-    "independent": "8d9ad855c4d318a225882a6cd230b2cd7e022142fe00850e0fe8b034fd7bb779",
-    "acceptance": "3cf5c3a0322401cb6bbb6d930a3b297c440f284eaed70511f24cefc2fab03af9",
+    "independent": "3e257127a30ea012468523a66e5ead27ed638a887adf9658c26f228162e42051",
+    "acceptance": "b8dc8028b7d24e23a39ae118f0506db86bfcc34eb51f2275e5d0b2a4d12d4b52",
 }
 
 

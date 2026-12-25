@@ -94,7 +94,83 @@ def local():
     return root, owner, meta
 
 
-def volumes(owner, *, create=False):
+def _check_archived(*, owner, deployment, observation, result, container):
+    """Accept only this owner's stopped, already accounted, immutable reader."""
+    instance = deployment["instance"]
+    require(re.fullmatch("[0-9a-f]{32}", instance) and deployment["owner"] == owner)
+    state = container["State"]
+    config = container["HostConfig"]
+    require(
+        container["Id"] == observation["container"]
+        and re.fullmatch("[0-9a-f]{64}", container["Id"])
+        and container["Image"] == deployment["host"]
+        and re.fullmatch("sha256:[0-9a-f]{64}", container["Image"])
+        and container["Name"] == "/aqs-t12-once-" + instance
+        and container["Config"]["Cmd"] == ["execute"]
+        and container["Config"]["User"] == "10001:10001"
+        and state["Status"] == "exited"
+        and state["Running"] is False
+        and config["NetworkMode"] == "none"
+        and config["ReadonlyRootfs"] is True
+        and config["RestartPolicy"]["Name"] == "no"
+        and result["control"] == "STOPPED"
+        and result["usage"] == "RECORDED"
+        and result["retry"] is False
+        and (state["ExitCode"], result["state"], result["outcome"])
+        in ((3, "UNKNOWN", "UNKNOWN"), (0, "SETTLED", "VALID_ROLE"), (0, "SETTLED", "INVALID_ROLE"))
+    )
+    mounts = container["Mounts"]
+    require(
+        len(mounts) == 4 and all(m["Type"] == "volume" and type(m["RW"]) is bool for m in mounts)
+    )
+    require(
+        {m["Destination"]: (m["Name"], m["RW"]) for m in mounts}
+        == {
+            "/data": ("aqs-t12-account-" + owner, False),
+            "/etc/aqs-t12": ("aqs-t12-once-registry-" + instance, False),
+            "/run/aqs-t12": ("aqs-t12-once-inbox-" + instance, False),
+            "/var/lib/aqs-t12": ("aqs-t12-once-ledger-" + instance, True),
+        }
+    )
+
+
+def _archive_by_name(owner, name):
+    # Docker retains references to volumes after exit. Match those references
+    # to the original protected observation and terminal marker, never a label.
+    parent = ws._root(Path(os.environ["LOCALAPPDATA"]) / "AQS")
+    folders = [parent / "t12-host2-execution-261225", *parent.glob("t12-host2-verification-*")]
+    for folder in folders:
+        if not folder.exists():
+            continue
+        ws._root(folder)
+        if not (folder / "result.dpapi").is_file():
+            continue
+        deployment = read_user(folder / "deployment.dpapi")
+        if name != "aqs-t12-once-" + deployment["instance"]:
+            continue
+        _check_archived(
+            owner=owner,
+            deployment=deployment,
+            observation=read_user(folder / "observations.dpapi"),
+            result=read_user(folder / "result.dpapi"),
+            container=json.loads(docker("container", "inspect", name))[0],
+        )
+        return
+    require(False)
+
+
+def _check_attachments(kind, attached, owner, *, exclusive):
+    if kind != "account" or exclusive:
+        require(attached == ([] if kind == "authority" else [PROJECT]))
+        return
+    require(PROJECT in attached and len(set(attached)) == len(attached))
+    for name in attached:
+        if name != PROJECT:
+            require(re.fullmatch("aqs-t12-once-[0-9a-f]{32}", name))
+            _archive_by_name(owner, name)
+
+
+def volumes(owner, *, create=False, exclusive=False):
     require(re.fullmatch("[a-f0-9]{32}", owner))
     names = {k: f"aqs-t12-{k}-{owner}" for k in MOUNTS}
     host = json.loads(docker("container", "inspect", PROJECT))[0]
@@ -147,7 +223,7 @@ def volumes(owner, *, create=False):
         attached = docker(
             "ps", "-a", "--filter", "volume=" + name, "--format", "{{.Names}}"
         ).split()
-        require(attached == ([] if kind == "authority" else [PROJECT]))
+        _check_attachments(kind, attached, owner, exclusive=create or exclusive)
     return names
 
 
@@ -340,7 +416,7 @@ def run(action):
         require(re.fullmatch("[0-9a-f]{64}", system))
         private_write(pin, {"system": system, "anchor": anchor})
     ws._root(directory)
-    vols = volumes(owner)
+    vols = volumes(owner, exclusive=action != "verify")
     system = once("public", vols, anchor)
     require(read_user(pin) == {"system": system, "anchor": anchor})
     if action in ("init", "precheck", "bind"):
@@ -349,7 +425,7 @@ def run(action):
         if action != "bind":
             return "SYSTEM_PINNED"
         user = consent(root, owner, system)
-        require(local() == (root, owner, meta) and volumes(owner) == vols)
+        require(local() == (root, owner, meta) and volumes(owner, exclusive=True) == vols)
         digest = transfer(root, owner, meta, vols, system, identity, user)
         private_write(directory / "receipt.dpapi", {"proof": digest})
     record = read_user(identity)
