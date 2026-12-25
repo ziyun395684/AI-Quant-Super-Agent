@@ -39,8 +39,25 @@ def verify(output: Path, *, access=False, dist=None):
             from scripts.t12_workspace_install import launch
 
             installer = launch
+        verifier = None
+        if os.getenv("AQS_BROWSER_VERIFY") == "1":
+            if access:
+                raise ValueError("synthetic only")
+            from poc.dashboard.workspace_verification import claim
+
+            def verifier(root, ticket):
+                claim(root, ticket)
+                return "UNKNOWN"
+
+            def installer(root, job):
+                return True
+
         app = create_workspace(
-            root, dist=dist or client / "dist-workspace", runner=run_fixture, installer=installer
+            root,
+            dist=dist or client / "dist-workspace",
+            runner=run_fixture,
+            installer=installer,
+            verifier=verifier,
         )
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]

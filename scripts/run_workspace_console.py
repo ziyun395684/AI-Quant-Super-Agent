@@ -64,6 +64,9 @@ def main():
     sync.add_argument("--lab-root", type=Path, required=True)
     serve = commands.add_parser("serve")
     serve.add_argument("--port", type=int, default=8788)
+    serve.add_argument(
+        "--a02", action="store_true", help="允许本人在工作台发起一次受控 A02 合成验证"
+    )
     args = parser.parse_args()
     os.environ.setdefault("LAB_OFFLINE", "1")
     os.environ.setdefault("AQS_PROFILE", "LAB_OFFLINE")
@@ -101,11 +104,18 @@ def main():
 
         from scripts.t12_workspace_install import launch
 
+        verifier = None
+        if args.a02:
+            from scripts.t12_workspace_verify import check_root
+            from scripts.t12_workspace_verify import launch as verifier
+
+            check_root(args.root)
         app = create_workspace(
             args.root,
             dist=_PROJECT / "frontend" / "dist-workspace",
             runner=run_fixture,
             installer=launch,
+            verifier=verifier,
         )
         uvicorn.run(
             app,

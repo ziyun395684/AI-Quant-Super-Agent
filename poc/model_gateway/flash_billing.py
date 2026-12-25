@@ -35,6 +35,27 @@ def _matches(facts: dict, field: str, expected: int) -> None:
     _require(type(value) is int and value == expected)
 
 
+def _check_details(usage: dict, hit: int, output: int, *, provider_usage: bool) -> None:
+    # Only the provider projection permits null optional details. A selected
+    # independent meter keeps its original, narrower evidence contract.
+    for group, field, expected in (
+        ("prompt_tokens_details", "cached_tokens", hit),
+        ("completion_tokens_details", "reasoning_tokens", 0),
+    ):
+        details = usage.get(group, {})
+        if provider_usage and details is None:
+            continue
+        completion = provider_usage and group == "completion_tokens_details"
+        allowed = {field, "safety_tokens"} if completion else {field}
+        _require(type(details) is dict and details.keys() <= allowed)
+        if field in details and not (provider_usage and details[field] is None):
+            _matches(details, field, expected)
+        # Safety tokens are included in completion_tokens, never a surcharge.
+        safety = details.get("safety_tokens")
+        if safety is not None:
+            _require(type(safety) is int and 0 <= safety <= output)
+
+
 @dataclass(frozen=True, slots=True)
 class FlashRates:
     version: str
@@ -68,6 +89,9 @@ class FlashRates:
 
     def estimate(self, usage: dict) -> dict:
         """Validate provider counters, never accept a model-reported price."""
+        return self._estimate(usage, provider_usage=True)
+
+    def _estimate(self, usage: dict, *, provider_usage: bool) -> dict:
         _require(type(usage) is dict and usage.keys() <= _USAGE_FIELDS)
         hit = usage.get("prompt_cache_hit_tokens")
         miss = usage.get("prompt_cache_miss_tokens")
@@ -75,15 +99,7 @@ class FlashRates:
         exact = self.micro_fen(hit, miss, output)
         _matches(usage, "prompt_tokens", hit + miss)
         _matches(usage, "total_tokens", hit + miss + output)
-        for group, field, expected in (
-            ("prompt_tokens_details", "cached_tokens", hit),
-            ("completion_tokens_details", "reasoning_tokens", 0),
-        ):
-            if group in usage:
-                details = usage[group]
-                _require(type(details) is dict and details.keys() <= {field})
-                if field in details:
-                    _matches(details, field, expected)
+        _check_details(usage, hit, output, provider_usage=provider_usage)
         return {
             "input_tokens": hit + miss,
             "output_tokens": output,
@@ -97,7 +113,7 @@ class FlashRates:
     def check(self, usage: dict, meter: dict) -> dict:
         """Require complete usage and exact agreement with the selected independent bill."""
         _require(type(meter) is dict)
-        estimate = self.estimate(usage)
+        estimate = self._estimate(usage, provider_usage=False)
         fields = ("input_tokens", "output_tokens", "cache_hit_tokens", "cache_miss_tokens")
         for name in fields:
             _matches(meter, name, estimate[name])

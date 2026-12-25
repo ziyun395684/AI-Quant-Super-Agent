@@ -44,8 +44,8 @@ from scripts import t12_workspace_precheck as ws
 from scripts.t12_review import budget
 
 # Local image identities are pinned during reviewed deployment. No lookup by tag.
-HOST = "sha256:db48ef07617c25c773590e16668f7db3f23afdd9bd49efbb43811506ea3be416"
-ISSUER = "sha256:d3decd0f689887f3c7cacbb8aae6ab9b1d1bd5025ceef3b77a07ca7f4c1f3cb5"
+HOST = "sha256:2bb8af77f6aab4de1a873d76126196c59987ebc11a38197fe46e9f310f5828df"
+ISSUER = "sha256:c202abb9ed47a714698bab71b31ec214441b8aede41e1864dcc74a9b177b44bc"
 PATHS = {
     "history": "/history",
     "account": "/data",
@@ -362,10 +362,10 @@ def _status(msg):
 
 
 # Reviewed public receipts for this machine, not authorities for a particular run.
-RELEASE = BASE.parent / "artifacts" / "v33" / "T12" / "release-261225-2056"
+RELEASE = BASE.parent / "artifacts" / "v33" / "T12" / "workspace-261225-2120"
 PINS = {
-    "independent": "3e257127a30ea012468523a66e5ead27ed638a887adf9658c26f228162e42051",
-    "acceptance": "b8dc8028b7d24e23a39ae118f0506db86bfcc34eb51f2275e5d0b2a4d12d4b52",
+    "independent": "3dd6c2d715bdc470e9dac333ec5a3d9c9d0cbcceacb98f479fa4ee22afa8bdb8",
+    "acceptance": "6ef499669fed2f2348396a1287d8b96ee4c37c7964f6790dd6bcc07ae9af4438",
 }
 
 
@@ -380,9 +380,10 @@ def _audit(vols):
     )
 
 
-def _verify_functional_release(owner):
+def _verify_functional_release(owner, *, source=None):
     """Check both pinned images without any credentials, mounts or network."""
-    source = ui.volumes(owner)
+    if source is None:
+        source = ui.volumes(owner)
     _audit({k: source["account"] if k == "account" else "aqs-t12-once-" + k for k in HOST_VOLUMES})
     for image in (HOST, ISSUER):
         paths = [
@@ -397,6 +398,7 @@ def _verify_functional_release(owner):
                 "custody",
             )
         ]
+        paths.append("poc/model_gateway/flash_billing.py")
         if image == ISSUER:
             paths += ["scripts/t12_issuer.py", "poc/dashboard/t12_observations.py"]
         expected = [
@@ -430,14 +432,17 @@ def _anchor(receipt, user):
 
 def _provision(root, owner, receipt, folder):
     require(not folder.exists() and ui.run("verify") == "BOUND_AND_VERIFIED")
-    source = ui.volumes(owner)
+    return _register(owner, receipt, folder, ui.volumes(owner))
+
+
+def _register(owner, receipt, folder, source, *, requester=None):
     _audit({k: source["account"] if k == "account" else "aqs-t12-once-" + k for k in HOST_VOLUMES})
     instance = secrets.token_hex(16)
     folder.mkdir()
     ws._root(folder)
     vols = fresh(instance, source, True)
     _audit(vols)
-    user = Ed25519PrivateKey.generate()
+    user = requester if requester is not None else Ed25519PrivateKey.generate()
     anchor = _anchor(receipt, e.pub(user))
     system = _worker("new", vols, anchor)
     require(re.fullmatch("[a-f0-9]{64}", system) and system != anchor["requester"])
@@ -458,7 +463,7 @@ def _provision(root, owner, receipt, folder):
     return {"identity": "REGISTERED", "authorized": False, "calls_sent": 0}
 
 
-def _deployment(folder, owner, receipt, *, resume=False):
+def _deployment(folder, owner, receipt, *, resume=False, source=None):
     ws._root(folder)
     reg = ui.read_user(folder / "deployment.dpapi")
     require(
@@ -472,7 +477,7 @@ def _deployment(folder, owner, receipt, *, resume=False):
         # A sibling 'execute' container can still own mounts. The stop path never
         # waits for a worker lock, requires fresh pricing, or reads an API key.
         source = {"account": "aqs-t12-account-" + owner, "registry": "aqs-t12-registry-" + owner}
-    else:
+    elif source is None:
         source = ui.volumes(owner)
     vols = fresh(reg["instance"], source)
     return reg, vols
@@ -524,7 +529,7 @@ def _confirm(root, owner, pins, reg, folder, draft, proof, r, window):
         draft,
         windows_account=reg["device"],
         owner=owner,
-        username="superadmin",
+        username=consent.Accounts(root / "accounts.sqlite3").get_user(owner)["username"],
         pins=pins,
         identity={"requester": reg["anchor"]["requester"], "system": reg["system"]},
         registry=r,
@@ -546,6 +551,7 @@ def _limit(root, owner, draft):
     r = draft["registry"]
     c.verify_origin(r, lambda: ws.account_binding(root, owner))
     _check_hold(Access(root, Library(root / "library.sqlite3")), draft, owner)
+    attended.workspace_consent(root, owner, draft)
     require(datetime.now(UTC) + timedelta(seconds=r["timeout_seconds"]) < instant(r["valid_until"]))
 
 
@@ -953,6 +959,10 @@ def _run(action):
     STAGE = "precheck"
     if action == "tls":
         return probe()
+    if action == "workspace":
+        from scripts.t12_workspace_verify import execute
+
+        return execute(sys.modules[__name__])
     checks_only = ("install", "prepare-functional", "precheck", *_RECONCILE)
     require(action in (*checks_only, "run", "stop", "result"))
     if action in checks_only:
@@ -1116,7 +1126,7 @@ def main():
             print(_report(output))
         else:
             _status(output)
-        if action in ("run", "result", "report", *_RECONCILE):
+        if action in ("run", "workspace", "result", "report", *_RECONCILE):
             return (
                 0
                 if output.get("outcome") == "VALID_ROLE" and output.get("usage") == "RECORDED"

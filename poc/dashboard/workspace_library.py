@@ -149,6 +149,12 @@ class Library:
                 owner TEXT PRIMARY KEY, version INTEGER NOT NULL, monthFen INTEGER NOT NULL,
                 origin TEXT, state TEXT NOT NULL, binding TEXT, job TEXT, issued INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS workspace_a02 (
+                ticket TEXT PRIMARY KEY, owner TEXT NOT NULL, version INTEGER NOT NULL,
+                revision INTEGER NOT NULL, origin TEXT NOT NULL, binding TEXT NOT NULL,
+                issued INTEGER NOT NULL, limitFen INTEGER NOT NULL, state TEXT NOT NULL,
+                UNIQUE(owner,version)
+            );
             CREATE TABLE IF NOT EXISTS personal_model_holds (
                 run TEXT PRIMARY KEY, owner TEXT NOT NULL, month TEXT NOT NULL, fen INTEGER NOT NULL,
                 version INTEGER NOT NULL

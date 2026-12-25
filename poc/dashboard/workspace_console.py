@@ -319,7 +319,7 @@ def _model_routes(app, root, accounts, library, auth, installer):
         return check_offline(service(user), role, data["revision"])
 
 
-def create_workspace(root, *, dist=None, runner=None, installer=None):
+def create_workspace(root, *, dist=None, runner=None, installer=None, verifier=None):
     root = _root(root)
     for folder in (root, root / ".secrets", root / "owners"):
         _safe(folder, True)
@@ -439,6 +439,9 @@ def create_workspace(root, *, dist=None, runner=None, installer=None):
         return library.audit(user)
 
     _model_routes(app, root, accounts, library, auth, installer)
+    from poc.dashboard.workspace_verification import routes
+
+    routes(app, _API + "/model-access/verify", root, library, auth, verifier)
     attach_console(app, gateway, auth)
     if dist is not None:
 

@@ -17,7 +17,7 @@ def _operator(root):
     return (
         sys.flags.isolated
         and not sys.flags.optimize
-        and sys.argv[1:] == ["run"]
+        and sys.argv[1:] == (["workspace"] if hasattr(_current, "job") else ["run"])
         and Path(sys.argv[0]).resolve(strict=True) == Path(__file__).with_name("t12_operator.py")
         and root == Path(os.environ["LOCALAPPDATA"]) / "AQS" / "workspaces-dev"
     )
@@ -58,8 +58,38 @@ def can_inspect(root, owner):
                 "SSLKEYLOGFILE",
             )
         )
-        and t12_request_consent._attached()
+        and (hasattr(_current, "job") or t12_request_consent._attached())
     )
+
+
+@contextmanager
+def delegated(root, ticket):
+    """Consume the server-side owner intent exactly once in the isolated worker."""
+    from poc.dashboard.workspace_verification import claim
+
+    require(not hasattr(_current, "job") and sys.argv[1:] == ["workspace"])
+    require(sys.flags.isolated and not sys.flags.optimize and not sys.stdin.isatty())
+    job = claim(root, ticket)
+    _current.job = job
+    try:
+        yield job
+    finally:
+        del _current.job
+
+
+def workspace_consent(root, owner, plan):
+    job = getattr(_current, "job", None)
+    if job is None:
+        return False
+    from poc.dashboard.workspace_verification import ensure_current
+
+    r = plan["registry"]
+    require(can_inspect(root, owner) and owner == job["owner"] == r["account_id"])
+    require(r["custody"]["origin"] == job["origin"] and "verification_tokens" in r)
+    require(0 < r["limit_fen"] <= job["limitFen"] and r["model"] == "deepseek-flash")
+    require(r["keys"]["requester"] == _current.account[2])
+    ensure_current(root, job)
+    return True
 
 
 @contextmanager

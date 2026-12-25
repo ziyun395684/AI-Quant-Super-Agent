@@ -92,7 +92,12 @@ def request_consent(
     """
     try:
         require(all(type(field) is str and field for field in (windows_account, owner, username)))
-        require(os.name == "nt" and _attached() and windows_account == _windows_user())
+        from scripts.t12_attended_workspace import workspace_consent
+
+        delegated = workspace_consent(root, owner, plan)
+        require(
+            os.name == "nt" and (delegated or _attached()) and windows_account == _windows_user()
+        )
         require(callable(sign_request) and callable(remaining_fen))
         enrollment.validate(pins, historical=True)
         require(owner == pins["account_id"] == registry["account_id"])
@@ -122,10 +127,19 @@ def request_consent(
                 remaining_fen=remaining_fen(),
             )
             require(_encode(plan) == frozen and _encode([pins, identity, registry]) == pinned)
-            require(_attached() and _windows_user() == windows_account)
+            require(
+                (workspace_consent(root, owner, draft) if delegated else _attached())
+                and _windows_user() == windows_account
+            )
             return result
 
         report = review()
+        if delegated:
+            # Signed execution is still specific to this frozen plan and device.
+            raw = sign_request(frozen)
+            signed = verify_document(raw, draft["registry"]["keys"]["requester"], "request")
+            require(_encode(signed) == frozen and review() == report)
+            return raw
         with warnings.catch_warnings():
             warnings.simplefilter("error", getpass.GetPassWarning)
             login = accounts.login(
