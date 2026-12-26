@@ -271,9 +271,10 @@ def trace(root):
 
 def _prior_observation(record):
     """Keep historical exploration distinct from this offline verification."""
+    futures = record.get("task_id") == "T40"
     if not (
         record["track"] == "REAL"
-        and record["market"] == "STOCK"
+        and record["market"] == ("FUTURES" if futures else "STOCK")
         and record["model_source"] == "EXTERNAL_AUTHORIZED"
         and record["data_kind"] == "LOCAL_HISTORY"
     ):
@@ -287,6 +288,55 @@ def _prior_observation(record):
     ):
         return {}
     task = record["task_id"]
+    if futures:
+        rounds = real["rounds"]
+        timing = real["timing"]
+        worker = real["worker"]
+        require(
+            real["market"] == "FUTURES"
+            and real["registration"] is False
+            and real["qualification"] == "NOT_RUN"
+            and real["paused"] is True
+            and real["resumed"] is True
+            and all(re.fullmatch("[0-9a-f]{64}", worker[k]) for k in ("events", "observed"))
+            and [r["round"] for r in rounds] == [1, 2]
+            and rounds[0]["received"] == "FIRST"
+            and rounds[1]["received"] == rounds[0]["feedback"]
+            and rounds[1]["revision"]["changed"] is True
+            and all(
+                type(timing[k]) is int and timing[k] > 0
+                for k in ("active_ns", "paused_ns", "wall_ns")
+            )
+            and timing["wall_ns"] == timing["active_ns"] + timing["paused_ns"],
+            "unbound futures experiment",
+        )
+        for r in rounds:
+            test = r["test"]
+            require(
+                r["state"] == "EVALUATED"
+                and r["audit"] == "PASS"
+                and r["replay"] == "MATCHED"
+                and (r["risk"], r["review_scope"])
+                in (("PASS", "NONBLIND"), ("REJECT", "FAILURE_ONLY"))
+                and all(
+                    type(test[k]) is int and test[k] >= 0
+                    for k in ("fills", "rolls", "long", "short")
+                )
+                and test["fills"] > 0
+                and test["rolls"] <= 1
+                and 0 < test["long"] + test["short"] <= 3
+                and test["roll_scenario"] == ("OBSERVED" if test["rolls"] else "NOT_RUN"),
+                "unconfirmed futures ledger",
+            )
+        return {
+            "rounds": 2,
+            "wall_ns": timing["wall_ns"],
+            "rolls": sum(r["test"]["rolls"] for r in rounds),
+            "candidate_test_short": "OBSERVED"
+            if any(r["test"]["short"] for r in rounds)
+            else "NOT_RUN",
+            "risk": [r["risk"] for r in rounds],
+        }
     if task == "T28" and real.get("inference") == "INCONCLUSIVE" and real.get("promotion") is False:
         return {"inference": "INCONCLUSIVE"}
     if task == "T18" and len(real.get("rounds", [])) == 2:

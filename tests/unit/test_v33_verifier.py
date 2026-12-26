@@ -28,6 +28,38 @@ def test_v33_t41_offline_replay(tmp_path, monkeypatch, market):
     assert not list(tmp_path.iterdir())
 
 
+@pytest.mark.parametrize("error,permanent", [(32, False), (32, True), (5, True)])
+def test_v33_t41_transient_cleanup_never_reexecutes_mission(
+    tmp_path, monkeypatch, error, permanent
+):
+    attempts = []
+    runs = []
+    real_cleanup = verification_replay.TemporaryDirectory.cleanup
+
+    def busy(tmp):
+        attempts.append(tmp.name)
+        if len(attempts) == 1 or permanent:
+            exc = PermissionError("fixture busy")
+            exc.winerror = error
+            raise exc
+        real_cleanup(tmp)
+
+    monkeypatch.setattr(verification_replay.TemporaryDirectory, "cleanup", busy)
+
+    def execute():
+        with verification_replay._temporary_run(tmp_path) as directory:
+            runs.append(directory)
+
+    if permanent:
+        with pytest.raises(PermissionError):
+            execute()
+    else:
+        execute()
+        assert not list(tmp_path.iterdir())
+    assert len(runs) == 1 and set(attempts) == set(runs)
+    assert len(attempts) == (1 if error != 32 else 4 if permanent else 2)
+
+
 @pytest.mark.parametrize(
     "key,value",
     [("LAB_OFFLINE", "0"), ("AQS_PROFILE", "PRODUCTION"), ("AQS_V33_LAB_HOST", "external")],
@@ -497,3 +529,109 @@ def test_v33_t41_interrupted_observation_cannot_be_reused(tmp_path, kind):
         )
     with pytest.raises(ValueError):
         _audit_observation(tmp_path, record)
+
+
+def _two_futures_rounds():
+    return {
+        "task_id": "T40",
+        "track": "REAL",
+        "market": "FUTURES",
+        "model_source": "EXTERNAL_AUTHORIZED",
+        "data_kind": "LOCAL_HISTORY",
+        "real": {
+            "complete": True,
+            "replay": "matched",
+            "control": "STOPPED",
+            "reserved_fen": 0,
+            "paused": True,
+            "resumed": True,
+            "timing": {"active_ns": 2, "paused_ns": 1, "wall_ns": 3},
+            "market": "FUTURES",
+            "registration": False,
+            "qualification": "NOT_RUN",
+            "worker": {"events": "a" * 64, "observed": "b" * 64, "name": "live01"},
+            "rounds": [
+                {
+                    "round": n,
+                    "replay": "MATCHED",
+                    "audit": "PASS",
+                    "received": "FIRST" if n == 1 else "LEAD",
+                    "feedback": "LEAD" if n == 1 else "LOSS",
+                    "state": "EVALUATED",
+                    "risk": "PASS" if n == 1 else "REJECT",
+                    "review_scope": "NONBLIND" if n == 1 else "FAILURE_ONLY",
+                    "test": {
+                        "rolls": 1,
+                        "roll_scenario": "OBSERVED",
+                        "fills": 4,
+                        "long": 3,
+                        "short": 0,
+                    },
+                    "revision": {"changed": True},
+                }
+                for n in (1, 2)
+            ],
+        },
+    }
+
+
+def test_v33_t41_nonblind_futures_history_stays_local_to_market():
+    record = _two_futures_rounds()
+    observed = acceptance._prior_observation(record)
+    assert observed["rounds"] == 2 and observed["wall_ns"] == 3 and observed["rolls"] == 2
+    assert observed["candidate_test_short"] == "NOT_RUN"
+    rows = {k: {"state": "PASS", "track": "DEV"} for k in acceptance.TASKS}
+    rows["T40"].update(track="REAL", observed=observed)
+    rows["T43"]["state"] = "WAIT_EXT"
+    report = reporting.columns("FUTURES", rows, True, True, None)[0]
+    assert report["exploration"]["prior_real"] == {"T40": 2}
+    assert report["exploration"]["real_execution"] == "NOT_RUN"
+    assert report["continuity"]["real_duration_seconds"] == 3e-9
+    assert report["qualification"]["granted_by_verifier"] == 0
+    assert report["increment"]["gain"] == "UNDETERMINED"
+    assert not reporting.columns("STOCK", rows, True, True, None)[0]["exploration"]["prior_real"]
+    rows["T40"]["state"] = "RECHECK"
+    assert not reporting.columns("FUTURES", rows, True, True, None)[0]["exploration"]["prior_real"]
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "pause",
+        "resume",
+        "approval",
+        "role",
+        "risk",
+        "repeat",
+        "revision",
+        "roll",
+        "worker",
+        "clock",
+    ],
+)
+def test_v33_t41_rejects_unbound_futures_observations(field):
+    record = _two_futures_rounds()
+    r = record["real"]
+    second = r["rounds"][1]
+    if field == "pause":
+        r["paused"] = False
+    if field == "resume":
+        r["resumed"] = False
+    if field == "approval":
+        r["registration"] = True
+    if field == "role":
+        r["market"] = "STOCK"
+    if field == "risk":
+        second["review_scope"] = "NONBLIND"
+    if field == "repeat":
+        second["received"] = "FIRST"
+    if field == "revision":
+        second["revision"]["changed"] = False
+    if field == "roll":
+        second["test"]["rolls"] = 0
+    if field == "worker":
+        r["worker"]["observed"] = "invalid"
+    if field == "clock":
+        r["timing"]["wall_ns"] = 5
+    with pytest.raises(ValueError):
+        acceptance._prior_observation(record)

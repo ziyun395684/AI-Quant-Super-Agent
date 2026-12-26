@@ -1,6 +1,8 @@
 """Exercise both native Mission routes without an external runner or existing store."""
 
 import os
+import time
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -164,6 +166,24 @@ def _proof(market, spec, result, raw):
     }
 
 
+@contextmanager
+def _temporary_run(parent):
+    work = TemporaryDirectory(dir=parent)
+    try:
+        yield work.name
+    finally:
+        # After engine.dispose(), a Windows sharing violation can persist briefly.
+        # Retry only cleanup on this same private directory, never the experiment.
+        for attempt in range(4):
+            try:
+                work.cleanup()
+                break
+            except PermissionError as exc:
+                if getattr(exc, "winerror", None) != 32 or attempt == 3:
+                    raise
+                time.sleep(0.05 * (2**attempt))
+
+
 def replay(market: str, parent: Path, *, mission=None):
     offline()
     require(market in {"STOCK", "FUTURES"}, "invalid market")
@@ -173,7 +193,7 @@ def replay(market: str, parent: Path, *, mission=None):
 
     stock = market == "STOCK"
     setup = prepare_stock_case if stock else prepare_futures_case
-    with TemporaryDirectory(dir=parent) as directory:
+    with _temporary_run(parent) as directory:
         service, spec, scope = setup(Path(directory), "fees" if stock else "roll")
         try:
             if mission is not None:
