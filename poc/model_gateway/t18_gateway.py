@@ -90,6 +90,7 @@ class _EstimatedGate(CallGate):
 class Gateway:
     task = "T18"
     mission_id = ID
+    validate_decision = staticmethod(comparison.validate)
     input_limit = p.INPUT
     output_limit = p.OUTPUT
 
@@ -350,7 +351,7 @@ class Gateway:
             answer = None
             try:
                 answer = content(reply)
-                decision = comparison.validate(role, answer, pool, idea=idea)
+                decision = self.validate_decision(role, answer, pool, idea=idea)
             except (ValueError, RecursionError, OverflowError) as exc:
                 code = failure_code(reply, answer, exc)
                 self.save(

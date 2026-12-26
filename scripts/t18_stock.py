@@ -335,6 +335,7 @@ class Station:
     task = "T18"
     mission_id = ID
     service_id = SERVICE
+    market_name = "stock"
     cap = CAP
     gateway_type = Gateway
 
@@ -515,7 +516,7 @@ class Station:
         try:
             snap = app.recover_global_run(
                 self.credential,
-                reason=self.task + " owner authorized one stock experiment",
+                reason=f"{self.task} owner authorized one {self.market_name} experiment",
                 confirmed=True,
             )
             self.gateway = self.gateway_type(self, control, approvals, ledger, snap.fencing_token)

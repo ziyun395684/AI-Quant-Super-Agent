@@ -51,20 +51,22 @@ class EnhancedGateway(Gateway):
         return super()._expected()
 
 
-def suspend(graph, host):
+def suspend(graph, host, mission_id=ID):
     start = perf_counter_ns()
     before = len(host.events)
-    prior = graph.read(ID)
+    prior = graph.read(mission_id)
     p.require(prior["current"] == "build" and prior["status"] == "RUNNING", "point")
-    paused = graph.pause(ID, now=clock())
-    p.require(paused["status"] == "PAUSED" and graph.claim(ID, now=clock()) is None, "paused")
+    paused = graph.pause(mission_id, now=clock())
+    p.require(
+        paused["status"] == "PAUSED" and graph.claim(mission_id, now=clock()) is None, "paused"
+    )
     host.save("paused", paused)
     # Reopen the durable checkpoint without a worker lease.
     sleep(1)
     fresh = GraphJournal(graph.path, clock=clock)
-    p.require(fresh.read(ID) == paused and len(host.events) == before, "checkpoint")
+    p.require(fresh.read(mission_id) == paused and len(host.events) == before, "checkpoint")
     host.check()
-    resumed = fresh.resume(ID, now=clock())
+    resumed = fresh.resume(mission_id, now=clock())
     p.require(
         resumed["status"] == "RUNNING"
         and resumed["current"] == prior["current"]

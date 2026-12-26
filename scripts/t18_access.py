@@ -20,7 +20,8 @@ def isolated(root):
         and not sys.flags.optimize
         and Path(sys.argv[0]).resolve()
         in {
-            Path(__file__).with_name(k) for k in ("t18_stock.py", "t28_research.py", "t35_stock.py")
+            Path(__file__).with_name(k)
+            for k in ("t18_stock.py", "t28_research.py", "t35_stock.py", "t40_futures.py")
         }
         and (
             args in (["check"], ["plan"])
