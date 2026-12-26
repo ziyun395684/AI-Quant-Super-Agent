@@ -7,6 +7,10 @@
 
 ## 2. 本地真实数据接入（本地机制）
 
+- [x] T37 本机只读覆盖与拒绝护栏（2026-12-24）。文件身份、摘要与日期区间可核，区分候选与连续、疑似指数、复合和歧义文件。定向 12 项及关联回归 159 项通过。仅核验护栏，整卡 WAIT_EXT，2.1 与 B12 未解除。见[收据](../../../artifacts/v33/T37/local-261224-1411/result.json)。
+
+- [x] T37 公开日报离线快照与增量更新，逐日核对上期所两份到期合约的本地字段、夜盘、费用、限价与保证金。覆盖和未接通来源见[本机范围](../../../docs/EXCHANGE-HISTORY.md)，不扩展正式准入。
+
 - [x] 2.0 用户提供的本地日线 CSV 接入：`poc/data/local_daily.py` 的 `read_daily_csv`/`freeze_local_daily` 把导出 CSV 冻结为 `FrozenOHLCV` PIT 快照，日线在本交易日 15:00 收盘后才可用，价格须在最小变动价位上，OHLC/代码/成交量不合法整份拒绝。测试 `tests/unit/test_m05_local_daily_ingestion.py` 5 项（含对 `D:\操盘\_bt\data\600000.csv` 的真实文件端到端冒烟，文件缺失时跳过）。边界：数据来源/许可/PIT 日历与正式 DATA-01–09 验收仍属 B05，不在本项内。
 
 - [x] 2.0a DAT-001–004 本地多数据源统一接入、主/备配置与交叉校验切片（2026-12-15，一期）：新增 `poc/data/local_data_sources.py`——规范化 JSON 配置 `aqs-local-data-sources-v1`（主数据源必填、备用列表有序、交叉校验列表可选；拒绝未知字段、不支持格式、重复 `source_id`、空/NUL 路径并给出确定性配置摘要），适配器注册表统一读取 `tencent_zh_csv`（复用 `read_daily_csv`）与 `standard_en_csv`（英文列名 + 文件名六位代码，容差处理浮点成交量导出尾差），`load_with_fallback` 按主源→备用顺序回退并记录每次失败原因，`cross_check_sources` 逐日逐字段比对主源与各交叉校验源（价格/成交量差异、两侧缺失、加载失败与重复 bar 均如实报告），提供确定性摘要/加载/校验渲染；新增 `scripts/run_local_data_sources.py`（`--validate`/`--load`/`--cross-check`/`--print-template` 恰选其一，错误或交叉校验不一致退出码 2）。测试 `tests/unit/test_m05_local_data_sources.py` 33 项（含对 `D:\操盘\_bt\data\raw_300534.csv` 的真实样例冒烟，文件缺失时跳过）。边界：仅本地 CSV 方言适配与配置/回退/比对机制，不含真实供应商采集、Bronze/Silver/Gold 分层、正式数据授权或 DAT-008 完整故障切换验收。

@@ -162,6 +162,13 @@ def parse_tdx_futures_day(path: Path) -> TdxFuturesSeries:
         raw = path.read_bytes()
     except OSError as exc:
         raise TdxFuturesRejected(f"cannot read {file_name}: {exc}") from exc
+    return _decode_tdx_futures_day(path, raw, market_code, symbol, exchange)
+
+
+def _decode_tdx_futures_day(
+    path: Path, raw: bytes, market_code: str, symbol: str, exchange: str
+) -> TdxFuturesSeries:
+    """Decode the same bytes used to fingerprint a checked source handle."""
     if not raw:
         raise TdxFuturesRejected("futures daily file is empty")
     if len(raw) % RECORD_BYTES:

@@ -116,11 +116,11 @@ if (Test-Path .\tools\aqs_v33\check_plan.py) { python .\tools\aqs_v33\check_plan
 | T34 | DEV | T26 T31 | PASS | merge-261224-2358 | [实现看得见且能停止的最小控制台](#v33-t34) |
 | T35 | REAL | T18 T26 T29 T30 T32 T34 | PASS | run-261225-2331 | [股票真实增强闭环与长期观察](#v33-t35) |
 | T36 | DEV | T10 T14 T15 T21 | PASS | fix1-261223-2325 | [期货独立策略、合约与逐日结算](#v33-t36) |
-| T37 | HOST | T36 | PENDING | - | [核实期货 B12 的真实证据](#v33-t37) |
+| T37 | HOST | T36 | PASS | exchange-261226-0807 | [核实期货 B12 的真实证据](#v33-t37) |
 | T38 | DEV | T24 T25 T30 T36 | PASS | fix1-261224-0015 | [期货独立审计、回放与准入结构](#v33-t38) |
 | T39 | DEV | T23 T36 T38 | PASS | fix1-261224-0117 | [期货增强自主研究闭环](#v33-t39) |
-| T40 | REAL | T12 T29 T32 T37 T39 | WAIT_EXT | review-261226-0006 | [期货真实增强闭环 X-04F](#v33-t40) |
-| T41 | DEV | T02 T26 T27 T30 T31 T33 T34 | PASS | recheck-261225-2353 | [交付可重跑的验收工具和分范围结论](#v33-t41) |
+| T40 | REAL | T12 T29 T32 T37 T39 | RECHECK | review-261226-0006 | [期货真实增强闭环 X-04F](#v33-t40) |
+| T41 | DEV | T02 T26 T27 T30 T31 T33 T34 | RECHECK | recheck-261225-2353 | [交付可重跑的验收工具和分范围结论](#v33-t41) |
 | T42 | QUAL | T29 T30 T35 | WAIT_EXT | review-261226-0006 | [股票单候选独立盲测和 R 裁定](#v33-t42) |
 | T43 | QUAL | T38 T40 | WAIT_EXT | review-261226-0006 | [期货单候选独立盲测和 R 裁定](#v33-t43) |
 

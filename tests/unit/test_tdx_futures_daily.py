@@ -315,3 +315,127 @@ def test_cli_contracts_export_and_error_paths(tmp_path):
     no_action = _cli("--source-dir", str(source))
     assert no_action.returncode == 2
     assert "exactly one of" in no_action.stderr
+
+
+def _coverage(directory):
+    from poc.data.tdx_futures_coverage import inspect_tdx_futures
+
+    return inspect_tdx_futures(directory)
+
+
+def test_v33_t37_candidate_dates_do_not_certify_expiry_calendar_or_settlement(tmp_path):
+    import json
+
+    def bar(day, trailing=None):
+        return _record(day, 10, 11, 9, 10, 5, 6, trailing)
+
+    source = _write(tmp_path, "30#XX2701.day", bar("2026-01-02", 10.75), bar("2026-01-06"))
+    _write(tmp_path, "30#XX2702.day", bar("2026-01-05", 10.75))
+    _write(tmp_path, "30#XXL9.day", bar("2026-01-03"))
+    _write(tmp_path, "29#XX2701.day", bar("2026-01-04"))
+    before = {p.name: sha256(p.read_bytes()).hexdigest() for p in tmp_path.iterdir()}
+    report = _coverage(tmp_path)
+    assert report == _coverage(tmp_path)
+    assert before == {p.name: sha256(p.read_bytes()).hexdigest() for p in tmp_path.iterdir()}
+    item = report["files"][source.name]
+    assert item["kind"] == "expiry_candidate"
+    assert item["sha256"] == before[source.name]
+    assert item["dates"] == [["2026-01-02", "2026-01-02"], ["2026-01-06", "2026-01-06"]]
+    assert item["calendar_gaps"] == [["2026-01-03", "2026-01-05"]]
+    assert item["peer_only"] == [["2026-01-05", "2026-01-05"]]
+    assert item["trailing_absent"] == [["2026-01-06", "2026-01-06"]]
+    assert "10.75" not in json.dumps(report)
+    assert str(tmp_path) not in json.dumps(report)
+    assert report["tradable"] == []
+    assert report["historical_ledger"] == "NOT_RUN"
+    assert report["blocker"] == "B12"
+    assert set(report["unverified"]) >= {
+        "expiry_chain",
+        "sessions",
+        "night_assignment",
+        "settlement",
+        "roll",
+        "multiplier",
+        "tick",
+        "margin",
+        "fees",
+        "trading_limits",
+        "effective_dates",
+    }
+    assert all(row["reject"] for row in report["files"].values())
+    _write(tmp_path, source.name, bar("2026-01-02", 10.25), bar("2026-01-06"))
+    assert _coverage(tmp_path)["source_digest"] != report["source_digest"]
+
+
+@pytest.mark.parametrize(
+    "code,kind",
+    [
+        ("XXL9", "main_continuous"),
+        ("XXL8", "index_like"),
+        ("XXL1", "other_continuous_like"),
+        ("XX-YY2701", "compound"),
+        ("XX701", "ambiguous"),
+        ("XX2700", "ambiguous"),
+        ("XX2713", "ambiguous"),
+        ("XX9999", "ambiguous"),
+        ("XX2701", "expiry_candidate"),
+    ],
+)
+def test_v33_t37_separate_file_shape_from_tradable_identity(tmp_path, code, kind):
+    name = f"28#{code}.day"
+    _write(tmp_path, name, *IF_ROWS)
+    report = _coverage(tmp_path)
+    assert report["files"][name]["kind"] == kind
+    assert report["files"][name]["reject"]
+    assert not report["tradable"]
+
+
+def test_v33_t37_reject_bad_skip_unrelated_without_read(tmp_path, monkeypatch):
+    _write(tmp_path, "29#XX2701.day", b"bad")
+    _write(tmp_path, "29#XX2702.day", *reversed(IF_ROWS))
+    _write(tmp_path, "42#XX2701.day", *IF_ROWS)
+    _write(tmp_path, "other.day", *IF_ROWS)
+    _write(tmp_path, "other.txt", b"outside")
+    opened = []
+    original = Path.open
+
+    def checked_open(path, mode="r", *args, **kwargs):
+        if path.parent == tmp_path:
+            opened.append(path.name)
+            assert mode == "rb" and path.name.startswith("29#")
+        return original(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", checked_open)
+    files = _coverage(tmp_path)["files"]
+    assert set(opened) == {"29#XX2701.day", "29#XX2702.day"}
+    assert len(files) == 4
+    assert files["29#XX2701.day"]["reject"] == files["29#XX2702.day"]["reject"] == "invalid_data"
+    assert files["42#XX2701.day"]["reject"] == "unsupported_market"
+    assert files["other.day"]["reject"] == "invalid_name"
+
+
+def test_v33_t37_missing_empty_link_and_changed_snapshot_are_not_usable(tmp_path, monkeypatch):
+    from poc.data import tdx_futures_coverage as audit
+
+    root = tmp_path / "data"
+    with pytest.raises(TdxFuturesRejected):
+        _coverage(root)
+    root.mkdir()
+    assert _coverage(root)["tradable"] == []
+    original = _write(tmp_path, "external.day", *IF_ROWS)
+    (root / "30#XX2701.day").hardlink_to(original)
+    with pytest.raises(TdxFuturesRejected, match="boundary"):
+        _coverage(root)
+    clean = tmp_path / "clean"
+    clean.mkdir()
+    target = _write(clean, "30#XX2701.day", *IF_ROWS)
+    read = audit._read
+
+    def changed(path, *args):
+        raw = read(path, *args)
+        target.write_bytes(IF_ROWS[0])
+        return raw
+
+    monkeypatch.setattr(audit, "_read", changed)
+    with pytest.raises(TdxFuturesRejected, match="changed"):
+        _coverage(clean)
